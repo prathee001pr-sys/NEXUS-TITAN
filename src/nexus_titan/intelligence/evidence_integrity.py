@@ -27,6 +27,7 @@ def _canonical_payload(payload: object) -> bytes:
     # rather than silently converting keys to JSON strings.
     stack = [(payload, 0)]
     visited = 0
+    text_budget = 0
     while stack:
         value, depth = stack.pop()
         visited += 1
@@ -35,18 +36,26 @@ def _canonical_payload(payload: object) -> bytes:
         if type(value) is dict:
             if len(value) > 10000 or any(type(k) is not str or len(k) > 1024 for k in value):
                 raise ValueError("invalid payload keys")
+            text_budget += sum(len(k) for k in value)
+            if len(stack) + len(value) + visited > 10000:
+                raise ValueError("payload exceeds structural bounds")
             stack.extend((v, depth + 1) for v in value.values())
         elif type(value) in (list, tuple):
             if len(value) > 10000:
                 raise ValueError("oversized payload sequence")
+            if len(stack) + len(value) + visited > 10000:
+                raise ValueError("payload exceeds structural bounds")
             stack.extend((v, depth + 1) for v in value)
         elif type(value) is str:
+            text_budget += len(value)
             if len(value) > 65536:
                 raise ValueError("oversized payload text")
         elif value is not None and type(value) not in (bool, int, float):
             raise TypeError("invalid payload value")
         elif type(value) is int and value.bit_length() > 256:
             raise ValueError("oversized payload integer")
+        if text_budget > 1_000_000:
+            raise ValueError("oversized aggregate payload text")
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
                            ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(canonical) > 1_000_000:
