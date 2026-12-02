@@ -89,7 +89,12 @@ def _source(root: Path, relative: str) -> str:
     if not path.is_file() or not 0 < path.stat().st_size <= 512 * 1024:
         raise Stage70AuditBlocked("missing or oversized audit input: " + relative)
     try:
-        return path.read_text(encoding="utf-8")
+        with path.open("rb") as stream:
+            raw = stream.read(512 * 1024 + 1)
+        if not 0 < len(raw) <= 512 * 1024:
+            raise Stage70AuditBlocked("missing or oversized audit input: " + relative)
+        # Preserve the existing text-mode universal-newline fingerprint.
+        return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except (OSError, UnicodeError) as exc:
         raise Stage70AuditBlocked("unreadable audit input: " + relative) from exc
 
@@ -118,7 +123,7 @@ def _literal_field(cls: ast.ClassDef, field: str, expected: object) -> bool:
 def inspect_stage70_fo_integration(repo_root: Path) -> Stage70IntegrationAudit:
     """Fail closed on changed static inventory; never authorize execution."""
     root = Path(repo_root)
-    if root.is_symlink() or not root.is_dir():
+    if not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)):
         raise Stage70AuditBlocked("real local repository directory required")
     parsed: dict[str, ast.Module] = {}
     digester = hashlib.sha256()
@@ -127,7 +132,7 @@ def inspect_stage70_fo_integration(repo_root: Path) -> Stage70IntegrationAudit:
         digester.update(path.encode("utf-8") + b"\0" + body.encode("utf-8") + b"\0")
         try:
             parsed[path] = ast.parse(body, filename=path)
-        except SyntaxError as exc:
+        except (SyntaxError, ValueError, RecursionError) as exc:
             raise Stage70AuditBlocked("syntax error in selected source: " + path) from exc
     discovered: list[str] = []
     for path, cls_name, method in _ENTRYPOINTS:
