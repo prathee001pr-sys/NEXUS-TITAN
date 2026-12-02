@@ -147,10 +147,13 @@ def measure_case(case: ProfileCase, *, warmups: int = 2, iterations: int = 5,
         if type(value) is not int or not lo <= value <= hi:
             raise ValueError(f'invalid {name} limit')
     if type(case) is not ProfileCase or not callable(case.callable_fn) or \
-       type(case.name) is not str or type(case.size) is not int or case.size <= 0 or \
+       type(case.name) is not str or not 1 <= len(case.name) <= 128 or not case.name.isprintable() or \
+       type(case.size) is not int or not 1 <= case.size <= 1_000_000 or \
        any(type(d) is not str or len(d) != 64 or any(x not in '0123456789abcdef' for x in d)
            for d in (case.fixture_sha256, case.source_sha256)):
         raise ValueError('invalid benchmark case')
+    if not callable(clock):
+        raise ValueError('explicit benchmark clock required')
     reference = case.callable_fn()
     if type(reference) is not str or len(reference) != 64 or any(x not in '0123456789abcdef' for x in reference):
         raise ValueError('output must be a digest')
@@ -160,13 +163,16 @@ def measure_case(case: ProfileCase, *, warmups: int = 2, iterations: int = 5,
     durations: list[int] = []
     for _ in range(samples):
         start = clock()
+        if type(start) is not int or not 0 <= start <= 10**24:
+            raise RuntimeError('invalid monotonic timing sample')
         for _ in range(iterations):
             if case.callable_fn() != reference:
                 raise RuntimeError('non-deterministic benchmark output')
-        elapsed = clock() - start
-        if type(elapsed) is not int or elapsed <= 0:
+        end = clock()
+        if type(end) is not int or not start < end <= 10**24:
             raise RuntimeError('invalid monotonic timing sample')
-        durations.append(max(1, math.ceil(elapsed / iterations)))
+        elapsed = end - start
+        durations.append((elapsed + iterations - 1) // iterations)
     ordered = sorted(durations)
     p95_index = math.ceil(0.95 * samples) - 1
     return ProfileMeasurement(case.name, case.size, case.fixture_sha256,
