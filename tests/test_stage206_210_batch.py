@@ -272,3 +272,83 @@ def test_210_capacity_must_include_primary_order():
     r=evaluate_execution_no_go_gate(**a)
     assert not r.eligible_for_internal_synthetic_execution_review
     assert 'Stage209 includes baseline scenario' in r.blockers
+
+
+# Continuation 157: causal age, typed fill integrity and scope preservation.
+def test_206_delayed_delivery_does_not_refresh_old_observation():
+    snap = replace(fixture_book(), observed_at=T0-timedelta(seconds=5))
+    receipt = fixture_depth(snap)
+    assert not receipt.accepted
+    assert 'stale depth at decision' in receipt.blockers
+    assert receipt.snapshot_sha256 == ''
+
+
+def test_206_observation_age_boundary_is_inclusive():
+    snap = fixture_book()
+    assert fixture_depth(snap, max_age_ms=300).accepted
+    assert not fixture_depth(snap, max_age_ms=299).accepted
+
+
+def test_207_latency_uses_observation_not_delivery_age():
+    snap = fixture_book()
+    depth = fixture_depth(snap, max_age_ms=320)
+    at_limit = audit_liquidity_fill(snap, depth=depth, side='BUY',
+                                    quantity=150, latency_ms=20, max_age_ms=320)
+    over_limit = audit_liquidity_fill(snap, depth=depth, side='BUY',
+                                      quantity=150, latency_ms=21, max_age_ms=320)
+    assert at_limit.accepted
+    assert not over_limit.accepted
+    assert 'stale after assumed latency' in over_limit.blockers
+    assert over_limit.fill_sha256 == ''
+
+
+@pytest.mark.parametrize('field,value', [
+    ('accepted', 1),
+    ('snapshot_sha256', 'wrong'),
+    ('fill_sha256', 'a'*63),
+    ('requested_quantity', True),
+    ('requested_quantity', 149),
+    ('filled_quantity', '150'),
+    ('filled_quantity', True),
+    ('filled_quantity', 0),
+    ('unfilled_quantity', -1),
+    ('unfilled_quantity', 1),
+    ('fully_filled', 1),
+    ('fully_filled', False),
+    ('execution_notional', '15007.50'),
+    ('execution_notional', Decimal('Infinity')),
+    ('execution_notional', Decimal('sNaN')),
+    ('execution_notional', Decimal('1e25')),
+    ('average_price', None),
+    ('average_price', Decimal('99.99')),
+    ('adverse_slippage_bps', Decimal('-1')),
+    ('adverse_slippage_bps', Decimal('10001')),
+    ('live_trading_authorized', True),
+])
+def test_208_malformed_fill_receipts_deny_without_fee_calculation(field, value):
+    fill = replace(all_valid()['fill'], **{field: value})
+    result = audit_fee_sensitivity(fill, scenario=fee_scenario())
+    assert not result.accepted and result.blockers
+    assert result.total_assumed_cost is None
+    assert result.fee_sha256 == ''
+    assert result.live_trading_authorized is False
+
+
+def test_208_real_partial_synthetic_fill_can_still_be_costed():
+    snap = fixture_book()
+    fill = audit_liquidity_fill(snap, depth=fixture_depth(snap), side='BUY', quantity=400)
+    assert fill.accepted and not fill.fully_filled
+    receipt = audit_fee_sensitivity(fill, scenario=fee_scenario())
+    assert receipt.accepted and receipt.monetary_notional == fill.execution_notional
+    assert not receipt.schedule_independently_verified and not receipt.live_trading_authorized
+
+
+@pytest.mark.parametrize('value', [True, 1, None])
+def test_210_cannot_self_attest_exchange_calendar(value):
+    args = all_valid()
+    args['data_readiness'] = replace(args['data_readiness'], exchange_calendar_authenticated=value)
+    receipt = evaluate_execution_no_go_gate(**args)
+    assert not receipt.eligible_for_internal_synthetic_execution_review
+    assert 'Stage205 internal-only data readiness' in receipt.blockers
+    assert receipt.evidence_sha256 == ''
+    assert not receipt.live_trading_authorized

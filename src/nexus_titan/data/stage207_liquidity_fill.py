@@ -4,7 +4,7 @@ Quantity at displayed levels is NOT real fill probability or guaranteed capacity
 """
 from __future__ import annotations
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 import hashlib
 import json
@@ -58,7 +58,9 @@ def audit_liquidity_fill(snapshot: DepthSnapshot, *, depth: DepthSnapshotReceipt
         errors.append('invalid latency assumption')
     if errors:
         return failed()
-    if depth.available_at is None or depth.decision_at - depth.available_at > timedelta(milliseconds=max_age_ms - latency_ms):
+    # The verified raw observation, not its delivery time, determines age.
+    # Reproduction above already validates the causal and timezone contract.
+    if depth.available_at is None or depth.decision_at - snapshot.observed_at.astimezone(timezone.utc) > timedelta(milliseconds=max_age_ms - latency_ms):
         errors.append('stale after assumed latency')
         return failed()
     levels = snapshot.asks if side == 'BUY' else snapshot.bids

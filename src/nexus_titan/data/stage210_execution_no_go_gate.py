@@ -54,6 +54,7 @@ def evaluate_execution_no_go_gate(*, snapshot: DepthSnapshot, depth: DepthSnapsh
         and data_readiness.independent_vendor_authenticated is False
         and data_readiness.source_licence_authenticated is False
         and data_readiness.exchange_metadata_authenticated is False
+        and data_readiness.exchange_calendar_authenticated is False
         and data_readiness.real_historical_data_verified is False
         and data_readiness.real_market_backtest_verified is False
         and data_readiness.live_trading_authorized is False
