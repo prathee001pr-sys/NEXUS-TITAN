@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import date
 from typing import Literal
 
 InstrumentType = Literal[
@@ -80,12 +81,15 @@ def calculate_indian_trade_costs(
     if (isinstance(price, bool) or not isinstance(price, (int, float))
             or isinstance(quantity, bool) or not isinstance(quantity, int)):
         raise ValueError("Price must be numeric and quantity must be a whole integer.")
-    if not (math.isfinite(price) and price > 0 and quantity > 0):
-        raise ValueError("Price and quantity must be finite and positive.")
+    if not (0 < price <= 1e9 and 1 <= quantity <= 10**9 and math.isfinite(price)
+            and price * quantity <= 1e15):
+        raise ValueError("Price, quantity and turnover must be finite and within research bounds.")
     if not isinstance(side, str) or side.upper() not in ("BUY", "SELL"):
         raise ValueError("side must be BUY or SELL.")
     if instrument not in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "FUTURES", "OPTIONS"):
         raise ValueError("Unsupported instrument type.")
+    if type(config) is not IndianCostConfig:
+        raise ValueError("Typed indicative cost configuration required.")
     config_numbers = (config.brokerage_pct, config.brokerage_flat_cap, config.gst_pct,
                       config.sebi_per_crore, config.stt_equity_delivery_pct,
                       config.stt_equity_intraday_sell_pct, config.stt_futures_sell_pct,
@@ -94,11 +98,21 @@ def calculate_indian_trade_costs(
                       config.exchange_turnover_options_pct, config.stamp_duty_equity_delivery_pct,
                       config.stamp_duty_equity_intraday_pct, config.stamp_duty_futures_pct,
                       config.stamp_duty_options_pct)
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+    if any(type(v) not in (int, float) or not 0 <= v <= 1e9 or not math.isfinite(v)
            for v in config_numbers):
-        raise ValueError("Cost configuration must contain finite non-negative rates and caps.")
-    if config.brokerage_flat_cap <= 0 or not config.version or not config.effective_date:
+        raise ValueError("Cost configuration must contain bounded finite non-negative rates and caps.")
+    percentages = (config.brokerage_pct, config.gst_pct, *config_numbers[4:])
+    if any(v > 100 for v in percentages) or config.sebi_per_crore > 10_000_000:
+        raise ValueError("Indicative percentage or per-crore rate exceeds numerical bounds.")
+    if (config.brokerage_flat_cap <= 0 or type(config.version) is not str
+            or not config.version.strip() or len(config.version) > 80
+            or type(config.effective_date) is not str or len(config.effective_date) != 10):
         raise ValueError("Cost schedule version/date and positive brokerage cap are required.")
+    try:
+        if date.fromisoformat(config.effective_date).isoformat() != config.effective_date:
+            raise ValueError("Noncanonical date")
+    except ValueError as exc:
+        raise ValueError("Cost schedule effective date must be ISO YYYY-MM-DD.") from exc
     turnover = price * quantity
     is_buy = side.upper() == "BUY"
     raw_brokerage = turnover * (config.brokerage_pct / 100.0)
