@@ -10,6 +10,8 @@ class Action(StrEnum):
     READ = "read"
     PAPER_TRADE = "paper_trade"
     LIVE_TRADE = "live_trade"
+    BROKER_CONNECT = "broker_connect"
+    LOAD_BROKER_CREDENTIALS = "load_broker_credentials"
     CHANGE_RISK_CONTROLS = "change_risk_controls"
     CHANGE_PERMISSIONS = "change_permissions"
 
@@ -34,6 +36,12 @@ def decide(action: Action, *, paper_trading_enabled: bool = False) -> Decision:
     changes to risk/permission controls always require a separate human
     approval workflow, which is intentionally not implemented in this phase.
     """
+    # Never accept serialized strings or truthy objects as authorization.
+    if type(action) is not Action or type(paper_trading_enabled) is not bool:
+        return Decision.DENY
+    # Connectivity and credential loading are explicitly unavailable in this build.
+    if action in (Action.BROKER_CONNECT, Action.LOAD_BROKER_CREDENTIALS):
+        return Decision.DENY
     if action in _ALWAYS_REQUIRES_APPROVAL:
         return Decision.REQUIRES_HUMAN_APPROVAL
     if action is Action.READ:
