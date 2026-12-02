@@ -31,6 +31,8 @@ class MarketDataValidationError(ValueError):
             problems.append("candles outside query bounds")
         if report.identity_mismatches:
             problems.append("symbol/timeframe identity mismatch")
+        if report.outside_session:
+            problems.append("candles outside configured session")
         super().__init__("market data validation failed: " + ", ".join(problems))
 
 
@@ -111,6 +113,10 @@ class MarketDataService:
         if not report.is_valid:
             raise MarketDataValidationError(report)
         if completed_as_of is not None:
+            if len({c.source for c in candles}) > 1:
+                raise MarketDataSourceContractError("mixed provider labels in completed feed")
+            if any(b.timestamp - a.timestamp < interval for a, b in zip(candles, candles[1:])):
+                raise MarketDataSourceContractError("overlapping completed candle intervals")
             try:
                 closes = tuple(c.timestamp + interval for c in candles)
             except OverflowError as exc:

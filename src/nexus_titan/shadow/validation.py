@@ -13,11 +13,11 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Iterable
+from decimal import Context, Decimal, localcontext
 
 
 def _timestamp(value: str) -> datetime:
-    if not isinstance(value, str) or not value.strip():
+    if type(value) is not str or not 1 <= len(value) <= 64 or not value.strip():
         raise ValueError("timestamp is required")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None or parsed.utcoffset() is None:
@@ -26,7 +26,7 @@ def _timestamp(value: str) -> datetime:
 
 
 def _money(value: float, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if type(value) not in (int, float) or not -1e12 <= value <= 1e12 or not math.isfinite(value):
         raise ValueError(f"{field} must be finite")
     return round(float(value), 2)
 
@@ -53,54 +53,97 @@ class Reconciliation:
 
 
 class ShadowEvidenceLedger:
-    """Append-only JSONL evidence log with monotonic timestamps and hash chaining."""
+    """Bounded single-writer JSONL evidence log; no concurrent writer lock or external anchor."""
+
+    _MAX_BYTES = 16 * 1024 * 1024
+    _MAX_LINE = 256 * 1024
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._last_timestamp: datetime | None = None
         self._last_hash = "0" * 64
-        if self.path.exists():
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                record = json.loads(line)
-                digest = record.pop("record_hash")
-                canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
-                if hashlib.sha256(canonical.encode()).hexdigest() != digest:
-                    raise ValueError("evidence ledger hash verification failed")
-                if record["previous_hash"] != self._last_hash:
-                    raise ValueError("evidence ledger chain verification failed")
-                self._last_hash = digest
-                self._last_timestamp = _timestamp(record["event"]["timestamp"])
+        _, self._last_hash, self._last_timestamp = self._replay()
 
-    def append(self, event: ShadowEvent) -> str:
+    @staticmethod
+    def _validate_event(event):
+        if type(event) is not ShadowEvent or type(event.payload) is not dict:
+            raise ValueError("typed shadow event and payload required")
         parsed = _timestamp(event.timestamp)
-        if self._last_timestamp and parsed < self._last_timestamp:
-            raise ValueError("event timestamps must be monotonic")
         try:
             day = date.fromisoformat(event.session_date)
         except (TypeError, ValueError) as exc:
             raise ValueError("session_date must be ISO YYYY-MM-DD") from exc
-        if parsed.astimezone(ZoneInfo("Asia/Kolkata")).date() != day:
+        if day.isoformat() != event.session_date or parsed.astimezone(ZoneInfo("Asia/Kolkata")).date() != day:
             raise ValueError("event timestamp must fall on the declared India session date")
-        if not event.event_type or not event.reference:
-            raise ValueError("event_type and reference are required")
+        if any(type(v) is not str or not 1 <= len(v) <= 128 or v.strip() != v
+               or not v.isprintable() for v in (event.event_type, event.reference)):
+            raise ValueError("bounded event_type and reference are required")
+        return parsed
+
+    def _replay(self):
+        events, head, previous = [], "0" * 64, None
+        if self.path.is_symlink():
+            raise ValueError("symlinked evidence ledger unsupported")
+        if not self.path.exists():
+            return events, head, previous
+        if not self.path.is_file() or self.path.stat().st_size > self._MAX_BYTES:
+            raise ValueError("invalid or oversized evidence ledger")
+        with self.path.open("rb") as stream:
+            total = 0
+            while True:
+                raw = stream.readline(self._MAX_LINE + 1)
+                if not raw:
+                    break
+                total += len(raw)
+                if total > self._MAX_BYTES or len(raw) > self._MAX_LINE or not raw.endswith(b"\n"):
+                    raise ValueError("oversized or incomplete evidence record")
+                try:
+                    record = json.loads(raw)
+                    if type(record) is not dict or set(record) != {"record_hash", "previous_hash", "event"}:
+                        raise ValueError("invalid evidence record")
+                    digest = record.pop("record_hash")
+                    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    if hashlib.sha256(canonical.encode()).hexdigest() != digest:
+                        raise ValueError("evidence ledger hash verification failed")
+                    if record["previous_hash"] != head:
+                        raise ValueError("evidence ledger chain verification failed")
+                    event = ShadowEvent(**record["event"])
+                    parsed = self._validate_event(event)
+                except (TypeError, KeyError, RecursionError, OverflowError) as exc:
+                    raise ValueError("invalid evidence record") from exc
+                if previous is not None and parsed < previous:
+                    raise ValueError("evidence timestamps must be monotonic")
+                events.append(event)
+                head, previous = digest, parsed
+        return events, head, previous
+
+    def _checked_replay(self):
+        events, head, previous = self._replay()
+        if head != self._last_hash or previous != self._last_timestamp:
+            raise ValueError("evidence ledger changed since open; reopen and inspect before continuing")
+        return events
+
+    def append(self, event: ShadowEvent) -> str:
+        self._checked_replay()
+        parsed = self._validate_event(event)
+        if self._last_timestamp and parsed < self._last_timestamp:
+            raise ValueError("event timestamps must be monotonic")
         record = {"previous_hash": self._last_hash, "event": asdict(event)}
         canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
         digest = hashlib.sha256(canonical.encode()).hexdigest()
-        with self.path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({**record, "record_hash": digest}, sort_keys=True, allow_nan=False) + "\n")
+        raw = (json.dumps({**record, "record_hash": digest}, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+        current_size = self.path.stat().st_size if self.path.exists() else 0
+        if len(raw) > self._MAX_LINE or current_size + len(raw) > self._MAX_BYTES:
+            raise ValueError("evidence ledger capacity exceeded")
+        with self.path.open("ab") as stream:
+            stream.write(raw)
         self._last_hash, self._last_timestamp = digest, parsed
         return digest
 
     def events(self, session_date: str | None = None) -> tuple[ShadowEvent, ...]:
-        if not self.path.exists():
-            return ()
-        result = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)["event"]
-            if session_date is None or row["session_date"] == session_date:
-                result.append(ShadowEvent(**row))
-        return tuple(result)
+        return tuple(event for event in self._checked_replay()
+                     if session_date is None or event.session_date == session_date)
 
 
 def reconcile_session(
@@ -120,11 +163,15 @@ def reconcile_session(
         date.fromisoformat(session_date)
     except ValueError as exc:
         raise ValueError("session_date must be ISO YYYY-MM-DD") from exc
-    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0
-           for v in (expected_event_count, observed_event_count)) or tol < 0:
-        raise ValueError("counts and tolerance must be non-negative")
-    expected = round(opening + pnl - charges, 2)
-    difference = round(closing - expected, 2)
+    if (any(type(v) is not int or not 0 <= v <= 1_000_000
+           for v in (expected_event_count, observed_event_count))
+            or type(tolerance) not in (int, float) or not 0 <= tolerance <= 0.01
+            or min(opening, closing, charges) < 0 or fees < 0
+            or opening_balance < 0 or closing_balance < 0):
+        raise ValueError("invalid balances, fees, counts or tolerance")
+    with localcontext(Context(prec=40)):
+        expected = float(Decimal(str(opening)) + Decimal(str(pnl)) - Decimal(str(charges)))
+        difference = float(Decimal(str(closing)) - Decimal(str(expected)))
     balanced = abs(difference) <= tol and expected_event_count == observed_event_count
     return Reconciliation(
         session_date=session_date, expected_closing_balance=expected,
@@ -141,8 +188,12 @@ def evaluate_shadow_readiness(
 ) -> dict:
     """Evidence gate only; it never promotes strategies or enables live trading."""
     values = (session_count, reconciled_sessions, closed_trades, minimum_sessions, minimum_trades)
-    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values):
-        raise ValueError("counts and thresholds must be non-negative integers")
+    if (any(type(v) is not int or not 0 <= v <= 1_000_000 for v in values)
+            or not 1 <= minimum_sessions or not 1 <= minimum_trades
+            or reconciled_sessions > session_count
+            or type(data_provenance_verified) is not bool
+            or type(execution_calibration_verified) is not bool):
+        raise ValueError("invalid counts, thresholds or evidence flags")
     checks = {
         "minimum_sessions": session_count >= minimum_sessions,
         "all_sessions_reconciled": reconciled_sessions == session_count,

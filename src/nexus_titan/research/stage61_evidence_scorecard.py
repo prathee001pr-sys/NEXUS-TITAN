@@ -27,7 +27,7 @@ from nexus_titan.data.stage59_futures_history import Stage59FuturesHistory
 from nexus_titan.research.stage60_purged_oos import (
     Stage60OfflineResearchReport, derive_stage60_directional_evidence,
 )
-from nexus_titan.simulation.stage58_execution_stress import Stage58ExecutionScenario
+from nexus_titan.simulation.stage58_execution_stress import Stage58ExecutionFragment, Stage58ExecutionScenario
 
 _SHA = re.compile(r"[a-f0-9]{64}\Z", re.ASCII)
 
@@ -152,13 +152,16 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
             or candidate.side not in ("BUY", "SELL")
             or candidate.status not in ("FILLED", "PARTIAL", "UNFILLED")
             or type(candidate.requested_lots) is not int
-            or candidate.requested_lots < 1
+            or not 1 <= candidate.requested_lots <= 1_000_000
             or not isinstance(candidate.schedule_version, str)
-            or not candidate.schedule_version.strip()
+            or not candidate.schedule_version.strip() or len(candidate.schedule_version) > 128
             or any(type(x) is not int or x < 0 for x in (
                 candidate.requested_quantity, candidate.filled_quantity,
                 candidate.remaining_quantity, candidate.observed_snapshots,
-            )) or candidate.requested_quantity == 0
+            )) or not 1 <= candidate.requested_quantity <= 1_000_000
+            or not 1 <= candidate.observed_snapshots <= 100
+            or candidate.requested_lots > candidate.requested_quantity
+            or candidate.requested_quantity % candidate.requested_lots
             or candidate.filled_quantity + candidate.remaining_quantity
             != candidate.requested_quantity
             or not isinstance(candidate.fragments, tuple)
@@ -173,6 +176,7 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
     if not all(_finite_nonnegative(v) for v in numeric):
         return False
     if (type(candidate.signed_mid_shortfall) not in (int, float)
+            or not -1e15 <= candidate.signed_mid_shortfall <= 1e15
             or not math.isfinite(candidate.signed_mid_shortfall)):
         return False
     if (abs(candidate.fill_ratio - candidate.filled_quantity
@@ -207,8 +211,9 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
     prior = None
     observed_events = set()
     for fragment in candidate.fragments:
-        if (not isinstance(fragment.event_id, str)
-                or not fragment.event_id.strip()
+        if (type(fragment) is not Stage58ExecutionFragment
+                or not isinstance(fragment.event_id, str)
+                or not fragment.event_id.strip() or len(fragment.event_id) > 80
                 or fragment.event_id in observed_events
                 or not isinstance(fragment.observed_at, datetime)
                 or fragment.observed_at.tzinfo is None
@@ -222,7 +227,10 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
         prior = fragment.observed_at
         cumulative += fragment.filled_quantity
         if (fragment.remaining_quantity != candidate.requested_quantity - cumulative
-                or cumulative > candidate.requested_quantity):
+                or cumulative > candidate.requested_quantity
+                or fragment.status != ("UNFILLED" if not fragment.filled_quantity else
+                    "FILLED" if not fragment.remaining_quantity else "PARTIAL")
+                or fragment.filled_quantity % (candidate.requested_quantity // candidate.requested_lots)):
             return False
         if (not _finite_nonnegative(fragment.notional)
                 or type(fragment.mid_shortfall) not in (int,float)
@@ -236,6 +244,7 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
                 return False
         else:
             if (fragment.fees is None
+                    or getattr(fragment.fees, "schedule_version", None) != candidate.schedule_version
                     or not _finite_nonnegative(fragment.fees.total_charges)
                     or not _finite_nonnegative(fragment.execution_price)
                     or fragment.execution_price == 0
