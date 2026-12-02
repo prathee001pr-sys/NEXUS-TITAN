@@ -41,10 +41,20 @@ def make_runs():
     return {"total_count": len(runs), "check_runs": runs}
 
 
+def make_comparison():
+    parent="a"*40
+    return {
+        "status":"ahead","ahead_by":1,"behind_by":0,"total_commits":1,
+        "base_commit":{"sha":parent},
+        "merge_base_commit":{"sha":parent},
+    }
+
+
 def install(monkeypatch, pr=None, runs=None, workflow_overrides=None,
-            run_overrides=None, final_pr=None):
+            run_overrides=None, final_pr=None, comparison=None):
     raw_pr = make_pr() if pr is None else pr
     raw_runs = make_runs() if runs is None else runs
+    raw_compare = make_comparison() if comparison is None else comparison
     workflow_overrides = workflow_overrides or {}
     run_overrides = run_overrides or {}
     pinned = dict(proof._WORKFLOW_BLOBS)
@@ -56,6 +66,8 @@ def install(monkeypatch, pr=None, runs=None, workflow_overrides=None,
         assert token == TOKEN
         assert path.startswith("/repos/" + REPO + "/")
         requests.append(path)
+        if "/compare/" in path:
+            return copy.deepcopy(raw_compare)
         if "/actions/runs/" in path:
             run_id = int(path.rsplit("/", 1)[1])
             target = (".github/workflows/secret-scan.yml"
@@ -96,6 +108,7 @@ def test_exact_head_authenticated_api_checks_allow_display_only(monkeypatch):
     result = verify()
     assert requests == [
         f"/repos/{REPO}/pulls/{PR}",
+        f"/repos/{REPO}/compare/{'a'*40}...{SHA}",
         f"/repos/{REPO}/contents/.github/workflows/ci.yml?ref={SHA}",
         f"/repos/{REPO}/contents/.github/workflows/secret-scan.yml?ref={SHA}",
         f"/repos/{REPO}/commits/{SHA}/check-runs?per_page=100",
@@ -409,3 +422,48 @@ def test_stable_pr_is_read_twice_and_result_is_still_display_only(monkeypatch):
     assert evidence.global_independent_risk_veto_verified is False
     assert evidence.production_ready is False
     assert evidence.live_trading_authorized is False
+
+
+@pytest.mark.parametrize("mutations", [
+    {"status": "behind"},
+    {"status": "diverged"},
+    {"status": "identical"},
+    {"status": None},
+    {"ahead_by": True},
+    {"ahead_by": 0},
+    {"ahead_by": 10_001},
+    {"behind_by": True},
+    {"behind_by": 1},
+    {"total_commits": 2},
+    {"total_commits": "1"},
+    {"base_commit": {}},
+    {"base_commit": {"sha": "f"*40}},
+    {"merge_base_commit": {}},
+    {"merge_base_commit": {"sha": "f"*40}},
+])
+def test_unrelated_behind_or_malformed_git_ancestry_refused(monkeypatch, mutations):
+    comparison=make_comparison()
+    comparison.update(mutations)
+    requests=install(monkeypatch, comparison=comparison)
+    with pytest.raises(GitHubEvidenceBlocked, match="verified descendant"):
+        verify()
+    assert requests == [
+        f"/repos/{REPO}/pulls/{PR}",
+        f"/repos/{REPO}/compare/{'a'*40}...{SHA}",
+    ]
+
+
+def test_valid_one_commit_descendant_is_verified_before_workflows(monkeypatch):
+    requests=install(monkeypatch, comparison=make_comparison())
+    evidence=verify()
+    assert requests[1]==f"/repos/{REPO}/compare/{'a'*40}...{SHA}"
+    assert evidence.github_api_source_checked is True
+    assert evidence.live_trading_authorized is False
+    assert evidence.owner_pwa_session_authenticated is False
+
+
+def test_missing_compare_response_fails_without_requesting_workflows(monkeypatch):
+    requests=install(monkeypatch,comparison={"status":"ahead"})
+    with pytest.raises(GitHubEvidenceBlocked, match="verified descendant"):
+        verify()
+    assert len(requests)==2

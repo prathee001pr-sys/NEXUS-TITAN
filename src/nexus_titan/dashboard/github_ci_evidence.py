@@ -147,6 +147,27 @@ def verify_github_draft_pr_ci(*, pr_number: int, head_sha: str,
     # Record a complete source revision identity at the beginning. PR base
     # and head are mutable while the several GitHub API calls below execute.
     initial_identity = (h["sha"], h["ref"], b["sha"], b["ref"])
+    # GitHub's comparison is authoritative for the commit DAG at this
+    # point in time. PR head SHA matching alone says nothing about base
+    # ancestry; reject diverged/behind/unrelated branches before CI review.
+    comparison = _get_github_json(
+        f"/repos/{_REPO}/compare/{b['sha']}...{head_sha}",
+        backend_github_token,
+    )
+    compared_base = comparison.get("base_commit")
+    compared_merge_base = comparison.get("merge_base_commit")
+    if (comparison.get("status") != "ahead"
+            or type(comparison.get("ahead_by")) is not int
+            or not 1 <= comparison["ahead_by"] <= 10_000
+            or type(comparison.get("behind_by")) is not int
+            or comparison["behind_by"] != 0
+            or type(comparison.get("total_commits")) is not int
+            or comparison["total_commits"] != comparison["ahead_by"]
+            or type(compared_base) is not dict
+            or compared_base.get("sha") != b["sha"]
+            or type(compared_merge_base) is not dict
+            or compared_merge_base.get("sha") != b["sha"]):
+        raise GitHubEvidenceBlocked("PR head is not a verified descendant of its base")
     # Pin the workflow content at the PR's exact commit before trusting
     # GitHub Actions green labels; callers may not replace a workflow with
     # an empty 'success' job on their feature branch.
