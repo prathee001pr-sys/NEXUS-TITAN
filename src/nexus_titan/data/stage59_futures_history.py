@@ -21,6 +21,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
+from nexus_titan.data.bounded_source import read_bounded_regular_file
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
 from nexus_titan.data.ohlcv import CandleQuery, OHLCVCandle
 from nexus_titan.data.quality import inspect_candle_batch
@@ -251,10 +252,9 @@ def preflight_stage59_futures_csv(
     if target.is_symlink() or not target.is_file() or target.resolve().parent != base:
         raise Stage59HistoryBlocked("Missing, linked or escaped original CSV")
     try:
-        with target.open("rb") as handle:
-            payload = handle.read(max_file_bytes + 1)
-    except OSError as exc:
-        raise Stage59HistoryBlocked("Unable to read the source file") from exc
+        payload = read_bounded_regular_file(target, max_file_bytes)
+    except (OSError, ValueError) as exc:
+        raise Stage59HistoryBlocked(f"Unable to read source (changed, linked or oversized): {exc}") from exc
     if not payload or len(payload) > max_file_bytes:
         raise Stage59HistoryBlocked("Empty or oversized futures CSV")
     checksum = hashlib.sha256(payload).hexdigest()

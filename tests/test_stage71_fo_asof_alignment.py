@@ -250,3 +250,38 @@ def test_cli_json_always_no_go(tmp_path):
     assert packet["mode"] == "STAGE71_NO_INPUTS_RESEARCH_NO_GO"
     assert packet["live_trading_enabled"] is False
     assert packet["broker_orders_transmitted"] == 0
+
+
+@pytest.mark.parametrize("flag",["source_licence_authenticated","exchange_metadata_authenticated",
+    "exchange_calendar_authenticated","external_vendor_verified","real_market_backtest_verified"])
+def test_174_nested_external_claims_rejected(tmp_path,flag):
+    future,catalog=fixtures(tmp_path)
+    part=catalog.partitions[0]
+    bad=replace(part,preflight=replace(part.preflight,**{flag:True}))
+    with pytest.raises(Stage71AlignmentBlocked,match="authority"):
+        align_stage71_fo_research_inputs(future,replace(catalog,partitions=(bad,)))
+
+
+def test_174_nested_source_digest_inventory_mismatch(tmp_path):
+    future,catalog=fixtures(tmp_path)
+    part=catalog.partitions[0]
+    records=part.preflight.source_file_sha256
+    bad=replace(part,preflight=replace(part.preflight,source_file_sha256=((records[0][0],"f"*64),)+records[1:]))
+    with pytest.raises(Stage71AlignmentBlocked,match="inventory"):
+        align_stage71_fo_research_inputs(future,replace(catalog,partitions=(bad,)))
+
+
+def test_174_overlapping_future_intervals_blocked(tmp_path):
+    future,catalog=fixtures(tmp_path)
+    bar=replace(future.candles[1],timestamp=future.candles[0].timestamp+timedelta(seconds=30))
+    bad=replace(future,candles=(future.candles[0],bar)+future.candles[2:])
+    with pytest.raises(Stage71AlignmentBlocked,match="overlap"):
+        align_stage71_fo_research_inputs(bad,catalog)
+
+
+def test_174_nested_grid_counts_reconciled(tmp_path):
+    future,catalog=fixtures(tmp_path)
+    part=catalog.partitions[0]
+    bad=replace(part,history=replace(part.history,expected_slots=99))
+    with pytest.raises(Stage71AlignmentBlocked,match="structural"):
+        align_stage71_fo_research_inputs(future,replace(catalog,partitions=(bad,)))

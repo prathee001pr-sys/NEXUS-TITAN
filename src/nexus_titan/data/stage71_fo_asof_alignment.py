@@ -145,8 +145,8 @@ def align_stage71_fo_research_inputs(
             raise Stage71AlignmentBlocked("Futures bar contract/timeframe drift")
         start = _aware(bar.timestamp, "Futures bar")
         end = start + interval
-        if previous_end is not None and end <= previous_end:
-            raise Stage71AlignmentBlocked("Futures bars duplicate or out of order")
+        if previous_end is not None and start < previous_end:
+            raise Stage71AlignmentBlocked("Futures bars overlap, duplicate or out of order")
         if end.astimezone(_IST).date() != start.astimezone(_IST).date():
             raise Stage71AlignmentBlocked("Futures bar crosses Indian session date")
         started.append(start)
@@ -163,6 +163,7 @@ def align_stage71_fo_research_inputs(
         raise Stage71AlignmentBlocked("Options catalog count/budget mismatch")
     rows: list[Stage71AlignedObservation] = []
     seen_ids: set[str] = set()
+    seen_source_hashes: set[str] = set()
     observed = 0
     for partition in catalog.partitions:
         preflight, history = partition.preflight, partition.history
@@ -172,16 +173,24 @@ def align_stage71_fo_research_inputs(
                 or preflight.dataset_id in seen_ids):
             raise Stage71AlignmentBlocked("Option partition underlying or dataset mismatch")
         seen_ids.add(preflight.dataset_id)
+        _no_external_approval(preflight, (
+            "source_licence_authenticated", "exchange_metadata_authenticated",
+            "exchange_calendar_authenticated", "external_vendor_verified",
+            "real_market_backtest_verified", "approved_for_strategy_promotion",
+        ), "Stage26")
         if (not isinstance(history.snapshots, tuple)
                 or type(preflight.snapshot_count) is not int
                 or preflight.snapshot_count != len(history.snapshots)
                 or preflight.snapshot_count < 1
+                or preflight.snapshot_count != preflight.expected_slots
+                or preflight.snapshot_count != history.expected_slots
                 or preflight.snapshot_count > max_aligned_observations
                 or history.approved_for_strategy_promotion is not False
                 or preflight.approved_for_strategy_promotion is not False
                 or preflight.live_orders_transmitted != 0):
             raise Stage71AlignmentBlocked("Options history structural/authority mismatch")
         seen_option_times: set[datetime] = set()
+        actual_hashes = []
         prior: datetime | None = None
         for snap in history.snapshots:
             if not isinstance(snap, ResearchOptionChainSnapshot) or not snap.quotes:
@@ -194,6 +203,10 @@ def align_stage71_fo_research_inputs(
             prior = when
             seen_option_times.add(when)
             sha = _digest(snap.sha256, "Option snapshot")
+            if sha in seen_source_hashes:
+                raise Stage71AlignmentBlocked("Replayed option source digest")
+            seen_source_hashes.add(sha)
+            actual_hashes.append(sha)
             if when < _aware(preflight.first_observed_at, "Option first") or when > _aware(preflight.last_observed_at, "Option last"):
                 raise Stage71AlignmentBlocked("Option snapshot outside inspected partition")
             if any(getattr(q, "underlying", None) != futures.underlying for q in snap.quotes):
@@ -221,6 +234,12 @@ def align_stage71_fo_research_inputs(
             if len(rows) > max_aligned_observations:
                 raise Stage71AlignmentBlocked("Combined aligned snapshot budget exceeded")
             observed += 1
+        declared = preflight.source_file_sha256
+        if (type(declared) is not tuple or len(declared) != len(actual_hashes)
+                or any(type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str
+                       for pair in declared)
+                or [_digest(pair[1], "Declared option source") for pair in declared] != actual_hashes):
+            raise Stage71AlignmentBlocked("Option source digest inventory mismatch")
         if (prior != _aware(preflight.last_observed_at, "Option last")
                 or min(seen_option_times) != _aware(preflight.first_observed_at, "Option first")):
             raise Stage71AlignmentBlocked("Option partition boundaries do not match")

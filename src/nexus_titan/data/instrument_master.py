@@ -123,10 +123,13 @@ class PointInTimeInstrumentMaster:
     ) -> PointInTimeContractSpec:
         target_date = date.fromisoformat(as_of[:10]) if isinstance(as_of, str) else as_of
         sym_clean = symbol.strip().upper()
-        for spec in self._specs:
-            if spec.symbol == sym_clean and (segment is None or spec.segment == segment):
-                if spec.effective_from <= target_date <= spec.effective_to:
-                    return spec
+        matches = [spec for spec in self._specs
+                   if spec.symbol == sym_clean and (segment is None or spec.segment == segment)
+                   and spec.effective_from <= target_date <= spec.effective_to]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous point-in-time contract metadata for {sym_clean}.")
+        if matches:
+            return matches[0]
         raise KeyError(f"No point-in-time contract spec found for {sym_clean} on {target_date.isoformat()}.")
 
     def resolve_lot_size(self, symbol: str, as_of: date | str, segment: SegmentType | None = None) -> int:
@@ -175,7 +178,7 @@ def build_nse_market_calendar(
         date(2026, 8, 15),  # Independence Day
         date(2026, 10, 2),  # Gandhi Jayanti
     })
-    special = muhurat_sessions or {
+    special = muhurat_sessions if muhurat_sessions is not None else {
         date(2026, 11, 8): (TradingSession(time(18, 0), time(19, 0)),),
     }
     return nse_equity_derivatives_baseline(holidays=default_holidays, special_sessions=special)

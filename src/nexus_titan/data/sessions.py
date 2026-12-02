@@ -39,13 +39,21 @@ class MarketCalendar:
         except ZoneInfoNotFoundError as exc:
             raise ValueError(f"unknown timezone: {self.timezone_name}") from exc
         for weekday, sessions in self.weekly_sessions.items():
-            if weekday not in range(7):
+            if type(weekday) is not int or weekday not in range(7):
                 raise ValueError("weekday keys must be between 0 and 6")
             self._validate_sessions(sessions)
         for day, sessions in (self.special_sessions or {}).items():
-            if not isinstance(day, date):
+            if type(day) is not date:
                 raise ValueError("special session keys must be dates")
             self._validate_sessions(sessions)
+
+        if any(type(day) is not date for day in self.holidays):
+            raise ValueError("Holiday keys must be dates")
+        # Detach from caller-owned mutable maps, not official exchange evidence.
+        object.__setattr__(self, "weekly_sessions", dict(self.weekly_sessions))
+        if self.special_sessions is not None:
+            object.__setattr__(self, "special_sessions", dict(self.special_sessions))
+        object.__setattr__(self, "holidays", frozenset(self.holidays))
 
     @staticmethod
     def _validate_sessions(sessions: tuple[TradingSession, ...]) -> None:
