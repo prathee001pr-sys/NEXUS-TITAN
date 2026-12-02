@@ -101,6 +101,8 @@ class AgentCreationEngine:
 
     @staticmethod
     def _normalize(raw: Mapping[str, Any]) -> AgentSpecification:
+        if not isinstance(raw, Mapping):
+            raise ValueError("Agent specification must be a mapping.")
         required = ("agent_id", "name", "purpose", "capabilities", "tools",
                     "inputs", "outputs", "coordination_with", "acceptance_criteria")
         missing = [key for key in required if key not in raw]
@@ -108,20 +110,34 @@ class AgentCreationEngine:
             raise ValueError("Missing agent specification fields: " + ", ".join(missing))
         def strings(key: str) -> tuple[str, ...]:
             value = raw[key]
-            if not isinstance(value, (list, tuple)) or not value:
-                raise ValueError(f"{key} must be a non-empty list.")
-            items = tuple(str(x).strip() for x in value)
+            if (not isinstance(value, (list, tuple)) or not 1 <= len(value) <= 64
+                    or any(type(x) is not str for x in value)):
+                raise ValueError(f"{key} must be a bounded non-empty string list.")
+            items = tuple(x.strip() for x in value)
             if any(not x or len(x) > 160 for x in items) or len(set(items)) != len(items):
                 raise ValueError(f"{key} contains blank, oversized, or duplicate values.")
             return items
+        if any(type(raw[key]) is not str for key in ("agent_id", "name", "purpose")):
+            raise ValueError("Agent identity, name and purpose must be strings.")
+        version = raw.get("version", 1)
+        if type(version) is not int or not 1 <= version <= 1_000_000:
+            raise ValueError("version must be a bounded positive integer.")
+        peers = raw["coordination_with"]
+        if (not isinstance(peers, (tuple, list)) or len(peers) > 64
+                or any(type(p) is not str or not _AGENT_ID.fullmatch(p.strip().upper())
+                       for p in peers)):
+            raise ValueError("Invalid coordination targets.")
+        peers = tuple(p.strip().upper() for p in peers)
+        if len(set(peers)) != len(peers):
+            raise ValueError("Duplicate coordination targets.")
         spec = AgentSpecification(
-            agent_id=str(raw["agent_id"]).strip().upper(),
-            name=str(raw["name"]).strip(), purpose=str(raw["purpose"]).strip(),
+            agent_id=raw["agent_id"].strip().upper(),
+            name=raw["name"].strip(), purpose=raw["purpose"].strip(),
             capabilities=strings("capabilities"), tools=strings("tools"),
             inputs=strings("inputs"), outputs=strings("outputs"),
-            coordination_with=tuple(str(x).strip().upper() for x in raw["coordination_with"]),
+            coordination_with=peers,
             acceptance_criteria=strings("acceptance_criteria"),
-            version=int(raw.get("version", 1)),
+            version=version,
         )
         if not _AGENT_ID.fullmatch(spec.agent_id):
             raise ValueError("agent_id must be 3-64 uppercase letters, digits, or underscores.")
@@ -168,6 +184,12 @@ class AgentCreationEngine:
         record = AgentCreationRecord(str(uuid.uuid4()), spec.agent_id, asdict(spec),
                                      prototype, status, checks, now)
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (db.execute("SELECT 1 FROM permanent_agent_registry WHERE agent_id=?",
+                           (spec.agent_id,)).fetchone()
+                    or db.execute("SELECT 1 FROM agent_creation_records WHERE agent_id=? AND status <> 'REJECTED'",
+                                  (spec.agent_id,)).fetchone()):
+                raise ValueError("An active proposal or registration already uses this agent ID.")
             db.execute("INSERT INTO agent_creation_records VALUES(?,?,?,?,?,?,?,?)", (
                 record.creation_id, record.agent_id,
                 json.dumps(record.specification, sort_keys=True),
@@ -206,15 +228,34 @@ class AgentCreationEngine:
 
     def review_and_register(self, creation_id: str, *, approved: bool,
                             approved_by: str) -> AgentCreationRecord:
-        if not isinstance(approved, bool) or not approved_by.strip():
+        if type(approved) is not bool or type(approved_by) is not str or not approved_by.strip() or len(approved_by) > 1000:
             raise ValueError("Explicit approval decision and named human approver are required.")
-        record = self.get_record(creation_id)
-        if record.status != "SANDBOX_PASSED":
-            raise ValueError("Only sandbox-passed proposals can be reviewed for registration.")
         now = datetime.now(timezone.utc).isoformat()
         new_status = "APPROVED_REGISTERED" if approved else "REJECTED"
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM agent_creation_records WHERE creation_id=?",
+                             (creation_id,)).fetchone()
+            if not row or row[4] != "SANDBOX_PASSED":
+                raise ValueError("Only sandbox-passed proposals can be reviewed for registration.")
+            record = AgentCreationRecord(row[0], row[1], json.loads(row[2]), json.loads(row[3]),
+                                         row[4], json.loads(row[5]), row[6], row[7])
             if approved:
+                spec = self._normalize(record.specification)
+                known = self.existing_agent_ids | {r[0] for r in db.execute(
+                    "SELECT agent_id FROM permanent_agent_registry")}
+                expected_prototype = {
+                    "kind": "declarative_non_executable_prototype",
+                    "agent_id": spec.agent_id,
+                    "workflow": ["validate_input", "invoke_allowlisted_tools", "validate_output", "emit_audit_event"],
+                    "tool_calls_are_simulated": True,
+                    "code_generated_or_executed": False,
+                    "runtime_registration": False,
+                }
+                if (spec.agent_id != record.agent_id or spec.agent_id in known
+                        or record.prototype != expected_prototype
+                        or not self._run_checks(spec, expected_prototype, known)["all_passed"]):
+                    raise PermissionError("Agent prototype no longer passes registration checks.")
                 db.execute("INSERT INTO permanent_agent_registry VALUES(?,?,?,?,?,?)", (
                     record.agent_id, json.dumps(record.specification, sort_keys=True),
                     int(record.specification["version"]), approved_by.strip(), now, creation_id))
