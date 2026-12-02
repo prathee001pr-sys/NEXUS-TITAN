@@ -19,6 +19,11 @@ from .stage194_holdout_trade_split import HoldoutTradeSplitReceipt
 _HEX = re.compile(r'[0-9a-f]{64}\Z')
 
 
+def _bounded_money(value: object) -> bool:
+    return (type(value) is Decimal and value.is_finite()
+            and value.copy_abs() < Decimal('1e21'))
+
+
 @dataclass(frozen=True, slots=True)
 class OfflinePortfolioEvidenceReceipt:
     accepted_for_synthetic_research_review: bool
@@ -42,8 +47,8 @@ def evaluate_offline_portfolio_gate(*, ledger: PortfolioReplayLedgerReceipt,
                                     promotion_requested: bool = False) -> OfflinePortfolioEvidenceReceipt:
     valid_ledger = (isinstance(ledger, PortfolioReplayLedgerReceipt)
                     and ledger.accepted is True and not ledger.blockers
-                    and type(ledger.trade_count) is int and ledger.trade_count >= 3
-                    and type(ledger.net_pnl) is Decimal and ledger.net_pnl.is_finite()
+                    and type(ledger.trade_count) is int and 3 <= ledger.trade_count <= 5000
+                    and _bounded_money(ledger.net_pnl)
                     and isinstance(ledger.ledger_sha256, str)
                     and _HEX.fullmatch(ledger.ledger_sha256))
     digest = ledger.ledger_sha256 if valid_ledger else ''
@@ -52,13 +57,15 @@ def evaluate_offline_portfolio_gate(*, ledger: PortfolioReplayLedgerReceipt,
         'linked closed-equity risk': isinstance(equity, EquityDrawdownReceipt)
             and equity.accepted is True and not equity.blockers
             and equity.ledger_sha256 == digest
-            and type(equity.ending_equity) is Decimal and equity.ending_equity.is_finite()
+            and _bounded_money(equity.ending_equity) and equity.ending_equity > 0
             and type(equity.max_drawdown_bps) is Decimal and equity.max_drawdown_bps.is_finite()
+            and 0 <= equity.max_drawdown_bps <= 10000
             and bool(equity.equity_sha256)
             and isinstance(equity.equity_sha256, str) and bool(_HEX.fullmatch(equity.equity_sha256)),
         'linked additional-cost scenario': isinstance(costs, ExtraCostStressReceipt)
             and costs.accepted is True and not costs.blockers and costs.ledger_sha256 == digest
-            and type(costs.stressed_net_pnl) is Decimal and costs.stressed_net_pnl.is_finite()
+            and bool(valid_ledger) and _bounded_money(costs.stressed_net_pnl)
+            and costs.stressed_net_pnl <= ledger.net_pnl
             and isinstance(costs.cost_sha256, str) and bool(_HEX.fullmatch(costs.cost_sha256)),
         'linked embargoed holdout': isinstance(split, HoldoutTradeSplitReceipt)
             and split.accepted is True and not split.blockers and split.ledger_sha256 == digest
@@ -71,8 +78,8 @@ def evaluate_offline_portfolio_gate(*, ledger: PortfolioReplayLedgerReceipt,
             and split.train_count + split.holdout_count == ledger.trade_count,
         'portfolio split reconciles net pnl': bool(valid_ledger)
             and isinstance(split, HoldoutTradeSplitReceipt)
-            and type(split.train_net_pnl) is Decimal and split.train_net_pnl.is_finite()
-            and type(split.holdout_net_pnl) is Decimal and split.holdout_net_pnl.is_finite()
+            and _bounded_money(split.train_net_pnl)
+            and _bounded_money(split.holdout_net_pnl)
             and split.train_net_pnl + split.holdout_net_pnl == ledger.net_pnl,
         'config fingerprint': isinstance(config_sha256, str) and bool(_HEX.fullmatch(config_sha256)),
         'provenance attestation': provenance_attested is True,

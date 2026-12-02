@@ -292,3 +292,41 @@ def test_stage188_duplicate_timestamp_blocks_even_distinct_event_ids():
     a = replace(fill_events('BUY')[0], quantity=1)
     b = replace(a, event_id='another')
     assert not fills(events=(a, b)).accepted
+
+
+# Continuation 158: bounded replay inputs and observation-age consistency.
+@pytest.mark.parametrize('field,value', [
+    ('entry_fills', None),
+    ('entry_fills', 7),
+    ('entry_fills', list(fill_events('BUY'))),
+    ('entry_fills', fill_events('BUY') * 1001),
+    ('entry_fills', (replace(fill_events('BUY')[0], event_id=[]),)),
+    ('entry_fills', (replace(fill_events('BUY')[0], filled_at=None),)),
+    ('exit_fills', None),
+    ('exit_fills', (replace(fill_events('SELL')[0], event_id={}),)),
+    ('exit_fills', ()),
+])
+def test_158_malformed_roundtrip_collections_fail_closed(field, value):
+    result = replay(**{field: value})
+    assert not result.accepted_for_offline_paper_review
+    assert result.net_pnl is None and result.replay_sha256 == ''
+    assert not result.live_trading_authorized
+
+
+def test_158_late_delivery_does_not_refresh_signal_quote():
+    qs = (replace(tape_quotes()[0], observed_at=T-timedelta(seconds=5)),
+          tape_quotes()[1])
+    tp = tape(qs)
+    s = replace(signal('BUY'), tape_sha256=tp.tape_sha256)
+    result = audit_causal_signal(s, quotes=qs, tape=tp)
+    assert not result.accepted and 'quote stale at decision' in result.blockers
+
+
+@pytest.mark.parametrize('millis,accepted', [(1500, True), (1501, False), (2000, False)])
+def test_158_replay_observation_age_at_fill_boundary(millis, accepted):
+    event = replace(fill_events('BUY')[0], filled_at=T+timedelta(milliseconds=millis))
+    result = replay(entry_fills=(event,))
+    assert result.accepted_for_offline_paper_review is accepted
+    if not accepted:
+        assert result.net_pnl is None and result.replay_sha256 == ''
+    assert not result.live_trading_authorized
