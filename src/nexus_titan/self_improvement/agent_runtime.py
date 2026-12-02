@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .agent_creation import _ALLOWED_TOOLS, _PROTECTED_CAPABILITIES
+from .agent_creation import AgentCreationEngine, _ALLOWED_TOOLS, _PROTECTED_CAPABILITIES
 
 
 def _now() -> str:
@@ -133,7 +133,9 @@ class AgentRuntime:
             raise AgentRuntimeError("Tool handler must be callable.")
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or not 1 <= max_attempts <= 3:
             raise AgentRuntimeError("max_attempts must be an integer from 1 to 3.")
-        self._tools[name] = RegisteredTool(name, handler, bool(retry_safe), max_attempts)
+        if type(retry_safe) is not bool:
+            raise AgentRuntimeError("retry_safe must be an explicit boolean.")
+        self._tools[name] = RegisteredTool(name, handler, retry_safe, max_attempts)
 
     def _approved_spec(self, agent_id: str) -> dict[str, Any]:
         with self._connect() as db:
@@ -148,10 +150,12 @@ class AgentRuntime:
             raise AgentRuntimeError("Approved agent specification is invalid.") from exc
         if not isinstance(spec, dict) or spec.get("agent_id") != agent_id:
             raise AgentRuntimeError("Approved agent registry entry failed integrity validation.")
-        if set(spec.get("capabilities", [])) & _PROTECTED_CAPABILITIES:
-            raise AgentRuntimeError("Agent specification contains protected capabilities.")
-        if not set(spec.get("tools", [])) <= _ALLOWED_TOOLS:
-            raise AgentRuntimeError("Agent specification includes an unapproved tool.")
+        try:
+            normalized = AgentCreationEngine._normalize(spec)
+        except (ValueError, PermissionError, TypeError) as exc:
+            raise AgentRuntimeError("Approved specification failed schema or permission checks.") from exc
+        if normalized.agent_id != agent_id:
+            raise AgentRuntimeError("Approved specification identity mismatch.")
         return spec
 
     def submit_task(self, agent_id: str, inputs: Mapping[str, Any],
@@ -184,13 +188,22 @@ class AgentRuntime:
         if idempotency_key is not None:
             if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 200:
                 raise AgentRuntimeError("idempotency_key must be a non-empty string up to 200 characters.")
+        if workflow_id is not None and (type(workflow_id) is not str
+                or not workflow_id.strip() or len(workflow_id) > 200):
+            raise AgentRuntimeError("workflow_id must be a bounded non-empty string.")
+        _json_safe(calls)
         task_id = str(uuid.uuid4())
         now = _now()
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if idempotency_key:
-                existing = db.execute("SELECT task_id FROM runtime_tasks WHERE idempotency_key=?",
+                existing = db.execute("SELECT task_id,agent_id,input_json,calls_json,workflow_id FROM runtime_tasks WHERE idempotency_key=?",
                                        (idempotency_key,)).fetchone()
                 if existing:
+                    if (existing["agent_id"] != agent_id or existing["workflow_id"] != workflow_id
+                            or existing["input_json"] != _json(normalized_inputs)
+                            or existing["calls_json"] != _json(calls)):
+                        raise AgentRuntimeError("Idempotency key conflicts with existing task payload.")
                     return str(existing["task_id"])
             db.execute("""INSERT INTO runtime_tasks
                 (task_id,idempotency_key,workflow_id,agent_id,input_json,calls_json,status,
@@ -211,6 +224,7 @@ class AgentRuntime:
         """Run one task. Completed idempotent tasks are returned without re-execution."""
         with self._lock:
             with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 row = db.execute("SELECT * FROM runtime_tasks WHERE task_id=?", (task_id,)).fetchone()
                 if row is None:
                     raise AgentRuntimeError("Unknown runtime task.")
@@ -220,6 +234,8 @@ class AgentRuntime:
                     return self._to_result(row)
                 if row["status"] == "RUNNING":
                     raise AgentRuntimeError("Task is already running; duplicate execution is blocked.")
+                if row["status"] != "PENDING":
+                    raise AgentRuntimeError("Unknown task state; execution blocked.")
                 agent_id = row["agent_id"]
                 inputs = json.loads(row["input_json"])
                 calls = json.loads(row["calls_json"])
@@ -266,9 +282,12 @@ class AgentRuntime:
     def _finish(self, task_id: str, status: str, output: Mapping[str, Any],
                 error: str | None, attempts: int, duration: float) -> None:
         with self._connect() as db:
-            db.execute("""UPDATE runtime_tasks SET status=?,output_json=?,error=?,attempts=?,
-                duration_ms=?,updated_at=? WHERE task_id=?""",
+            db.execute("BEGIN IMMEDIATE")
+            updated = db.execute("""UPDATE runtime_tasks SET status=?,output_json=?,error=?,attempts=?,
+                duration_ms=?,updated_at=? WHERE task_id=? AND status='RUNNING'""",
                 (status, _json(dict(output)), error, attempts, duration, _now(), task_id))
+            if updated.rowcount != 1:
+                raise AgentRuntimeError("Task is no longer running; terminal state preserved.")
             self._event(db, task_id, "TASK_" + status,
                         {"attempts": attempts, "duration_ms": duration, "error": error})
 
@@ -328,6 +347,8 @@ class AgentRuntime:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
             raise AgentRuntimeError("Inbox limit must be between 1 and 500.")
         with self._connect() as db:
+            if consume:
+                db.execute("BEGIN IMMEDIATE")
             rows = db.execute("""SELECT * FROM agent_messages WHERE to_agent=? AND consumed_at IS NULL
                 ORDER BY created_at,message_id LIMIT ?""", (agent_id, limit)).fetchall()
             messages = [{"message_id": r["message_id"], "workflow_id": r["workflow_id"],
@@ -349,6 +370,7 @@ class AgentRuntime:
     def recover_interrupted_tasks(self) -> int:
         """Fail stale RUNNING tasks closed; never replay possibly non-idempotent calls."""
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             rows = db.execute("SELECT task_id FROM runtime_tasks WHERE status='RUNNING'").fetchall()
             for row in rows:
                 db.execute("UPDATE runtime_tasks SET status='FAILED',error=?,updated_at=? WHERE task_id=?",

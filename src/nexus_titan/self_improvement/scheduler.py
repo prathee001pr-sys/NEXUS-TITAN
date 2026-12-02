@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -156,6 +157,7 @@ class ResearchScheduleStore:
         source_id = str(uuid.uuid4())
         next_run = now if run_immediately else now + timedelta(seconds=interval_seconds)
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM evolve_research_sources WHERE url=?",
                                   (normalized_url,)).fetchone()
             if existing:
@@ -214,9 +216,13 @@ class ResearchScheduleStore:
 
     def record_content_version(self, source_id: str, content_sha256: str,
                                learning_id: str, recorded_at: str | None = None) -> int:
-        if len(content_sha256) != 64 or not learning_id:
+        if (type(content_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", content_sha256)
+                or type(learning_id) is not str or not learning_id.strip() or len(learning_id) > 200):
             raise ValueError("A SHA-256 digest and learning_id are required.")
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM evolve_research_sources WHERE source_id=?", (source_id,)).fetchone():
+                raise ValueError("Unknown scheduled research source.")
             old = db.execute(
                 "SELECT version FROM evolve_knowledge_versions WHERE source_id=? AND content_sha256=?",
                 (source_id, content_sha256),

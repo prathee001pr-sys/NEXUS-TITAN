@@ -183,9 +183,22 @@ class LearningStore:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer.")
         term = _required_text(query, "query").casefold()
-        records = self.list_learnings(limit=max(limit, 100))
-        matches = [r for r in records if term in " ".join((r.topic, r.content, r.source, *r.tags)).casefold()]
-        return matches[:limit]
+        if len(term) > 1000 or limit > 1000:
+            raise ValueError("Memory search query and result limit are bounded to 1000.")
+        matches = []
+        # Stream ordered rows instead of only searching the newest 100 entries.
+        # Local research memory is untrusted evidence, not a permission source.
+        with self._connect() as db:
+            rows = db.execute("SELECT * FROM learnings ORDER BY learned_at DESC, learning_id DESC")
+            for row in rows:
+                record = LearningRecord(row["learning_id"], row["topic"], row["content"],
+                                        row["source"], row["learned_at"], row["confidence"],
+                                        row["evidence"], tuple(json.loads(row["tags_json"])))
+                if term in " ".join((record.topic, record.content, record.source, *record.tags)).casefold():
+                    matches.append(record)
+                    if len(matches) >= limit:
+                        break
+        return matches
 
 
 class TitanEvolveEngine:
