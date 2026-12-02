@@ -63,3 +63,53 @@ def test_170_live_prohibited():
         reconciliation=reconcile_quantities('1',('1',)),
         performance=audit_closed_trades(('10',),('1',)),dataset_verified=True,live_requested=True)
     assert not r.accepted_for_offline_review
+
+
+# Continuation 159: exact bounded arithmetic and evidence checks.
+import pytest
+from dataclasses import replace
+from decimal import localcontext
+
+@pytest.mark.parametrize('value', [True, 1, 1.0, '1e2', 'NaN', '1.000000001', ' 1', '1000000000000000000'])
+def test_159_invalid_quantity_formats_deny(value):
+    assert not reconcile_quantities(value, ('1',)).accepted
+    assert not reconcile_quantities('1', (value,)).accepted
+
+@pytest.mark.parametrize('fills', [None, [], '1', ('1',)*5001])
+def test_159_invalid_fill_collection_deny(fills):
+    assert not reconcile_quantities('1', fills).accepted
+
+@pytest.mark.parametrize('value', [True, 1, 1.0, '1e999999', 'NaN', '1.000000001', ' 1', '1000000000000000000'])
+def test_159_invalid_money_formats_deny(value):
+    assert not audit_closed_trades((value,), ('0',)).accepted
+    assert not audit_closed_trades(('1',), (value,)).accepted
+
+def test_159_trade_count_is_bounded():
+    assert not audit_closed_trades(('1',)*5001, ('0',)*5001).accepted
+
+def test_159_exact_arithmetic_is_independent_of_caller_precision():
+    with localcontext() as ctx:
+        ctx.prec = 3
+        rec = reconcile_quantities('100000000000000000.00000001',
+                                   ('100000000000000000', '0.00000001'))
+        perf = audit_closed_trades(('999999999999999999.00000001',
+                                    '-999999999999999999'), ('0', '0'))
+    assert rec.accepted and rec.filled == Decimal('100000000000000000.00000001')
+    assert perf.accepted and perf.net_pnl == Decimal('0.00000001')
+
+@pytest.mark.parametrize('component,field,value', [
+    ('alignment','accepted',1), ('alignment','errors',('unresolved',)),
+    ('fill','errors',('unresolved',)), ('fill','accepted',1),
+    ('reconciliation','filled',None), ('reconciliation','filled',Decimal('sNaN')),
+    ('reconciliation','filled',Decimal('-1')), ('reconciliation','errors',('unresolved',)),
+    ('performance','net_pnl',None), ('performance','net_pnl',Decimal('Infinity')),
+    ('performance','net_pnl',Decimal('1e22')), ('performance','errors',('unresolved',)),
+])
+def test_159_inconsistent_backtest_receipts_deny(component, field, value):
+    args = dict(alignment=audit_signal_alignment((T,),((T,T),)),
+                fill=audit_fill(side='BUY',reference_price=100,fill_price=100,max_adverse_bps=1),
+                reconciliation=reconcile_quantities('1',('1',)),
+                performance=audit_closed_trades(('10',),('1',)),dataset_verified=True)
+    args[component] = replace(args[component], **{field: value})
+    result = evaluate_backtest_evidence(**args)
+    assert not result.accepted_for_offline_review and component in result.blockers

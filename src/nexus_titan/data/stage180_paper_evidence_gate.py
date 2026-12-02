@@ -6,6 +6,7 @@ capital deployment, model promotion, or broker connectivity.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import re
 
 from .stage175_offline_review_gate import OfflineReviewReceipt
@@ -33,13 +34,33 @@ def evaluate_paper_evidence(
     cost_assumptions_verified: bool, real_fill_claimed: bool = False,
     live_requested: bool = False, promotion_requested: bool = False,
 ) -> PaperEvidenceReceipt:
-    """Consume explicit, independently verified read-only evidence receipts."""
+    """Screen supplied read-only receipts; structural checks do not authenticate them."""
+    def clean(receipt, kind):
+        return (type(receipt) is kind and receipt.accepted is True
+                and type(receipt.blockers) is tuple and not receipt.blockers)
+
+    def finite(value):
+        return type(value) is Decimal and value.is_finite()
+
+    def bps(value, *, positive=False):
+        return (finite(value) and (value > 0 if positive else value >= 0)
+                and value <= 10000)
+
     checks = {
         'prior offline review': isinstance(prior, OfflineReviewReceipt) and prior.accepted_for_offline_review is True and not prior.blockers and prior.live_trading_authorized is False,
-        'quote sanity': isinstance(quote, QuoteReceipt) and quote.accepted is True and not quote.blockers,
-        'liquidity': isinstance(liquidity, LiquidityReceipt) and liquidity.accepted is True and not liquidity.blockers,
-        'portfolio risk': isinstance(risk, PortfolioRiskReceipt) and risk.accepted is True and not risk.blockers,
-        'closed trade scorecard': isinstance(scorecard, ScorecardReceipt) and scorecard.accepted is True and not scorecard.blockers,
+        'quote sanity': clean(quote, QuoteReceipt) and finite(quote.midpoint)
+            and 0 < quote.midpoint < Decimal('1e18') and bps(quote.spread_bps),
+        'liquidity': clean(liquidity, LiquidityReceipt) and bps(liquidity.participation_bps, positive=True),
+        'portfolio risk': clean(risk, PortfolioRiskReceipt) and bps(risk.risk_bps, positive=True),
+        'closed trade scorecard': clean(scorecard, ScorecardReceipt)
+            and finite(scorecard.net_pnl) and finite(scorecard.expectancy)
+            and bps(scorecard.max_drawdown_bps)
+            and (scorecard.profit_factor is None or
+                 (finite(scorecard.profit_factor) and scorecard.profit_factor >= 0))
+            and (scorecard.profit_factor is not None or scorecard.net_pnl >= 0)
+            and ((scorecard.net_pnl == 0 and scorecard.expectancy == 0)
+                 or (scorecard.net_pnl > 0 and 0 < scorecard.expectancy <= scorecard.net_pnl)
+                 or (scorecard.net_pnl < 0 and scorecard.net_pnl <= scorecard.expectancy < 0)),
         'verified dataset digest': (
             isinstance(dataset_sha256, str) and bool(_DIGEST.fullmatch(dataset_sha256))
             and isinstance(verified_snapshot_sha256, str) and bool(_DIGEST.fullmatch(verified_snapshot_sha256))

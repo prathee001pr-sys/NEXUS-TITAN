@@ -232,3 +232,27 @@ def test_179_reject_net_pnl_exceeding_gross():
     fabricated = SettlementReceipt(True, Decimal('1'), Decimal('2'), ())
     result = audit_closed_trade_scorecard((fabricated,), opening_equity='100', max_drawdown_bps=100)
     assert not result.accepted
+
+
+@pytest.mark.parametrize('component,field,value,blocker', [
+    ('quote','midpoint',None,'quote sanity'),
+    ('quote','midpoint',Decimal('0'),'quote sanity'),
+    ('quote','spread_bps',Decimal('sNaN'),'quote sanity'),
+    ('quote','spread_bps',Decimal('-1'),'quote sanity'),
+    ('liquidity','participation_bps',Decimal('10001'),'liquidity'),
+    ('liquidity','participation_bps',Decimal('0'),'liquidity'),
+    ('risk','risk_bps',Decimal('10001'),'portfolio risk'),
+    ('risk','risk_bps',True,'portfolio risk'),
+    ('scorecard','net_pnl',Decimal('NaN'),'closed trade scorecard'),
+    ('scorecard','max_drawdown_bps',Decimal('10001'),'closed trade scorecard'),
+    ('scorecard','profit_factor',Decimal('-1'),'closed trade scorecard'),
+    ('scorecard','expectancy',Decimal('-1'),'closed trade scorecard'),
+    ('scorecard','expectancy',Decimal('3'),'closed trade scorecard'),
+    ('scorecard','net_pnl',Decimal('-2'),'closed trade scorecard'),
+])
+def test_159_paper_rejects_inconsistent_metrics(component, field, value, blocker):
+    from dataclasses import replace
+    fixtures = dict(quote=quote(), liquidity=liquidity(), risk=risk(), scorecard=scorecard())
+    result = paper(**{component: replace(fixtures[component], **{field: value})})
+    assert not result.accepted_for_offline_paper_review and blocker in result.blockers
+    assert not result.live_trading_authorized and not result.strategy_promotion_authorized
