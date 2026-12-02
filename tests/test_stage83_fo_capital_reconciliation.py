@@ -1,6 +1,7 @@
 """Stage83 one-file multi-F&O virtual account economics and NO-GO QA."""
 from __future__ import annotations
 
+from contextlib import closing
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -136,7 +137,8 @@ def test_tampered_sqlite_journal_rejected(tmp_path):
     path=tmp_path/"single.db"
     x=b(path)
     reserve(x,rid="nifty",symbol="NIFTYOPT",amount=100000)
-    with sqlite3.connect(path) as conn:
+    # sqlite3.Connection.__exit__ commits/rolls back but does not close.
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("UPDATE execution_head SET reserved_cents=1")
     with pytest.raises(Stage83LedgerMismatch,match="replay"):
         inspect_stage83_fo_account_reconciliation(x,research())
@@ -165,3 +167,42 @@ def test_invalid_stage76_budget_rejected(tmp_path,bad):
     r=replace(research(),total_hypothetical_debit_cents=bad)
     with pytest.raises(Stage83LedgerMismatch):
         inspect_stage83_fo_account_reconciliation(x,r)
+
+
+# Continuation 161: deterministic resource lifetime checks, independent of GC.
+@pytest.mark.parametrize("operation", ["normal", "rejected", "failed_transaction"])
+def test_161_book_connections_close_on_all_paths(tmp_path, monkeypatch, operation):
+    original_connect = sqlite3.connect
+    opened = []
+
+    def tracking_connect(*args, **kwargs):
+        conn = original_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
+    book = b(tmp_path / "tracked.db")
+    if operation == "normal":
+        reserve(book, rid="nifty", symbol="NIFTYOPT", amount=100000)
+        assert book.snapshot_local_synthetic_portfolio().reserved_cents == 100000
+    elif operation == "rejected":
+        # Reopen with a different capital scope; replay rejects it after opening.
+        from nexus_titan.operations.isolated_atomic_execution_book import Stage55SyntheticBookBlocked
+        with pytest.raises(Stage55SyntheticBookBlocked):
+            Stage55IsolatedSyntheticExecutionBook(
+                db_path=tmp_path / "tracked.db", account_id="qa-stage83",
+                starting_cents=CAP + 1, policy=Stage55SyntheticPolicy(),
+            )
+    else:
+        before = book.snapshot_local_synthetic_portfolio()
+        with pytest.raises(RuntimeError, match="synthetic interruption"):
+            with book._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE execution_head SET reserved_cents=1")
+                raise RuntimeError("synthetic interruption")
+        assert book.snapshot_local_synthetic_portfolio() == before
+
+    assert len(opened) >= 2
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            conn.execute("SELECT 1")
