@@ -7,6 +7,8 @@ import re
 from .stage186_quote_tape import TapeQuote, QuoteTapeReceipt, audit_quote_tape
 from .stage176_quote_sanity import parse_amount
 
+DEFAULT_MAX_QUOTE_AGE_MS = 1500
+
 
 @dataclass(frozen=True, slots=True)
 class SignalIntent:
@@ -41,7 +43,7 @@ class CausalSignalReceipt:
 
 
 def audit_causal_signal(signal: SignalIntent, *, quotes: tuple[TapeQuote, ...],
-                        tape: QuoteTapeReceipt, max_quote_age_ms: int = 1500) -> CausalSignalReceipt:
+                        tape: QuoteTapeReceipt, max_quote_age_ms: int = DEFAULT_MAX_QUOTE_AGE_MS) -> CausalSignalReceipt:
     failures: list[str] = []
     if not isinstance(signal, SignalIntent) or not isinstance(tape, QuoteTapeReceipt):
         failures.append('invalid signal or quote tape')
@@ -69,7 +71,7 @@ def audit_causal_signal(signal: SignalIntent, *, quotes: tuple[TapeQuote, ...],
     selected = available[-1] if available else None
     if selected is None or selected.quote_id != signal.quote_id:
         failures.append('signal did not use latest available quote')
-    elif type(max_quote_age_ms) is int and decision - selected.available_at.astimezone(timezone.utc) > timedelta(milliseconds=max_quote_age_ms):
+    elif type(max_quote_age_ms) is int and decision - selected.observed_at.astimezone(timezone.utc) > timedelta(milliseconds=max_quote_age_ms):
         failures.append('quote stale at decision')
     bid = parse_amount(selected.bid) if selected else None
     ask = parse_amount(selected.ask) if selected else None

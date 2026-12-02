@@ -234,3 +234,35 @@ def test_stage190_to_195_real_synthetic_integration():
     rows = (ClosedReplay('real_stage190_synthetic',t+timedelta(days=15),result),)
     checked = audit_portfolio_replay_ledger(rows)
     assert checked.accepted and checked.net_pnl == result.net_pnl == Decimal('18')
+
+
+@pytest.mark.parametrize('component,field,value', [
+    (0, 'trade_count', 5001),
+    (0, 'net_pnl', Decimal('1e25')),
+    (1, 'ending_equity', Decimal('0')),
+    (1, 'ending_equity', Decimal('-1')),
+    (1, 'ending_equity', Decimal('1e25')),
+    (1, 'max_drawdown_bps', Decimal('-1')),
+    (1, 'max_drawdown_bps', Decimal('10001')),
+    (1, 'max_drawdown_bps', Decimal('sNaN')),
+    (2, 'stressed_net_pnl', Decimal('20')),
+    (2, 'stressed_net_pnl', Decimal('-1e25')),
+    (3, 'train_net_pnl', Decimal('sNaN')),
+    (3, 'holdout_net_pnl', Decimal('1e25')),
+])
+def test_158_impossible_portfolio_evidence_denies(component, field, value):
+    items = list(receipts())
+    items[component] = replace(items[component], **{field: value})
+    result = gate(items=items)
+    assert not result.accepted_for_synthetic_research_review
+    assert result.blockers and result.evidence_sha256 == ''
+    assert not result.live_trading_authorized
+
+
+def test_158_zero_extra_cost_remains_valid():
+    t = trades()
+    l, eq, _, split = receipts(t)
+    c = audit_extra_cost_stress(t, ledger=l, extra_cost_per_roundtrip='0',
+                                max_acceptable_loss='50')
+    assert c.accepted and c.stressed_net_pnl == l.net_pnl
+    assert gate(items=(l, eq, c, split)).accepted_for_synthetic_research_review

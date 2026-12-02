@@ -6,12 +6,13 @@ backtest certification is created by this function. All receipts are synthetic.
 from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
-from datetime import datetime, timezone
+from datetime import timedelta, timezone
+from bisect import bisect_right
 import hashlib
 import json
 from .stage185_derivatives_review_gate import DerivativesReviewReceipt
 from .stage186_quote_tape import TapeQuote, audit_quote_tape
-from .stage187_causal_signal import SignalIntent, audit_causal_signal
+from .stage187_causal_signal import SignalIntent, audit_causal_signal, DEFAULT_MAX_QUOTE_AGE_MS
 from .stage188_synthetic_fill import SyntheticFillEvent, audit_synthetic_fills
 from .stage189_synthetic_roundtrip import audit_synthetic_roundtrip
 
@@ -52,32 +53,35 @@ def replay_synthetic_roundtrip(*, quotes: tuple[TapeQuote, ...], contract_id: st
     if not entry.accepted or not exit.accepted:
         blockers.append('causality or quote provenance failed')
         return E2EPaperReplayReceipt(False, None, '', tuple(blockers))
-    # A synthetic fill cannot silently keep using an older quote after a newer
-    # quote becomes available. This is a reproducible conservative replay rule.
+    # Validate bounded fill collections and their typed event identities before
+    # iterating, comparing or indexing them. Stage188 rejects malformed input.
+    entry_fill = audit_synthetic_fills(entry_fills, signal=entry)
+    exit_fill = audit_synthetic_fills(exit_fills, signal=exit)
+    if not entry_fill.accepted or not exit_fill.accepted:
+        return E2EPaperReplayReceipt(False, None, '', ('invalid synthetic fill events',))
+
+    # The validated tape is sorted by availability. Binary search avoids
+    # rescanning the entire tape per event. Old observations remain stale even
+    # if they were delivered recently or no newer observation has arrived.
+    availability = tuple(q.available_at.astimezone(timezone.utc) for q in quotes)
+    max_age = timedelta(milliseconds=DEFAULT_MAX_QUOTE_AGE_MS)
     for label, intent, fills in (('entry', entry, entry_fills), ('exit', exit, exit_fills)):
         for event in fills:
-            if not isinstance(event, SyntheticFillEvent) or not isinstance(event.filled_at, datetime) or event.filled_at.tzinfo is None or event.filled_at.utcoffset() is None:
-                blockers.append(f'{label}: invalid fill timestamp or record')
-                break
-            fresh = [q for q in quotes if q.available_at.astimezone(timezone.utc) <= event.filled_at.astimezone(timezone.utc)]
-            if not fresh or fresh[-1].quote_id != intent.quote_id:
+            stamp = event.filled_at.astimezone(timezone.utc)
+            pos = bisect_right(availability, stamp) - 1
+            if pos < 0 or quotes[pos].quote_id != intent.quote_id:
                 blockers.append(f'{label}: newer quote arrived before synthetic fill')
                 break
-    if (isinstance(entry_fills, tuple) and isinstance(exit_fills, tuple)
-            and all(isinstance(f, SyntheticFillEvent) for f in entry_fills + exit_fills)):
-        all_ids = [f.event_id for f in entry_fills + exit_fills]
-        if len(set(all_ids)) != len(all_ids):
-            blockers.append('duplicate fill event across roundtrip')
-    if (entry.decision_at is not None and exit.decision_at is not None
-            and entry_fills and isinstance(entry_fills[-1], SyntheticFillEvent)
-            and isinstance(entry_fills[-1].filled_at, datetime)
-            and entry_fills[-1].filled_at.tzinfo is not None
-            and exit.decision_at <= entry_fills[-1].filled_at):
+            if stamp - quotes[pos].observed_at.astimezone(timezone.utc) > max_age:
+                blockers.append(f'{label}: observed quote stale at synthetic fill')
+                break
+    all_ids = [f.event_id for f in entry_fills + exit_fills]
+    if len(set(all_ids)) != len(all_ids):
+        blockers.append('duplicate fill event across roundtrip')
+    if exit.decision_at <= entry_fill.last_fill_at:
         blockers.append('exit intent predates completed entry fill')
     if blockers:
         return E2EPaperReplayReceipt(False, None, '', tuple(blockers))
-    entry_fill = audit_synthetic_fills(entry_fills, signal=entry)
-    exit_fill = audit_synthetic_fills(exit_fills, signal=exit)
     roundtrip = audit_synthetic_roundtrip(entry=entry_fill, exit=exit_fill,
                                          multiplier=contract_multiplier,
                                          entry_fees=entry_fees, exit_fees=exit_fees)
