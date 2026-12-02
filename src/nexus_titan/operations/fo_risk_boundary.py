@@ -178,6 +178,8 @@ class SyntheticFORiskBoundary:
                      "data_age": self.max_data_age_seconds, "ttl": self.permit_ttl_seconds})
 
     def review(self, operation, telemetry, now_epoch, stopped, order_symbols):
+        if type(operation) is not SyntheticFOOperation or type(stopped) is not bool:
+            raise SyntheticFORiskBlocked("Typed operation and explicit kill-switch state required")
         if stopped:
             raise SyntheticFORiskBlocked("Local kill switch veto")
         if type(now_epoch) is not int or now_epoch < 1:
@@ -207,6 +209,10 @@ class SyntheticFORiskBoundary:
             raise SyntheticFORiskBlocked("Synthetic fill price or tick veto")
 
     def verify(self, permit, operation, *, scope, revision, tip, risk_revision, now_epoch):
+        if (type(operation) is not SyntheticFOOperation or type(now_epoch) is not int
+                or now_epoch < 1 or type(revision) is not int or revision < 0
+                or type(risk_revision) is not int or risk_revision < 0):
+            raise SyntheticFORiskBlocked("Typed operation, clock and journal revisions required")
         if not isinstance(permit, SyntheticFORiskPermit):
             raise SyntheticFORiskBlocked("Mandatory signed synthetic risk permit missing")
         ints = (permit.book_revision, permit.risk_revision, permit.issued_epoch, permit.expires_epoch)
@@ -219,7 +225,9 @@ class SyntheticFORiskBoundary:
                 or permit.expires_epoch - permit.issued_epoch != self.permit_ttl_seconds):
             raise SyntheticFORiskBlocked("Stale or mismatched synthetic risk permit")
         expected = hmac.new(self.verification_key, _json(permit.payload()).encode(), hashlib.sha256).hexdigest()
-        if not isinstance(permit.signature_hex, str) or not hmac.compare_digest(expected, permit.signature_hex):
+        if (type(permit.signature_hex) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", permit.signature_hex) is None
+                or not hmac.compare_digest(expected, permit.signature_hex)):
             raise SyntheticFORiskBlocked("Invalid synthetic risk signature")
 
     def position_contract(self, symbol):
