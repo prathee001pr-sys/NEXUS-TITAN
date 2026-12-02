@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal,InvalidOperation
 import hashlib
 import json
+from .stage176_quote_sanity import parse_amount
 
 @dataclass(frozen=True,slots=True)
 class VetoPolicy:
@@ -40,8 +41,9 @@ def fingerprint_veto_policy(policy:VetoPolicy)->str:
     if type(policy) is not VetoPolicy:
         return ''
     fields={k:getattr(policy,k) for k in policy.__dataclass_fields__}
-    if not (all(type(fields[k]) is int for k in ('max_drawdown_bps','max_daily_loss_bps','max_open_exposure_bps','max_market_age_ms'))
-            and type(policy.require_emergency_stop_clear) is bool):
+    if not (all(type(fields[k]) is int and 1<=fields[k]<=10000 for k in ('max_drawdown_bps','max_daily_loss_bps','max_open_exposure_bps'))
+            and type(policy.max_market_age_ms) is int and 1<=policy.max_market_age_ms<=60000
+            and policy.require_emergency_stop_clear is True):
         return ''
     return hashlib.sha256(json.dumps(fields,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
@@ -63,8 +65,8 @@ def audit_independent_risk_veto(policy:VetoPolicy,snapshot:VetoSnapshot,*,
     if type(snapshot) is VetoSnapshot:
         for name in ('drawdown_bps','daily_loss_bps','open_exposure_bps'):
             s=getattr(snapshot,name)
-            try: v=Decimal(s) if type(s) is str else Decimal('NaN')
-            except InvalidOperation:v=Decimal('NaN')
+            try: v=parse_amount(s) if type(s) is str else Decimal('NaN')
+            except (ValueError,InvalidOperation):v=Decimal('NaN')
             vals.append(v)
         checks['finite nonnegative metrics']=all(v.is_finite() and 0<=v<=100000 for v in vals)
         checks['valid market age']=type(snapshot.market_age_ms) is int and snapshot.market_age_ms>=0

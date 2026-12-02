@@ -174,3 +174,58 @@ def test_215_unapproved_risk_policy_change_blocked():
 def test_215_mismatched_execution_baseline_blocked():
     a=all_valid();a['execution']=replace(a['execution'],evidence_sha256='f'*64)
     assert not evaluate_evolve_safety_no_go(**a).eligible_for_internal_offline_research_review
+
+
+# Continuation 162: bounded research inputs and exact holdout accounting.
+def test_162_raw_hypothesis_padding_rejected():
+    c=replace(sample_candidate(),hypothesis=' '*1001+'valid hypothesis text')
+    assert not audit_evolve_candidate(c).eligible_for_offline_research
+
+def test_162_case_variant_self_review_rejected():
+    c=sample_candidate()
+    r=replace(sample_review(c),reviewer_id=c.proposer_id.upper())
+    assert not audit_evolve_review(c,r).eligible_for_offline_research
+
+@pytest.mark.parametrize('component,field,value', [
+    ('candidate_receipt','candidate_sha256',None),
+    ('candidate_receipt','candidate_sha256','z'*64),
+    ('candidate_receipt','candidate_sha256',123),
+    ('candidate_receipt','code_execution_authorized',True),
+    ('candidate_receipt','risk_change_authorized',True),
+    ('candidate_receipt','live_trading_authorized',True),
+    ('review_receipt','review_sha256',None),
+    ('review_receipt','review_sha256','Z'*64),
+    ('review_receipt','reviewer_identity_authenticated',True),
+    ('review_receipt','autonomous_execution_authorized',True),
+    ('review_receipt','strategy_promotion_authorized',True),
+])
+def test_162_holdout_rejects_malformed_or_privileged_receipts(component,field,value):
+    a=all_valid()
+    a[component]=replace(a[component],**{field:value})
+    result=audit_evolve_holdout(a['observations'],candidate=a['candidate_receipt'],review=a['review_receipt'])
+    assert not result.eligible_for_offline_research and result.blockers and not result.evidence_sha256
+
+@pytest.mark.parametrize('value',['1e-999999',' 1','+1','0.000000001','9'*1000])
+def test_162_holdout_rejects_noncanonical_money(value):
+    a=all_valid()
+    p=a['observations'][:2]+(replace(a['observations'][2],net_pnl=value),a['observations'][3])
+    assert not audit_evolve_holdout(p,candidate=a['candidate_receipt'],review=a['review_receipt']).eligible_for_offline_research
+    assert not audit_evolve_holdout(a['observations'],candidate=a['candidate_receipt'],review=a['review_receipt'],max_holdout_loss=value).eligible_for_offline_research
+
+def test_162_holdout_exact_under_low_decimal_precision():
+    from decimal import localcontext
+    a=all_valid()
+    p=a['observations'][:2]+(replace(a['observations'][2],net_pnl='99999999.00000001'),replace(a['observations'][3],net_pnl='-99999999'))
+    with localcontext() as ctx:
+        ctx.prec=3
+        result=audit_evolve_holdout(p,candidate=a['candidate_receipt'],review=a['review_receipt'])
+    assert result.eligible_for_offline_research and result.holdout_net_pnl==Decimal('0.00000001')
+
+@pytest.mark.parametrize('value',['1e-999999','+1',' 1','0.000000001','9'*1000])
+def test_162_veto_rejects_noncanonical_metrics(value):
+    result=audit_independent_risk_veto(sample_policy(),replace(sample_snapshot(),drawdown_bps=value))
+    assert not result.eligible_for_offline_risk_review and not result.veto_sha256
+
+@pytest.mark.parametrize('field,value',[('max_drawdown_bps',0),('max_daily_loss_bps',10001),('max_open_exposure_bps',-1),('max_market_age_ms',60001),('require_emergency_stop_clear',False)])
+def test_162_invalid_policy_cannot_be_fingerprinted(field,value):
+    assert fingerprint_veto_policy(replace(sample_policy(),**{field:value}))==''
