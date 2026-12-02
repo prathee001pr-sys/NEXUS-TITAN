@@ -26,15 +26,23 @@ class ReconciliationReport:
     live_authorized: bool = False
 
 
+def _valid_id(value):
+    return (type(value) is str and 1 <= len(value) <= 128
+            and value.strip() == value and value.isprintable())
+
+
 def reconcile_shadow_orders(
     orders,
     fills,
 ) -> ReconciliationReport:
-    if not isinstance(orders, (list, tuple)):
+    if type(orders) not in (list, tuple):
         raise TypeError("Orders must be a sequence")
 
-    if not isinstance(fills, (list, tuple)):
+    if type(fills) not in (list, tuple):
         raise TypeError("Fills must be a sequence")
+
+    if len(orders) > 100_000 or len(fills) > 100_000:
+        raise ValueError("Shadow batch exceeds bounded evidence size")
 
     reasons = []
     order_map = {}
@@ -47,10 +55,9 @@ def reconcile_shadow_orders(
             raise TypeError("PaperOrder required")
 
         if (
-            type(order.order_id) is not str
-            or not order.order_id.strip()
+            not _valid_id(order.order_id)
             or type(order.quantity) is not int
-            or order.quantity <= 0
+            or not 1 <= order.quantity <= 1_000_000
         ):
             raise ValueError("Invalid order")
 
@@ -65,15 +72,13 @@ def reconcile_shadow_orders(
             raise TypeError("PaperFill required")
 
         if (
-            type(fill.fill_id) is not str
-            or not fill.fill_id.strip()
-            or type(fill.order_id) is not str
-            or not fill.order_id.strip()
+            not _valid_id(fill.fill_id)
+            or not _valid_id(fill.order_id)
             or type(fill.quantity) is not int
-            or fill.quantity <= 0
+            or not 1 <= fill.quantity <= 1_000_000
             or type(fill.price) not in (int, float)
+            or not 1e-8 <= fill.price <= 1e9
             or not isfinite(fill.price)
-            or fill.price <= 0
         ):
             raise ValueError("Invalid fill")
 
