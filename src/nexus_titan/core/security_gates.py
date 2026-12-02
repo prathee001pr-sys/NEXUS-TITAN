@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 from contextlib import closing
 import time
@@ -42,7 +43,12 @@ class CryptographicApprovalVerifier:
     ) -> None:
         if not isinstance(secret_key, str) or len(secret_key.strip()) < 16:
             raise ValueError("secret_key must be at least 16 characters.")
-        roles = tuple(str(role).strip() for role in allowed_roles)
+        if type(allowed_roles) is not tuple or not 1 <= len(allowed_roles) <= 128:
+            raise ValueError("allowed_roles must be a bounded tuple")
+        if any(type(role) is not str or not 1 <= len(role) <= 128 or not role.isprintable()
+               for role in allowed_roles):
+            raise ValueError("allowed_roles must contain bounded text labels")
+        roles = tuple(role.strip() for role in allowed_roles)
         if not roles or any(not role for role in roles):
             raise ValueError("allowed_roles must contain non-empty role names.")
         self._secret = secret_key.encode("utf-8")
@@ -97,16 +103,16 @@ class CryptographicApprovalVerifier:
         snapshot_hash: str, ttl_seconds: int = 900, now_epoch: int | None = None,
     ) -> SignedApprovalToken:
         fields = (token_id, actor, target_entity_id, snapshot_hash)
-        if any(not isinstance(item, str) or not item.strip() for item in fields):
+        if any(type(item) is not str or not item.strip() or not item.isprintable() for item in fields):
             raise ValueError("token_id, actor, target_entity_id, and snapshot_hash are required.")
-        if not isinstance(role, str) or role not in self.allowed_roles:
+        if type(role) is not str or role not in self.allowed_roles:
             raise PermissionError(f"Role '{role}' is not authorized to sign approvals.")
         if any(len(item) > 512 for item in fields):
             raise ValueError("Approval token string fields exceed the 512-character limit.")
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 10 <= ttl_seconds <= 86_400:
             raise ValueError("ttl_seconds must be an integer between 10 seconds and 24 hours.")
-        if now_epoch is not None and (isinstance(now_epoch, bool) or not isinstance(now_epoch, int)):
-            raise ValueError("now_epoch must be an integer epoch timestamp.")
+        if now_epoch is not None and (type(now_epoch) is not int or not 0 <= now_epoch <= 10**12):
+            raise ValueError("now_epoch must be a bounded integer epoch timestamp.")
         issued = int(time.time()) if now_epoch is None else now_epoch
         expires = issued + ttl_seconds
         mac = self._compute_mac(token_id, actor, role, target_entity_id, snapshot_hash, issued, expires)
@@ -127,7 +133,7 @@ class CryptographicApprovalVerifier:
         independent operator/control-plane boundary before exposing it.
         """
         subject = self._revocation_subject(token_id, "Token ID")
-        if now_epoch is not None and (type(now_epoch) is not int or now_epoch < 0):
+        if now_epoch is not None and (type(now_epoch) is not int or not 0 <= now_epoch <= 10**12):
             raise PermissionError("Invalid revocation timestamp")
         current = int(time.time()) if now_epoch is None else now_epoch
         db = self._connect()
@@ -149,7 +155,7 @@ class CryptographicApprovalVerifier:
         Does NOT recall already accepted paper orders or fill history.
         """
         subject = self._revocation_subject(actor, "Actor label")
-        if now_epoch is not None and (type(now_epoch) is not int or now_epoch < 0):
+        if now_epoch is not None and (type(now_epoch) is not int or not 0 <= now_epoch <= 10**12):
             raise PermissionError("Invalid revocation timestamp")
         current = int(time.time()) if now_epoch is None else now_epoch
         db = self._connect()
@@ -190,20 +196,21 @@ class CryptographicApprovalVerifier:
         expected_snapshot_hash: str, now_epoch: int | None = None,
     ) -> bool:
         """Verify token fields/signature and atomically consume token_id exactly once."""
-        if now_epoch is not None and (isinstance(now_epoch, bool) or not isinstance(now_epoch, int)):
-            raise PermissionError("now_epoch must be an integer epoch timestamp.")
+        if now_epoch is not None and (type(now_epoch) is not int or not 0 <= now_epoch <= 10**12):
+            raise PermissionError("now_epoch must be a bounded integer epoch timestamp.")
         current = int(time.time()) if now_epoch is None else now_epoch
-        if not isinstance(token, SignedApprovalToken):
+        if type(token) is not SignedApprovalToken:
             raise PermissionError("Approval token has an invalid type.")
-        if any(not isinstance(value, str) or not value.strip() for value in (
+        if any(type(value) is not str or not 1 <= len(value) <= 512 or not value.strip()
+               or not value.isprintable() for value in (
             token.token_id, token.actor, token.role, token.target_entity_id,
             token.snapshot_hash, token.signature_hex,
         )):
             raise PermissionError("Approval token contains missing or invalid fields.")
         if token.role not in self.allowed_roles:
             raise PermissionError(f"Unauthorized signer role: {token.role}")
-        if (isinstance(token.issued_at_epoch, bool) or not isinstance(token.issued_at_epoch, int)
-                or isinstance(token.expires_at_epoch, bool) or not isinstance(token.expires_at_epoch, int)):
+        if (type(token.issued_at_epoch) is not int or not 0 <= token.issued_at_epoch <= 10**12
+                or type(token.expires_at_epoch) is not int or not 0 <= token.expires_at_epoch <= 10**12 + 86400):
             raise PermissionError("Approval token validity timestamps must be integers.")
         if token.issued_at_epoch > current:
             raise PermissionError("Approval token is not yet valid.")
@@ -216,7 +223,7 @@ class CryptographicApprovalVerifier:
             token.token_id, token.actor, token.role, token.target_entity_id,
             token.snapshot_hash, token.issued_at_epoch, token.expires_at_epoch,
         )
-        if not hmac.compare_digest(token.signature_hex, expected_mac):
+        if re.fullmatch(r"[0-9a-f]{64}", token.signature_hex) is None or not hmac.compare_digest(token.signature_hex, expected_mac):
             raise PermissionError("Invalid cryptographic signature on approval token.")
 
         db = self._connect()
@@ -281,11 +288,21 @@ def evaluate_g0_to_g9_quality_gates(
     live_trading_disabled: bool = True,
 ) -> dict[str, Any]:
     """Evaluate gates from explicit evidence; never infer a pass from a hard-coded count."""
-    if not live_trading_disabled:
+    if live_trading_disabled is not True:
         raise PermissionError("CRITICAL: G9 Zero-Live Release Gate violated — live trading must remain disabled.")
     if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (tests_passed, tests_total)):
         raise ValueError("tests_passed and tests_total must be non-negative integers.")
 
+    flags = (golden_accounting_reconciled, shadow_50k_reconciled, test_run_success,
+             test_run_attempted, source_api_parity_verified, has_licensed_15yr_dataset,
+             futures_options_golden_fixtures_passed, approval_replay_protection_verified,
+             stale_feed_protection_verified, kill_switch_verified, daily_loss_lockout_verified,
+             microstructure_golden_fixtures_passed, has_external_pentest_signoff,
+             ops_recovery_verified, multi_day_shadow_observation_verified, owner_release_signed)
+    if any(type(flag) is not bool for flag in flags):
+        raise ValueError("Evidence flags must be explicit booleans")
+    if tests_passed > tests_total and tests_total != 0:
+        raise ValueError("Passed tests exceed total tests")
     full_test_pass = test_run_success and tests_total > 0 and tests_passed == tests_total
     g0_status = "PASSED_CODE_VERIFIED" if full_test_pass else ("FAILED" if test_run_attempted else "EXTERNAL_INPUT_REQUIRED")
     approval_safety = all((approval_replay_protection_verified, stale_feed_protection_verified,
