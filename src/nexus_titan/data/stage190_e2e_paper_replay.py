@@ -53,6 +53,8 @@ def replay_synthetic_roundtrip(*, quotes: tuple[TapeQuote, ...], contract_id: st
     if not entry.accepted or not exit.accepted:
         blockers.append('causality or quote provenance failed')
         return E2EPaperReplayReceipt(False, None, '', tuple(blockers))
+    if entry_signal.signal_id == exit_signal.signal_id:
+        return E2EPaperReplayReceipt(False, None, '', ('duplicate entry/exit signal identity',))
     # Validate bounded fill collections and their typed event identities before
     # iterating, comparing or indexing them. Stage188 rejects malformed input.
     entry_fill = audit_synthetic_fills(entry_fills, signal=entry)
@@ -87,7 +89,7 @@ def replay_synthetic_roundtrip(*, quotes: tuple[TapeQuote, ...], contract_id: st
                                          entry_fees=entry_fees, exit_fees=exit_fees)
     if not roundtrip.accepted or roundtrip.settlement is None:
         blockers.append('fill or closed settlement failed')
-    if (not isinstance(independent_review, DerivativesReviewReceipt)
+    if (type(independent_review) is not DerivativesReviewReceipt
             or independent_review.accepted_for_offline_paper_review is not True
             or independent_review.blockers or independent_review.live_trading_authorized is not False
             or independent_review.autonomous_execution_authorized is not False
