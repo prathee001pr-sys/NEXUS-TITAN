@@ -6,6 +6,7 @@ adapter imports the V6 catalogue through explicit non-conflicting module names.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 from typing import Any, Literal
 
 from nexus_titan.research.backtest import InstrumentType
@@ -36,6 +37,48 @@ class StrategyComparison:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _finite_metric(value: object) -> bool:
+    return type(value) in (float, int) and -1e12 <= value <= 1e12 and math.isfinite(value)
+
+
+def _valid_evidence(evidence: StrategyEvidence) -> bool:
+    return (type(evidence) is StrategyEvidence
+            and type(evidence.strategy_key) is str
+            and evidence.strategy_key in AVAILABLE_STRATEGIES
+            and type(evidence.total_oos_trades) is int
+            and 0 <= evidence.total_oos_trades <= 10_000_000
+            and _finite_metric(evidence.compounded_oos_return_pct)
+            and _finite_metric(evidence.worst_fold_drawdown_pct)
+            and evidence.worst_fold_drawdown_pct >= 0
+            and type(evidence.fold_returns_pct) is tuple
+            and len(evidence.fold_returns_pct) == 3
+            and all(_finite_metric(value) for value in evidence.fold_returns_pct)
+            and type(evidence.cost_model) is str
+            and evidence.cost_model in ("INDIAN_STATUTORY", "FLAT_BROKERAGE")
+            and type(evidence.instrument_type) is str)
+
+
+def _comparison_reasons(baseline, candidate, sample_size, min_trades):
+    if not _valid_evidence(baseline) or not _valid_evidence(candidate):
+        return ("Invalid strategy evidence.",)
+    reasons = []
+    if (baseline.strategy_key == candidate.strategy_key
+            or baseline.cost_model != candidate.cost_model
+            or baseline.instrument_type != candidate.instrument_type):
+        reasons.append("Comparison scope differs or strategy is identical.")
+    if (type(sample_size) is not int
+            or sample_size != min(baseline.total_oos_trades, candidate.total_oos_trades)
+            or sample_size < min_trades):
+        reasons.append(f"Insufficient paired OOS trade evidence: {sample_size} < {min_trades} or count mismatch.")
+    if candidate.validation_verdict != "ROBUST_CANDIDATE":
+        reasons.append(f"Candidate verdict is {candidate.validation_verdict}, not ROBUST_CANDIDATE.")
+    if candidate.compounded_oos_return_pct <= baseline.compounded_oos_return_pct:
+        reasons.append("Candidate did not improve compounded out-of-sample return.")
+    if candidate.worst_fold_drawdown_pct > baseline.worst_fold_drawdown_pct + 0.25:
+        reasons.append("Candidate worsened worst-fold drawdown by more than 0.25 percentage points.")
+    return tuple(reasons)
 
 
 class StrategyExperimentRunner:
@@ -129,16 +172,8 @@ class StrategyExperimentRunner:
             stop_loss_pct=stop_loss_pct, target_pct=target_pct, instrument_lot_size=instrument_lot_size,
         )
         sample_size = min(baseline.total_oos_trades, candidate.total_oos_trades)
-        reasons: list[str] = []
-        if sample_size < self.min_oos_trades:
-            reasons.append(f"Insufficient paired OOS trade evidence: {sample_size} < {self.min_oos_trades}.")
-        if candidate.validation_verdict != "ROBUST_CANDIDATE":
-            reasons.append(f"Candidate verdict is {candidate.validation_verdict}, not ROBUST_CANDIDATE.")
-        if candidate.compounded_oos_return_pct <= baseline.compounded_oos_return_pct:
-            reasons.append("Candidate did not improve compounded out-of-sample return.")
-        if candidate.worst_fold_drawdown_pct > baseline.worst_fold_drawdown_pct + 0.25:
-            reasons.append("Candidate worsened worst-fold drawdown by more than 0.25 percentage points.")
-        return StrategyComparison(baseline, candidate, sample_size, not reasons, tuple(reasons))
+        reasons = _comparison_reasons(baseline, candidate, sample_size, self.min_oos_trades)
+        return StrategyComparison(baseline, candidate, sample_size, not reasons, reasons)
 
     def evaluate_all(
         self,
@@ -221,8 +256,11 @@ class StrategyExperimentRunner:
     @staticmethod
     def create_improvement_proposal(engine, comparison: StrategyComparison):
         """Create an auditable proposal from an eligible comparison; never promotes it."""
-        if not comparison.eligible_for_proposal:
-            raise PermissionError("Strategy comparison is not eligible: " + " ".join(comparison.reasons))
+        if (type(comparison) is not StrategyComparison
+                or comparison.eligible_for_proposal is not True or comparison.reasons
+                or _comparison_reasons(comparison.baseline, comparison.candidate,
+                                       comparison.sample_size, 30)):
+            raise PermissionError("Strategy comparison is not eligible for a research proposal.")
         return engine.propose_improvement(
             title=f"Evaluate {comparison.candidate.strategy_name} against {comparison.baseline.strategy_name}",
             description="Candidate showed stronger multi-fold out-of-sample evidence in the controlled strategy comparison.",

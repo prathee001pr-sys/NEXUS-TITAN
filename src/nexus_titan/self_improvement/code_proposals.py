@@ -117,7 +117,9 @@ class CodeChangeProposalManager:
         research_root = (root / "src/nexus_titan/research").resolve()
         if research_root not in target.parents or not target.is_file():
             raise PermissionError("Resolved target must remain inside src/nexus_titan/research/.")
-        if not rationale.strip() or not candidate_source.strip():
+        if (type(rationale) is not str or type(candidate_source) is not str
+                or not rationale.strip() or not candidate_source.strip()
+                or len(rationale) > 10000 or len(candidate_source) > 200000):
             raise ValueError("rationale and candidate_source are required.")
         self._validate_source(candidate_source)
         base = target.read_bytes()
@@ -150,15 +152,21 @@ class CodeChangeProposalManager:
         return current_hash == row[1]
 
     def mark_reviewed(self, change_id: str, reviewed_by: str, accepted: bool) -> CodeChangeProposal:
-        if not reviewed_by.strip() or not isinstance(accepted, bool):
+        if type(reviewed_by) is not str or not reviewed_by.strip() or len(reviewed_by) > 1000 or type(accepted) is not bool:
             raise ValueError("A reviewer and explicit boolean decision are required.")
         status = "ACCEPTED_FOR_MANUAL_MERGE" if accepted else "REJECTED"
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM code_change_proposals WHERE change_id=?", (change_id,)).fetchone()
             if not row:
                 raise ValueError("Unknown code change proposal.")
             if row[6] != "PROPOSED_FOR_REVIEW":
                 raise ValueError("Only unreviewed code proposals can be reviewed.")
+            if accepted:
+                if (type(row[5]) is not str or len(row[5]) > 200000
+                        or hashlib.sha256(row[5].encode("utf-8")).hexdigest() != row[4]):
+                    raise ValueError("Stored candidate source does not match its recorded digest.")
+                self._validate_source(row[5])
             db.execute("UPDATE code_change_proposals SET status=?, reviewed_by=? WHERE change_id=?",
                        (status, reviewed_by.strip(), change_id))
             db.execute("INSERT INTO audit_log(event,entity_type,entity_id,details_json,created_at) VALUES(?,?,?,?,?)",

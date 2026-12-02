@@ -108,14 +108,15 @@ class StrategyEvidenceRegistry:
 
     def record(self, strategy_key: str, regime: str, observations: int, net_return_pct: float,
                max_drawdown_pct: float, sharpe_ratio: float | None, source: str) -> StrategyRegimeEvidence:
-        if not strategy_key.strip() or not regime.strip() or not source.strip():
+        if any(type(v) is not str or not v.strip() or len(v) > 1000
+               for v in (strategy_key, regime, source)):
             raise ValueError("strategy_key, regime and source are required.")
-        if isinstance(observations, bool) or not isinstance(observations, int) or observations < 1:
+        if isinstance(observations, bool) or not isinstance(observations, int) or not 1 <= observations <= 10_000_000:
             raise ValueError("observations must be a positive integer.")
         values = [net_return_pct, max_drawdown_pct]
         if sharpe_ratio is not None:
             values.append(sharpe_ratio)
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not -1e12 <= v <= 1e12 or not math.isfinite(v) for v in values):
             raise ValueError("Performance values must be finite numbers.")
         if max_drawdown_pct < 0:
             raise ValueError("max_drawdown_pct cannot be negative.")
@@ -128,6 +129,8 @@ class StrategyEvidenceRegistry:
 
     def recommend(self, regime: str, min_observations: int = 30,
                   max_drawdown_limit_pct: float = 10.0) -> StrategyRecommendation:
+        if type(regime) is not str or not regime.strip() or len(regime) > 1000:
+            raise ValueError("A bounded regime is required.")
         if isinstance(min_observations, bool) or not isinstance(min_observations, int) or min_observations < 30:
             raise ValueError("min_observations must be an integer of at least 30.")
         if isinstance(max_drawdown_limit_pct, bool) or not isinstance(max_drawdown_limit_pct, (int, float)) or not math.isfinite(max_drawdown_limit_pct) or max_drawdown_limit_pct < 0:
@@ -138,15 +141,18 @@ class StrategyEvidenceRegistry:
                 MAX(max_drawdown_pct),
                 SUM(COALESCE(sharpe_ratio, 0) * observations) / SUM(observations)
                 FROM strategy_regime_evidence WHERE regime=? GROUP BY strategy_key""",
-                (regime.upper(),)).fetchall()
+                (regime.strip().upper(),)).fetchall()
         eligible = []
         for key, count, avg_return, worst_dd, avg_sharpe in rows:
-            if count >= min_observations and worst_dd <= max_drawdown_limit_pct:
+            if (type(count) is int and count >= min_observations
+                    and all(type(v) in (float, int) and -1e12 <= v <= 1e12 and math.isfinite(v)
+                            for v in (avg_return, worst_dd, avg_sharpe))
+                    and 0 <= worst_dd <= max_drawdown_limit_pct):
                 score = float(avg_return) + 0.25 * float(avg_sharpe) - 0.5 * float(worst_dd)
                 eligible.append((score, key, count))
         if not eligible:
-            return StrategyRecommendation(regime.upper(), None, None, 0, "NO_RECOMMENDATION",
+            return StrategyRecommendation(regime.strip().upper(), None, None, 0, "NO_RECOMMENDATION",
                 f"No strategy has at least {min_observations} regime-specific observations within the drawdown limit.")
         score, key, count = max(eligible, key=lambda row: (row[0], row[2], row[1]))
-        return StrategyRecommendation(regime.upper(), key, round(score, 4), int(count), "RESEARCH_CANDIDATE",
+        return StrategyRecommendation(regime.strip().upper(), key, round(score, 4), int(count), "RESEARCH_CANDIDATE",
             "Evidence-weighted research suggestion only; independent validation and human approval remain mandatory.")
