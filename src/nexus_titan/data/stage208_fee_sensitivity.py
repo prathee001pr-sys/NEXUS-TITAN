@@ -8,9 +8,41 @@ from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
 import json
+import re
 
 from .stage176_quote_sanity import parse_amount
 from .stage207_liquidity_fill import LiquidityFillReceipt
+
+_SHA = re.compile(r'[0-9a-f]{64}\Z')
+
+
+def _bounded_decimal(value: object, *, upper: int, positive: bool = False) -> bool:
+    return (type(value) is Decimal and value.is_finite()
+            and (value > 0 if positive else value >= 0)
+            and value <= upper)
+
+
+def _valid_synthetic_fill(fill: object) -> bool:
+    """Structural check only; Stage210 must still replay the underlying fill."""
+    return (
+        type(fill) is LiquidityFillReceipt
+        and fill.accepted is True and not fill.blockers
+        and fill.live_trading_authorized is False
+        and type(fill.snapshot_sha256) is str and bool(_SHA.fullmatch(fill.snapshot_sha256))
+        and type(fill.fill_sha256) is str and bool(_SHA.fullmatch(fill.fill_sha256))
+        and type(fill.side) is str and fill.side in ('BUY', 'SELL')
+        and type(fill.requested_quantity) is int
+        and type(fill.filled_quantity) is int
+        and type(fill.unfilled_quantity) is int
+        and 1 <= fill.filled_quantity <= fill.requested_quantity <= 1_000_000
+        and fill.unfilled_quantity == fill.requested_quantity - fill.filled_quantity
+        and type(fill.fully_filled) is bool
+        and fill.fully_filled == (fill.unfilled_quantity == 0)
+        and _bounded_decimal(fill.execution_notional, upper=10**24, positive=True)
+        and _bounded_decimal(fill.average_price, upper=10**18, positive=True)
+        and _bounded_decimal(fill.adverse_slippage_bps, upper=10_000)
+        and fill.average_price == fill.execution_notional / fill.filled_quantity
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,10 +82,7 @@ def audit_fee_sensitivity(fill: LiquidityFillReceipt, *, scenario: FeeScenario,
     def rejected():
         return FeeSensitivityReceipt(False, '', '', None, None, None, None, None,
                                      None, None, None, None, tuple(errors))
-    if (type(fill) is not LiquidityFillReceipt or not fill.accepted or fill.blockers
-            or not fill.fill_sha256 or fill.filled_quantity <= 0
-            or fill.execution_notional is None or not fill.execution_notional.is_finite()
-            or fill.execution_notional <= 0 or fill.side not in ('BUY', 'SELL')):
+    if not _valid_synthetic_fill(fill):
         errors.append('missing accepted synthetic fill')
     if type(scenario) is not FeeScenario:
         errors.append('missing scenario')

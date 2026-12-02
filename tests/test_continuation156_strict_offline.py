@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
      "tests/test_stage88_combined_fo_reliability.py",
      "tests/test_stage89_synthetic_option_close.py"),
     ("tests/test_stage201_205_batch.py",),
-], ids=["fo-gateway", "recovery", "fo-data-intake"])
+    ("tests/test_stage206_210_batch.py",),
+], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution"])
 def test_strict_offline_regression_group(files):
     env = dict(os.environ)
     env.pop("PYTEST_ADDOPTS", None)

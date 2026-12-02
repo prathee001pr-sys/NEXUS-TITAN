@@ -76,7 +76,8 @@ def audit_depth_snapshot(snapshot: DepthSnapshot, *, decision_at: datetime,
         observed, available, decision = map(_utc, (snapshot.observed_at, snapshot.available_at, decision_at))
         if observed > available or available > decision:
             errors.append('future or out-of-order depth clock')
-        if type(max_age_ms) is int and 0 <= max_age_ms <= 86_400_000 and decision - available > timedelta(milliseconds=max_age_ms):
+        if type(max_age_ms) is int and 0 <= max_age_ms <= 86_400_000 and decision - observed > timedelta(milliseconds=max_age_ms):
+            # Delivery time cannot refresh an old observation.
             errors.append('stale depth at decision')
     except (TypeError, ValueError, OverflowError):
         errors.append('invalid depth clock')
