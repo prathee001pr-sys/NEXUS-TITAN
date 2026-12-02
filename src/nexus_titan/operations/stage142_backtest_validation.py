@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from math import isfinite
+from decimal import Context, Decimal, localcontext
 
 
 @dataclass(frozen=True)
@@ -31,8 +32,8 @@ def validate_backtest_execution(
 
     if (
         type(tolerance) not in (int, float)
+        or not 0 <= tolerance <= 0.01
         or not isfinite(tolerance)
-        or tolerance < 0
     ):
         raise ValueError("Invalid tolerance")
 
@@ -47,40 +48,26 @@ def validate_backtest_execution(
 
     if any(
         type(value) not in (int, float)
+        or not -1e12 <= value <= 1e12
         or not isfinite(value)
         for value in fields
     ):
         raise ValueError("Invalid financial value")
 
-    costs = (
-        execution.brokerage
-        + execution.taxes_fees
-        + execution.spread_cost
-        + execution.slippage_cost
-    )
-
-    if not isfinite(costs):
-        raise ValueError("Cost overflow")
-
-    if any(
-        value < 0
-        for value in (
-            execution.brokerage,
-            execution.taxes_fees,
-            execution.spread_cost,
-            execution.slippage_cost,
-        )
-    ):
+    if any(value < 0 for value in fields[1:5]):
         raise ValueError("Negative execution cost")
 
-    net = execution.gross_pnl - costs
-
-    if not isfinite(net):
-        raise ValueError("Net P&L overflow")
-
+    # Use the supplied decimal representations rather than cancellation-prone
+    # binary float subtraction; isolate this audit from the caller's context.
+    with localcontext(Context(prec=80)):
+        gross, brokerage, taxes, spread, slippage, reported = (
+            Decimal(str(value)) for value in fields
+        )
+        costs = brokerage + taxes + spread + slippage
+        net = gross - costs
+        mismatch = abs(net - reported) > Decimal(str(tolerance))
     reasons = []
-
-    if abs(net - execution.reported_net_pnl) > tolerance:
+    if mismatch:
         reasons.append("net_pnl_mismatch")
 
     if costs == 0:

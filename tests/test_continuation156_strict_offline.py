@@ -33,7 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
     ("tests/test_option_chain_ingest.py", "tests/test_stage26_historical_fo_bundle.py",
      "tests/test_stage44_historical_fo_catalog.py", "tests/test_stage59_futures_history.py",
      "tests/test_stage71_fo_asof_alignment.py", "tests/test_sessions.py"),
-], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import"])
+    ("tests/test_stage142_backtest_validation.py", "tests/test_stage58_execution_stress.py",
+     "tests/test_stage60_purged_oos_research.py", "tests/test_stage61_fo_evidence_scorecard.py"),
+], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import", "fo-oos-replay"])
 def test_strict_offline_regression_group(files):
     env = dict(os.environ)
     env.pop("PYTEST_ADDOPTS", None)

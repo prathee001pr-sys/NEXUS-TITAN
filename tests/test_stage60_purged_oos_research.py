@@ -449,3 +449,25 @@ def test_stage60_smoke_script_no_real_futures_backtest():
     assert data["banknifty"]["strategy_promotion_authorized"] is False
     assert data["live_orders_transmitted"] == 0
     assert data["production_ready"] is False
+
+
+def test_177_fixed_ma_is_independent_of_ambient_decimal_precision(tmp_path):
+    from decimal import localcontext
+    h,contract,cal=_fixture(tmp_path)
+    expected=inspect_stage60_purged_oos(h,contract=contract,calendar=cal)
+    with localcontext() as ctx:
+        ctx.prec=3
+        actual=inspect_stage60_purged_oos(h,contract=contract,calendar=cal)
+    assert actual==expected
+
+
+@pytest.mark.parametrize("flag,value",[
+    ("full_exchange_universe_coverage_verified",True),
+    ("fill_or_backtest_performance_verified",True),
+    ("licence_authenticated",0),
+    ("live_orders_transmitted",False),
+])
+def test_177_all_source_authority_flags_are_strict(tmp_path,flag,value):
+    h,contract,cal=_fixture(tmp_path)
+    with pytest.raises(Stage60ResearchBlocked,match="authority"):
+        inspect_stage60_purged_oos(replace(h,**{flag:value}),contract=contract,calendar=cal)

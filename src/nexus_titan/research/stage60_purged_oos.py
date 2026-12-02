@@ -18,7 +18,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 
 from nexus_titan.data.historical_fo_catalog import HistoricalCatalogResult
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
@@ -128,6 +128,93 @@ class Stage60OfflineResearchReport:
     live_orders_transmitted: int = 0
     live_trading_enabled: bool = False
     production_ready: bool = False
+    research_config: Stage60ResearchConfig = Stage60ResearchConfig()
+
+
+def derive_stage60_directional_evidence(history: Stage59FuturesHistory, config: Stage60ResearchConfig):
+    """Reproduce local directional folds and digest; no source authentication."""
+    if type(config) is not Stage60ResearchConfig:
+        raise Stage60ResearchBlocked("Typed Stage60 config required")
+    # Revalidate even an operator-supplied frozen config.
+    config.__post_init__()
+    rows = history.candles
+    if type(rows) is not tuple or not 2 <= len(rows) <= 1000:
+        raise Stage60ResearchBlocked("Invalid bounded candle sequence")
+    n = len(rows)
+    for row in rows:
+        price = row.close
+        if (type(price) is not Decimal or not price.is_finite()
+                or not 0 < price <= Decimal("1000000000")
+                or price.as_tuple().exponent < -8 or len(price.as_tuple().digits) > 18):
+            raise Stage60ResearchBlocked("Invalid bounded closing price")
+    with localcontext(Context(prec=28)):
+        folds = []
+        cursor = config.initial_train_bars
+        for fold_index in range(config.max_folds):
+            first_test = cursor + config.embargo_bars
+            last_test_exclusive = first_test + config.holdout_bars
+            if last_test_exclusive > n:
+                break
+            observed = []
+            neutral = flat_misses = 0
+            # Predict only with data available at the origin bar's close.
+            # Origin AND label target must be inside the same held-out fold.
+            for origin in range(first_test, last_test_exclusive - 1):
+                # Compare rational means without rounded division or full prefix copies.
+                fast = sum(x.close for x in rows[origin+1-config.fast_ma_bars:origin+1]) * config.slow_ma_bars
+                slow = sum(x.close for x in rows[origin+1-config.slow_ma_bars:origin+1]) * config.fast_ma_bars
+                prediction = 1 if fast > slow else -1 if fast < slow else 0
+                if prediction == 0:
+                    neutral += 1
+                    continue
+                target, current = rows[origin+1].close, rows[origin].close
+                actual = 1 if target > current else -1 if target < current else 0
+                if actual == 0:
+                    flat_misses += 1
+                observed.append(Stage60DirectionalObservation(
+                    origin_at=rows[origin].timestamp,
+                    target_at=rows[origin + 1].timestamp,
+                    prediction=prediction,
+                    actual_next_close_direction=actual,
+                    correct=actual == prediction,
+                ))
+            correct = sum(1 for x in observed if x.correct)
+            count = len(observed)
+            folds.append(Stage60Fold(
+                fold_number=fold_index + 1,
+                training_last_at=rows[cursor - 1].timestamp,
+                embargo_first_at=rows[cursor].timestamp,
+                embargo_last_at=rows[first_test - 1].timestamp,
+                holdout_first_at=rows[first_test].timestamp,
+                holdout_last_at=rows[last_test_exclusive - 1].timestamp,
+                trained_strategy_parameters=False,
+                candidate_label_count=config.holdout_bars - 1,
+                directional_prediction_count=count,
+                correct_direction_count=correct,
+                neutral_signal_count=neutral,
+                flat_market_miss_count=flat_misses,
+                hit_rate=Decimal(correct) / count if count else None,
+                observations=tuple(observed),
+            ))
+            cursor = last_test_exclusive  # Prior OOS becomes past history ONLY.
+        if not folds:
+            raise Stage60ResearchBlocked("No complete embargoed holdout fold can be formed")
+    # Local SHA256 records only the supplied synthetic bytes and parameters.
+    # It is not vendor attestation, a cryptographic signature or risk approval.
+    manifest = json.dumps(
+        ["STAGE60_FIXED_MA_NO_FILL_RESEARCH_V2", history.dataset_id,
+         history.symbol, history.file_sha256, history.expiry_date,
+         [(x.timestamp.isoformat(), str(x.close)) for x in rows],
+         list((config.initial_train_bars, config.holdout_bars,
+               config.embargo_bars, config.max_folds,
+               config.fast_ma_bars, config.slow_ma_bars,
+               config.minimum_oos_predictions)),
+         [(x.fold_number, x.training_last_at.isoformat(),
+           x.holdout_first_at.isoformat(), x.holdout_last_at.isoformat())
+          for x in folds]],
+        separators=(",", ":"), ensure_ascii=False,
+    )
+    return tuple(folds), hashlib.sha256(manifest.encode("utf-8")).hexdigest()
 
 
 def inspect_stage60_purged_oos(
@@ -161,28 +248,28 @@ def inspect_stage60_purged_oos(
     # Declared Stage59 preflight metadata is *not* cryptographically protected.
     # If any caller mutates a no-authority flag to True, fail rather than
     # propagate it as a verified source/financial result.
-    if any((
-        history.vendor_identity_authenticated,
-        history.licence_authenticated,
-        history.official_contract_master_authenticated,
-        history.exchange_calendar_authenticated,
-        history.source_is_independently_verified_exchange_history,
-        history.real_orderbook_depth_present,
-        history.approved_for_strategy_promotion,
-        history.production_ready,
-        history.live_orders_transmitted != 0,
-    )):
+    flags = (
+        "vendor_identity_authenticated", "licence_authenticated",
+        "official_contract_master_authenticated", "exchange_calendar_authenticated",
+        "source_is_independently_verified_exchange_history",
+        "full_exchange_universe_coverage_verified", "real_orderbook_depth_present",
+        "fill_or_backtest_performance_verified", "approved_for_strategy_promotion",
+        "production_ready",
+    )
+    if (any(getattr(history, flag) is not False for flag in flags)
+            or type(history.live_orders_transmitted) is not int or history.live_orders_transmitted != 0):
         raise Stage60ResearchBlocked("Untrusted Stage59 history claims external authority")
     rows = history.candles
+    if type(rows) is not tuple or type(history.timeframe) is not str or history.timeframe not in ("1m","5m","15m","30m"):
+        raise Stage60ResearchBlocked("Futures partition inconsistent")
     n = len(rows)
-    step = timedelta(minutes=int(history.timeframe[:-1])) if (
-        history.timeframe.endswith("m") and history.timeframe[:-1].isdigit()
-    ) else timedelta(0)
+    step = timedelta(minutes=int(history.timeframe[:-1]))
     if (not isinstance(rows, tuple) or n < config.initial_train_bars
             + config.embargo_bars + config.holdout_bars
             or n > 1000 or step <= timedelta(0)
+            or type(history.count) is not int or type(history.expected_slots) is not int
             or history.count != n or history.expected_slots != n
-            or _SHA.fullmatch(history.file_sha256 or "") is None):
+            or type(history.file_sha256) is not str or _SHA.fullmatch(history.file_sha256) is None):
         raise Stage60ResearchBlocked("Futures partition too short, unbounded or inconsistent")
     if rows[0].timestamp != history.first_observed_at or (
         rows[-1].timestamp != history.last_observed_at
@@ -237,92 +324,29 @@ def inspect_stage60_purged_oos(
             raise Stage60ResearchBlocked("Options catalog does not cover futures underlying")
         option_coverage = True  # ONLY time-window/source-declared metadata
 
-    folds = []
-    cursor = config.initial_train_bars
-    for fold_index in range(config.max_folds):
-        first_test = cursor + config.embargo_bars
-        last_test_exclusive = first_test + config.holdout_bars
-        if last_test_exclusive > n:
-            break
-        observed = []
-        neutral = flat_misses = 0
-        # Predict only with data available at the origin bar's close.
-        # Origin AND label target must be inside the same held-out fold.
-        for origin in range(first_test, last_test_exclusive - 1):
-            prefix = rows[:origin + 1]
-            fast = sum(x.close for x in prefix[-config.fast_ma_bars:]) / config.fast_ma_bars
-            slow = sum(x.close for x in prefix[-config.slow_ma_bars:]) / config.slow_ma_bars
-            prediction = 1 if fast > slow else -1 if fast < slow else 0
-            if prediction == 0:
-                neutral += 1
-                continue
-            delta = rows[origin + 1].close - rows[origin].close
-            actual = 1 if delta > 0 else -1 if delta < 0 else 0
-            if actual == 0:
-                flat_misses += 1
-            observed.append(Stage60DirectionalObservation(
-                origin_at=rows[origin].timestamp,
-                target_at=rows[origin + 1].timestamp,
-                prediction=prediction,
-                actual_next_close_direction=actual,
-                correct=actual == prediction,
-            ))
-        correct = sum(1 for x in observed if x.correct)
-        count = len(observed)
-        folds.append(Stage60Fold(
-            fold_number=fold_index + 1,
-            training_last_at=rows[cursor - 1].timestamp,
-            embargo_first_at=rows[cursor].timestamp,
-            embargo_last_at=rows[first_test - 1].timestamp,
-            holdout_first_at=rows[first_test].timestamp,
-            holdout_last_at=rows[last_test_exclusive - 1].timestamp,
-            trained_strategy_parameters=False,
-            candidate_label_count=config.holdout_bars - 1,
-            directional_prediction_count=count,
-            correct_direction_count=correct,
-            neutral_signal_count=neutral,
-            flat_market_miss_count=flat_misses,
-            hit_rate=Decimal(correct) / count if count else None,
-            observations=tuple(observed),
-        ))
-        cursor = last_test_exclusive  # Prior OOS becomes past history ONLY.
-    if not folds:
-        raise Stage60ResearchBlocked("No complete embargoed holdout fold can be formed")
+    folds, digest = derive_stage60_directional_evidence(history, config)
     prediction_count = sum(x.directional_prediction_count for x in folds)
     correct = sum(x.correct_direction_count for x in folds)
     candidate = sum(x.candidate_label_count for x in folds)
     flat = sum(x.flat_market_miss_count for x in folds)
     enough = prediction_count >= config.minimum_oos_predictions
-    # Local SHA256 records only the supplied synthetic bytes and parameters.
-    # It is not vendor attestation, a cryptographic signature or risk approval.
-    manifest = json.dumps(
-        ["STAGE60_FIXED_MA_NO_FILL_RESEARCH_V1", history.dataset_id,
-         history.symbol, history.file_sha256, history.expiry_date,
-         [str(x.close) for x in rows],
-         list((config.initial_train_bars, config.holdout_bars,
-               config.embargo_bars, config.max_folds,
-               config.fast_ma_bars, config.slow_ma_bars,
-               config.minimum_oos_predictions)),
-         [(x.fold_number, x.training_last_at.isoformat(),
-           x.holdout_first_at.isoformat(), x.holdout_last_at.isoformat())
-          for x in folds]],
-        separators=(",", ":"), ensure_ascii=False,
-    )
+    with localcontext(Context(prec=28)):
+        hit_rate = Decimal(correct) / prediction_count if prediction_count else None
     return Stage60OfflineResearchReport(
         dataset_id=history.dataset_id, underlying=history.underlying,
         symbol=history.symbol, timeframe=history.timeframe,
         contract_expiry_date=history.expiry_date,
         source_file_sha256=history.file_sha256,
-        local_evidence_digest=hashlib.sha256(manifest.encode("utf-8")).hexdigest(),
+        local_evidence_digest=digest,
         folds=tuple(folds), total_candidate_labels=candidate,
         total_directional_predictions=prediction_count,
         total_correct_directions=correct,
         total_flat_market_misses=flat,
-        overall_directional_hit_rate=Decimal(correct) / prediction_count
-            if prediction_count else None,
+        overall_directional_hit_rate=hit_rate,
         evidence_sample_sufficient=enough,
         evidence_verdict="EXPLORATORY_SAMPLE_ONLY" if enough
             else "INSUFFICIENT_OUT_OF_SAMPLE_OBSERVATIONS",
         options_catalog_declared_window_observed=option_coverage,
         related_options_snapshot_count=option_count,
+        research_config=config,
     )

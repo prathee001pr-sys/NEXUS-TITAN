@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 
 from nexus_titan.cost.charges import (
@@ -136,6 +136,8 @@ def simulate_stage58_synthetic_execution(
         raise Stage58ExecutionBlocked("Explicit Indian cost schedule required")
     if not isinstance(microstructure, MicrostructureConfig):
         raise Stage58ExecutionBlocked("Explicit microstructure settings required")
+    if not 0 <= microstructure.arrival_latency_ms <= 60_000:
+        raise Stage58ExecutionBlocked("Assumed arrival latency exceeds scenario bound")
     # Validate the *entire* indicative tariff even when no depth is
     # available and no simulated fragments will incur a fee.
     try:
@@ -186,12 +188,13 @@ def simulate_stage58_synthetic_execution(
                 or not item.depth_source_declared_verified):
             raise Stage58ExecutionBlocked("Declared independently collected displayed-depth source required")
         if (type(item.queue_traded_volume) is not int
-                or item.queue_traded_volume < 0):
+                or not 0 <= item.queue_traded_volume <= 1_000_000_000_000):
             raise Stage58ExecutionBlocked("Queue traded quantity must be a nonnegative integer")
         if (item.book.symbol != contract.symbol
                 or item.book.tick_size != contract.tick_size):
             raise Stage58ExecutionBlocked("Displayed book symbol/tick mismatch with contract")
         if (max(item.book.bid_price, item.book.ask_price) > 1_000_000_000
+                or max(item.book.bid_qty, item.book.ask_qty) > 1_000_000_000_000
                 or item.book.volatility_annualized > 10.0
                 or contract.lot_size * requested_lots > 1_000_000):
             raise Stage58ExecutionBlocked("Displayed quote or scenario bounds exceeded")
@@ -201,8 +204,11 @@ def simulate_stage58_synthetic_execution(
             raise Stage58ExecutionBlocked("Quote outside point-in-time contract/expiry window")
         if not calendar.is_open(item.observed_at):
             raise Stage58ExecutionBlocked("Snapshot outside supplied NSE trading session")
-        if item.book.quote_age_ms > microstructure.max_quote_age_ms:
-            raise Stage58ExecutionBlocked("Stale displayed quote; cannot simulate hypothetical fill")
+        if item.book.quote_age_ms + microstructure.arrival_latency_ms > microstructure.max_quote_age_ms:
+            raise Stage58ExecutionBlocked("Stale displayed quote after assumed latency; cannot simulate hypothetical fill")
+        arrival = item.observed_at + timedelta(milliseconds=microstructure.arrival_latency_ms)
+        if not calendar.is_open(arrival):
+            raise Stage58ExecutionBlocked("Assumed execution arrival outside supplied NSE trading session")
         midpoint2 = item.book.bid_price + item.book.ask_price
         if (item.book.ask_price - item.book.bid_price) * 20000 > midpoint2 * max_spread_bps:
             raise Stage58ExecutionBlocked("Displayed quote spread exceeds configured cap")

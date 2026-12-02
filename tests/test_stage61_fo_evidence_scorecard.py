@@ -372,3 +372,38 @@ def test_stage61_no_broker_smoke_for_both_underlyings():
     assert info["actual_fo_pnl_verified"] is False
     assert info["real_vendor_data_present"] is False
     assert info["broker_orders_transmitted"] == 0
+
+
+@pytest.mark.parametrize("field,value",[
+    ("filled_notional",0.0),("average_fill_price",1.0),
+    ("signed_mid_shortfall",999.0),("conservative_execution_friction",999999.0),
+])
+def test_178_execution_totals_recomputed_from_fragments(tmp_path,field,value):
+    h,o,e=_inputs(tmp_path)
+    result=inspect_stage61_fo_evidence(h,o,execution=replace(e,**{field:value}))
+    assert "S61-STAGE58-ARITHMETIC" in result.structural_conflicts
+    _never_authorized(result)
+
+
+def test_178_tampered_digest_not_accepted(tmp_path):
+    h,o,e=_inputs(tmp_path)
+    result=inspect_stage61_fo_evidence(h,replace(o,local_evidence_digest="a"*64),execution=e)
+    assert "S61-STAGE60-HELDOUT-LABELS" in result.structural_conflicts
+
+
+def test_178_recomputed_labels_detect_consistent_but_forged_signal(tmp_path):
+    h,o,e=_inputs(tmp_path)
+    f=o.folds[0]
+    item=f.observations[0]
+    altered=replace(item,prediction=-item.prediction,
+                    actual_next_close_direction=-item.actual_next_close_direction)
+    bad=replace(o,folds=(replace(f,observations=(altered,)+f.observations[1:]),)+o.folds[1:])
+    result=inspect_stage61_fo_evidence(h,bad,execution=e)
+    assert "S61-STAGE60-HELDOUT-LABELS" in result.structural_conflicts
+
+
+def test_178_config_tampering_denied(tmp_path):
+    h,o,e=_inputs(tmp_path)
+    bad=replace(o,research_config=replace(o.research_config,minimum_oos_predictions=1))
+    result=inspect_stage61_fo_evidence(h,bad,execution=e)
+    assert "S61-STAGE60-HELDOUT-LABELS" in result.structural_conflicts
