@@ -41,10 +41,10 @@ def audit_evolve_review(candidate:EvolveCandidate,review:OfflineReview,*,
             'risk change prohibited':risk_change_requested is False,
             'promotion prohibited':promotion_requested is False}
     if type(review) is OfflineReview and type(candidate) is EvolveCandidate:
-        checks.update({'candidate ID linked':review.candidate_id==candidate.candidate_id,
-            'candidate SHA linked':review.candidate_sha256==c.candidate_sha256 and bool(c.candidate_sha256),
-            'independent reviewer ID':type(review.reviewer_id) is str and bool(_ID.fullmatch(review.reviewer_id)) and review.reviewer_id!=candidate.proposer_id,
-            'offline review only':review.decision=='APPROVE_OFFLINE_RESEARCH',
+        checks.update({'candidate ID linked':type(review.candidate_id) is str and review.candidate_id==candidate.candidate_id,
+            'candidate SHA linked':type(review.candidate_sha256) is str and review.candidate_sha256==c.candidate_sha256 and bool(c.candidate_sha256),
+            'independent reviewer ID':type(review.reviewer_id) is str and bool(_ID.fullmatch(review.reviewer_id)) and type(candidate.proposer_id) is str and review.reviewer_id.casefold()!=candidate.proposer_id.casefold(),
+            'offline review only':type(review.decision) is str and review.decision=='APPROVE_OFFLINE_RESEARCH',
             'risk policy locked':type(review.risk_policy_sha256) is str and bool(re.fullmatch('[0-9a-f]{64}',review.risk_policy_sha256))})
     blockers=tuple(k for k,ok in checks.items() if not ok)
     digest=hashlib.sha256(json.dumps({'candidate':c.candidate_sha256,'reviewer':review.reviewer_id,'decision':review.decision,'risk':review.risk_policy_sha256},sort_keys=True,separators=(',',':')).encode()).hexdigest() if not blockers else ''
