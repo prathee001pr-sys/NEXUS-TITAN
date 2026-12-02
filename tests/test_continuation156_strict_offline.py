@@ -56,7 +56,10 @@ ROOT = Path(__file__).resolve().parents[1]
     ("tests/test_continuation203_206_intelligence_performance.py", "tests/test_signal_consensus.py",
      "tests/test_trading_intelligence_pipeline.py", "tests/test_stage6_strategy_lab.py",
      "tests/test_stage221_profile.py", "tests/test_stage70_fo_integration_gate.py"),
-], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import", "fo-oos-replay", "fo-cost-margin-reconciliation", "fo-paper-readiness", "feed-paper-validation", "recovery-stress", "recovery-security", "integration-governance", "intelligence-performance"])
+    ("tests/test_continuation207_210_fo_stress_evidence.py", "tests/test_stage206_210_batch.py",
+     "tests/test_stage76_fo_portfolio_risk_fence.py", "tests/test_stage15_evidence_integrity.py",
+     "tests/test_stage186_190_batch.py", "tests/test_stage221_profile.py"),
+], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import", "fo-oos-replay", "fo-cost-margin-reconciliation", "fo-paper-readiness", "feed-paper-validation", "recovery-stress", "recovery-security", "integration-governance", "intelligence-performance", "fo-stress-evidence"])
 def test_strict_offline_regression_group(files):
     env = dict(os.environ)
     env.pop("PYTEST_ADDOPTS", None)
