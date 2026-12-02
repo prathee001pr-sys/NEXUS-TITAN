@@ -5,7 +5,7 @@ The caller's independent test controller supplies every signed risk/close permit
 The permission flags are local instructions, not authenticated human identity.
 """
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 from datetime import timedelta
 
 from nexus_titan.cost.charges import IndianCostConfig, calculate_indian_trade_costs
@@ -55,14 +55,14 @@ class PaperExecutionAssumptions:
             raise PaperOperationBlocked("Bounded integer execution assumptions required")
 
     def price(self, side, bid, ask, tick):
-        if (side not in ("BUY", "SELL")
+        if (type(side) is not str or side not in ("BUY", "SELL")
                 or any(type(x) is not int or not 0 < x <= 10**12 for x in (bid, ask, tick))
                 or bid > ask or bid % tick or ask % tick
                 or ask - bid > self.max_spread_ticks * tick):
             raise PaperOperationBlocked("Invalid, crossed, off-tick or excessive-spread quote")
         value = ask + self.slippage_ticks*tick if side == "BUY" else bid-self.slippage_ticks*tick
-        if value <= 0:
-            raise PaperOperationBlocked("Slippage leaves no positive execution price")
+        if not 0 < value <= 10**12:
+            raise PaperOperationBlocked("Slippage leaves no bounded positive execution price")
         return value
 
 
@@ -86,7 +86,9 @@ class FOClosedTradePipeline:
             raise PaperOperationBlocked("Positive bounded whole-unit fill quantity required")
         price = self.execution.price(side, bid_cents, ask_cents, contract['tick_cents'])
         costs = calculate_indian_trade_costs(side, price/100, quantity, 'OPTIONS', self.costs)
-        cents = int((Decimal(str(costs.total_charges))*100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+        # Fee conversion must not inherit a caller's mutable Decimal precision.
+        with localcontext(Context(prec=40)):
+            cents = int((Decimal(str(costs.total_charges))*100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
         return price, cents, costs
 
     def open(self, operation, *, assessment, risk_permit, human_approved=False, autonomous=False):
