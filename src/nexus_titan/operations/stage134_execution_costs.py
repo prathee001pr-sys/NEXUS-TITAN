@@ -11,9 +11,10 @@ class PaperCosts:
     assumptions_verified: bool = False
 
 def estimate_paper_costs(*, quantity: int, price: float, brokerage_flat: float, fee_rate: float) -> PaperCosts:
-    if type(quantity) is not int or quantity <= 0:
+    if type(quantity) is not int or not 1 <= quantity <= 1_000_000:
         raise ValueError('invalid quantity')
-    if any(not isinstance(v,(int,float)) or isinstance(v,bool) or not isfinite(v) or v < 0 for v in (price,brokerage_flat,fee_rate)) or price == 0 or fee_rate > 1:
+    if (any(type(v) not in (int,float) or not 0 <= v <= 1e12 or not isfinite(v)
+            for v in (price,brokerage_flat,fee_rate)) or not 1e-8 <= price <= 1e9 or fee_rate > 1):
         raise ValueError('invalid cost inputs')
     notional=quantity*price
     if not isfinite(notional): raise ValueError('notional overflow')
