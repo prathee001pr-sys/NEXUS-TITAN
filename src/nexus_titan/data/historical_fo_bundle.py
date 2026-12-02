@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from nexus_titan.data.bounded_source import read_bounded_regular_file
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
 from nexus_titan.data.option_chain_ingest import (
     load_research_option_chain_csv,
@@ -67,6 +68,7 @@ class HistoricalBundlePreflight:
     real_market_backtest_verified: bool = False
     live_orders_transmitted: int = 0
     approved_for_strategy_promotion: bool = False
+    source_byte_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,8 +194,8 @@ def load_declared_historical_option_chain_bundle(
         if target.is_symlink() or not target.is_file() or target.resolve().parent != base:
             raise HistoricalBundleError(f"Entry {idx}: missing, linked or escaped source file")
         size = target.stat().st_size
-        used_bytes += size
-        if size > max_file_bytes or used_bytes > max_total_bytes:
+        remaining = max_total_bytes - used_bytes
+        if size > max_file_bytes or size > remaining or remaining < 1:
             raise HistoricalBundleError("Historical source exceeds per-file or total size budget")
         # Each importer rehashes the original bytes and independently checks
         # quote identity, bid/ask coherence, timestamps and exchange session.
@@ -206,8 +208,9 @@ def load_declared_historical_option_chain_bundle(
             provider_reference=declaration.provider_reference,
             licence_evidence_reference=declaration.licence_reference,
             calendar_evidence_reference=declaration.calendar_reference,
-            max_file_bytes=max_file_bytes,
+            max_file_bytes=min(max_file_bytes, remaining),
         )
+        used_bytes += snap.source_byte_count
         snapshots.append(snap)
         file_hashes.append((entry.filename, snap.sha256))
     if snapshots[0].observed_at.astimezone(timezone.utc) != start or previous != end:
@@ -220,9 +223,13 @@ def load_declared_historical_option_chain_bundle(
     )
     # Protect against files changed mid-audit. No success if original digests
     # change after the importer read (e.g. another process overwrites source).
-    for name, expected in file_hashes:
-        current = hashlib.sha256((base / name).read_bytes()).hexdigest()
-        if not hmac.compare_digest(current, expected):
+    for (name, expected), snap in zip(file_hashes, snapshots):
+        try:
+            payload = read_bounded_regular_file(base / name, snap.source_byte_count)
+        except (OSError, ValueError) as exc:
+            raise HistoricalBundleError(f"Source changed during bundle verification: {name}") from exc
+        current = hashlib.sha256(payload).hexdigest()
+        if len(payload) != snap.source_byte_count or not hmac.compare_digest(current, expected):
             raise HistoricalBundleError(f"Source changed during bundle verification: {name}")
     return HistoricalBundleResearchResult(
         preflight=HistoricalBundlePreflight(
@@ -231,6 +238,7 @@ def load_declared_historical_option_chain_bundle(
             first_observed_at=declaration.declared_start,
             last_observed_at=declaration.declared_end,
             source_file_sha256=tuple(file_hashes),
+            source_byte_count=used_bytes,
         ),
         history=history,
     )

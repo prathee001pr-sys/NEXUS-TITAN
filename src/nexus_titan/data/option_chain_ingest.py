@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from nexus_titan.data.bounded_source import read_bounded_regular_file
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
 from nexus_titan.data.sessions import MarketCalendar
 from nexus_titan.derivatives.chain_and_settlement import OptionChainQuote
@@ -45,6 +46,7 @@ class ResearchOptionChainSnapshot:
     calendar_evidence_reference: str
     contract_evidence_reference: str
     approved_for_strategy_promotion: bool = False
+    source_byte_count: int = 0
 
 
 def _positive_int(name: str, value: int) -> None:
@@ -104,6 +106,8 @@ def load_research_option_chain_csv(
     """
     _positive_int("max_file_bytes", max_file_bytes)
     _positive_int("max_rows", max_rows)
+    if max_file_bytes > 64 * 1024 * 1024 or max_rows > 100_000:
+        raise OptionChainIngestionError("Requested read budget exceeds hard limit")
     if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
         raise OptionChainIngestionError("expected_sha256 must contain 64 hexadecimal characters")
     for key, value in (
@@ -124,11 +128,10 @@ def load_research_option_chain_csv(
     location = Path(path)
     if not location.is_file():
         raise OptionChainIngestionError("Option-chain CSV is missing")
-    if location.stat().st_size > max_file_bytes:
-        raise OptionChainIngestionError("Option-chain CSV exceeds max_file_bytes")
-    payload = location.read_bytes()
-    if len(payload) > max_file_bytes:
-        raise OptionChainIngestionError("Option-chain CSV exceeds max_file_bytes")
+    try:
+        payload = read_bounded_regular_file(location, max_file_bytes)
+    except (OSError, ValueError) as exc:
+        raise OptionChainIngestionError(f"Unable to read option-chain CSV: {exc}") from exc
     digest = hashlib.sha256(payload).hexdigest()
     if not hmac.compare_digest(digest, expected_sha256.lower()):
         raise OptionChainIngestionError("SHA-256 checksum mismatch: source bytes changed")
@@ -174,4 +177,5 @@ def load_research_option_chain_csv(
         licence_evidence_reference=licence_evidence_reference.strip(),
         calendar_evidence_reference=calendar_evidence_reference.strip(),
         contract_evidence_reference=str(contract.source_reference).strip(),
+        source_byte_count=len(payload),
     )

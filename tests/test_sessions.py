@@ -65,3 +65,33 @@ def test_rejects_naive_timestamp_and_invalid_session():
         calendar.is_open(datetime(2026, 11, 2, 10))
     with pytest.raises(ValueError, match="earlier"):
         TradingSession(time(15), time(9))
+
+
+def test_173_calendar_detaches_caller_maps():
+    day=date(2026,11,2)
+    weekly={0:(TradingSession(time(9,15),time(15,30)),)}
+    special={}
+    cal=MarketCalendar("Asia/Kolkata",weekly,special_sessions=special)
+    weekly.clear()
+    special[day]=()
+    assert cal.is_trading_day(day)
+
+
+def test_173_explicit_empty_special_calendar_is_not_replaced():
+    from nexus_titan.data.instrument_master import build_nse_market_calendar
+    cal=build_nse_market_calendar(holidays=set(),muhurat_sessions={})
+    assert not cal.is_trading_day(date(2026,11,8))
+
+
+def test_173_ambiguous_contract_resolution_refuses_first_match():
+    from nexus_titan.data.instrument_master import PointInTimeInstrumentMaster, DEFAULT_POINT_IN_TIME_SPECS
+    item=DEFAULT_POINT_IN_TIME_SPECS[0]
+    master=PointInTimeInstrumentMaster((item,item))
+    with pytest.raises(ValueError,match="Ambiguous"):
+        master.resolve(item.symbol,item.effective_from,item.segment)
+
+
+@pytest.mark.parametrize("weekday",[True,1.0])
+def test_173_rejects_noninteger_weekday(weekday):
+    with pytest.raises(ValueError,match="weekday"):
+        MarketCalendar("Asia/Kolkata",{weekday:()})

@@ -227,3 +227,37 @@ def test_synchronization_is_mandatory(tmp_path):
     ])
     with pytest.raises(OptionChainIngestionError, match="synchronization"):
         _load(tmp_path, payload=payload)
+
+
+def test_171_linked_csv_refused(tmp_path):
+    source=tmp_path/"original.csv"
+    payload=_csv_bytes()
+    source.write_bytes(payload)
+    (tmp_path/"linked.csv").symlink_to(source)
+    with pytest.raises(OptionChainIngestionError,match="linked"):
+        load_research_option_chain_csv(tmp_path/"linked.csv",expected_sha256=hashlib.sha256(payload).hexdigest(),
+            contract=_contract(),calendar=nse_equity_derivatives_baseline(),observed_at=OBSERVED,
+            provider_reference="test",licence_evidence_reference="test",calendar_evidence_reference="test")
+
+
+def test_171_read_budget_stops_growing_source(tmp_path,monkeypatch):
+    from nexus_titan.data import bounded_source
+    path=tmp_path/"growing.csv"
+    path.write_bytes(b"1234")
+    real_read=bounded_source.os.read
+    reads=[]
+    def growing(fd,n):
+        reads.append(n)
+        if len(reads)==1:
+            with path.open("ab") as writer:
+                writer.write(b"x"*200000)
+        return real_read(fd,n)
+    monkeypatch.setattr(bounded_source.os,"read",growing)
+    with pytest.raises(ValueError,match="exceeds"):
+        bounded_source.read_bounded_regular_file(path,4)
+    assert reads==[4,1]
+
+
+def test_171_source_count_is_actual_payload_size(tmp_path):
+    out=_load(tmp_path)
+    assert out.source_byte_count==len(_csv_bytes())

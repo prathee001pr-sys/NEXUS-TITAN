@@ -14,6 +14,7 @@ from typing import Sequence
 
 from nexus_titan.data.historical_fo_bundle import (
     HistoricalBundleDeclaration,
+    HistoricalBundleError,
     HistoricalBundleResearchResult,
     load_declared_historical_option_chain_bundle,
 )
@@ -103,6 +104,8 @@ def preflight_historical_fo_catalog(
                 or not isinstance(calendar, MarketCalendar)
                 or calendar.timezone_name != "Asia/Kolkata"):
             raise HistoricalCatalogError(f"Partition {index}: missing typed declaration, contract or NSE calendar")
+        if type(declaration.dataset_id) is not str or not declaration.dataset_id.strip() or len(declaration.dataset_id) > 1024:
+            raise HistoricalCatalogError(f"Partition {index}: invalid dataset_id")
         if declaration.dataset_id in seen_dataset_ids:
             raise HistoricalCatalogError(f"Partition {index}: duplicate dataset_id")
         seen_dataset_ids.add(declaration.dataset_id)
@@ -132,21 +135,26 @@ def preflight_historical_fo_catalog(
 
         # Stage26 performs hash-verified reads, quote consistency, calendar
         # alignment and in-window continuity. Never bypass it.
-        output = load_declared_historical_option_chain_bundle(
-            item.root,
-            declaration=declaration,
-            contract=contract,
-            calendar=calendar,
-        )
-        base = Path(item.root).resolve(strict=True)
+        remaining = max_total_source_bytes - total_bytes
+        if remaining < 1:
+            raise HistoricalCatalogError("Combined source byte budget exceeded")
+        try:
+            output = load_declared_historical_option_chain_bundle(
+                item.root, declaration=declaration, contract=contract, calendar=calendar,
+                max_file_bytes=min(8 * 1024 * 1024, remaining),
+                max_total_bytes=min(64 * 1024 * 1024, remaining),
+            )
+        except HistoricalBundleError as exc:
+            if "size budget" in str(exc):
+                raise HistoricalCatalogError("Combined or partition source byte budget exceeded") from exc
+            raise
+        total_bytes += output.preflight.source_byte_count
         for filename, digest in output.preflight.source_file_sha256:
             if digest in seen_digests:
                 raise HistoricalCatalogError(f"Partition {index}: replayed source hash across partitions")
             seen_digests.add(digest)
-            # The original Stage26 importer already bans links/traversal.
-            total_bytes += (base / filename).stat().st_size
-            if total_bytes > max_total_source_bytes:
-                raise HistoricalCatalogError("Combined source byte budget exceeded")
+        if total_bytes > max_total_source_bytes:
+            raise HistoricalCatalogError("Combined source byte budget exceeded")
         outputs.append(output)
         earliest = start if earliest is None else min(earliest, start)
         latest = end if latest is None else max(latest, end)

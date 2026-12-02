@@ -255,3 +255,21 @@ def test_stage44_cli_rejects_path_escape_without_reading_files(tmp_path):
     ], cwd=repo, text=True, capture_output=True, check=False)
     assert proc.returncode == 2
     assert "plain basename" in proc.stderr
+
+
+def test_172_exact_catalog_byte_budget_across_partitions(tmp_path):
+    a=_fixture(tmp_path/"a","a")
+    b=_fixture(tmp_path/"b","b","BANKNIFTY")
+    size=sum(p.stat().st_size for item in (a,b) for p in item.root.iterdir())
+    out=preflight_historical_fo_catalog((a,b),max_total_source_bytes=size)
+    assert sum(p.preflight.source_byte_count for p in out.partitions)==size
+    with pytest.raises(HistoricalCatalogError,match="source byte budget"):
+        preflight_historical_fo_catalog((a,b),max_total_source_bytes=size-1)
+
+
+@pytest.mark.parametrize("value",[None,[],True,"","x"*1025])
+def test_172_malformed_dataset_id_rejected(tmp_path,value):
+    item=_fixture(tmp_path/"a","a")
+    item=replace(item,declaration=replace(item.declaration,dataset_id=value))
+    with pytest.raises(HistoricalCatalogError,match="dataset_id"):
+        preflight_historical_fo_catalog((item,))
