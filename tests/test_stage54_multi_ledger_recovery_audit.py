@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -135,9 +136,9 @@ def test_repeated_read_does_not_change_ledger_business_state(tmp_path):
     assert not v.orders
     assert not v.positions
     assert not r.status().open_order_count
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as conn:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM admission_attempts").fetchone()[0] == 0
-    with sqlite3.connect(tmp_path / "synthetic_budget.sqlite3") as conn:
+    with closing(sqlite3.connect(tmp_path / "synthetic_budget.sqlite3")) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM budget_holds").fetchone()[0] == 0
 
 
@@ -180,7 +181,7 @@ def test_signed_pending_approval_still_requires_manual_audit(tmp_path):
 
 def test_preparing_crash_marker_quarantined_without_order_replay(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as db, db:
         db.execute(
             "INSERT INTO admission_attempts VALUES (?,?,?,?,?,?,?,?)",
             ("AFTER-COMMIT-CRASH", "STAGE54-LOCAL", "PREPARING",
@@ -199,7 +200,7 @@ def test_preparing_crash_marker_quarantined_without_order_replay(tmp_path):
 
 def test_unknown_crash_outcome_never_replayed(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as db, db:
         db.execute(
             "INSERT INTO admission_attempts VALUES (?,?,?,?,?,?,?,?)",
             ("UNKNOWN-COMMIT", "STAGE54-LOCAL", "UNKNOWN",
@@ -215,7 +216,7 @@ def test_unknown_crash_outcome_never_replayed(tmp_path):
 
 def test_missing_virtual_order_from_pending_marker_is_flagged(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as db, db:
         db.execute(
             "INSERT INTO admission_attempts VALUES (?,?,?,?,?,?,?,?)",
             ("BAD-REFERENCE", "STAGE54-LOCAL", "PENDING",
@@ -229,7 +230,7 @@ def test_missing_virtual_order_from_pending_marker_is_flagged(tmp_path):
 
 def test_missing_order_id_on_pending_marker_is_flagged(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as db, db:
         db.execute(
             "INSERT INTO admission_attempts VALUES (?,?,?,?,?,?,?,?)",
             ("BAD-ID", "STAGE54-LOCAL", "PENDING",
@@ -294,7 +295,7 @@ def test_virtual_cash_adjustment_detected(tmp_path):
 def test_stage53_journal_tamper_fails_closed(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
     budget.hold_for_synthetic_research(request_id="JOURNAL-ONE", amount_cents=100)
-    with sqlite3.connect(tmp_path / "synthetic_budget.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "synthetic_budget.sqlite3")) as db, db:
         db.execute("UPDATE budget_scope SET held_cents=held_cents+1")
     report = audit.inspect()
     assert not report.budget_local_integrity_verified
@@ -305,7 +306,7 @@ def test_stage53_journal_tamper_fails_closed(tmp_path):
 
 def test_stage49_scope_tamper_fails_closed(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as db, db:
         db.execute("UPDATE coordinator_scope SET scope_hash='broken'")
     report = audit.inspect()
     assert not report.stage49_coordinator_scope_verified
@@ -316,7 +317,7 @@ def test_stage49_scope_tamper_fails_closed(tmp_path):
 
 def test_stage49_multiple_attempts_is_not_safe_even_when_cash_matches(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as db, db:
         for idx in range(2):
             db.execute(
                 "INSERT INTO admission_attempts VALUES (?,?,?,?,?,?,?,?)",
@@ -331,7 +332,7 @@ def test_stage49_multiple_attempts_is_not_safe_even_when_cash_matches(tmp_path):
 
 def test_bad_coordinator_marker_fields_fail_closed(tmp_path):
     session, fence, budget, audit = _setup(tmp_path)
-    with sqlite3.connect(tmp_path / "coordinator.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "coordinator.sqlite3")) as db, db:
         db.execute(
             "INSERT INTO admission_attempts VALUES (?,?,?,?,?,?,?,?)",
             ("MALFORMED", "STAGE54-LOCAL", "PREPARING",

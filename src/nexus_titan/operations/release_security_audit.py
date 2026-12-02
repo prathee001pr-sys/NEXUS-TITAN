@@ -172,7 +172,11 @@ def _read_checked_file(root: Path, relative: str) -> bytes:
         raise ValueError("Required reviewed source file missing or not regular")
     if loc.stat().st_size > 512_000:
         raise ValueError("Reviewed source file is unexpectedly large")
-    return loc.read_bytes()
+    with loc.open("rb") as stream:
+        raw = stream.read(512_001)
+    if len(raw) > 512_000:
+        raise ValueError("Reviewed source file is unexpectedly large")
+    return raw
 
 
 def _source_fingerprint(raw: dict[str, bytes]) -> str:
@@ -185,11 +189,11 @@ def _source_fingerprint(raw: dict[str, bytes]) -> str:
     return digest.hexdigest()
 
 
-def _methods_in(tree: ast.AST, class_name: str) -> set[str]:
-    matches = [node for node in ast.walk(tree)
+def _methods_in(tree: ast.AST, class_name: str) -> set[str] | None:
+    matches = [node for node in getattr(tree, "body", ())
                if isinstance(node, ast.ClassDef) and node.name == class_name]
     if len(matches) != 1:
-        return set()
+        return None
     return {node.name for node in matches[0].body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
@@ -204,7 +208,7 @@ def inspect_stage52_security_sources(repo_root: Path) -> Stage52SecurityReview:
         raise TypeError("Explicit pathlib.Path repository root required")
     findings: list[StaticSecurityCheck] = []
     raw: dict[str, bytes] = {}
-    root_ok = repo_root.is_dir() and not repo_root.is_symlink()
+    root_ok = repo_root.is_dir() and not any(p.is_symlink() for p in (repo_root, *repo_root.parents))
     if not root_ok:
         findings.append(StaticSecurityCheck(
             "S52-ROOT", False, "Repository path missing, symlinked or not a directory",
@@ -225,7 +229,7 @@ def inspect_stage52_security_sources(repo_root: Path) -> Stage52SecurityReview:
             continue
         try:
             tree = ast.parse(raw[relative].decode("utf-8"), filename=relative)
-        except (UnicodeError, SyntaxError, ValueError) as exc:
+        except (UnicodeError, SyntaxError, ValueError, RecursionError) as exc:
             findings.append(StaticSecurityCheck(
                 "S52-AST-" + relative, False,
                 "Expected Python module cannot be parsed: " + type(exc).__name__,
@@ -233,11 +237,12 @@ def inspect_stage52_security_sources(repo_root: Path) -> Stage52SecurityReview:
             continue
         for class_name, needed in classes.items():
             actual = _methods_in(tree, class_name)
-            missing = sorted(set(needed) - actual)
+            missing = sorted(set(needed) - (actual or set()))
             findings.append(StaticSecurityCheck(
                 "S52-PY-" + class_name,
-                not missing,
-                "Required code-level interface structurally present" if not missing
+                actual is not None and not missing,
+                "Missing or duplicate top-level class" if actual is None
+                else "Required code-level interface structurally present" if not missing
                 else "Missing named code surface: " + ", ".join(missing),
             ))
 

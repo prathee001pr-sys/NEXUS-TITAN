@@ -14,7 +14,7 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -74,12 +74,19 @@ def _cent_exact(value: object) -> int:
     if type(value) not in (int, float, Decimal):
         raise Stage54ReconciliationBlocked("Non-numeric paper balance")
     try:
-        decimal = Decimal(str(value))
-        if not decimal.is_finite() or decimal < 0 or decimal * 100 != (decimal * 100).to_integral_value():
-            raise Stage54ReconciliationBlocked("Paper balance is not finite exact cents")
-        cents = int(decimal * 100)
-        if cents > 900_000_000_000_000:
-            raise Stage54ReconciliationBlocked("Paper balance exceeds bounded range")
+        # Reject out-of-range inputs before arithmetic. Use exact integer ratio
+        # rather than the caller\'s Decimal rounding context.
+        with localcontext(Context(prec=40)):
+            decimal = Decimal(str(value))
+            if not decimal.is_finite() or not 0 <= decimal <= Decimal("9000000000000"):
+                raise Stage54ReconciliationBlocked("Paper balance exceeds bounded finite range")
+            # For nonzero values, any finer-than-cent precision must be zero.
+            tup = decimal.as_tuple()
+            if decimal and tup.exponent < -2:
+                excess = -2 - tup.exponent
+                if excess > len(tup.digits) or any(tup.digits[-excess:]):
+                    raise Stage54ReconciliationBlocked("Paper balance is not finite exact cents")
+            cents = int(decimal * 100)
         return cents
     except (ValueError, InvalidOperation, OverflowError) as exc:
         raise Stage54ReconciliationBlocked("Cannot represent paper cash as exact cents") from exc
@@ -87,7 +94,7 @@ def _cent_exact(value: object) -> int:
 
 def _read_only_sqlite(path: Path) -> sqlite3.Connection:
     """Read-only SQLite handle: never creates a missing DB or a new scope."""
-    if not path.is_file() or path.is_symlink():
+    if not path.is_file() or any(p.is_symlink() for p in (path, *path.parents)):
         raise Stage54ReconciliationBlocked("Coordinator database missing or symlinked")
     url = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
     connection = sqlite3.connect(url, uri=True, timeout=3.0)
@@ -121,11 +128,14 @@ class Stage54ReadOnlyMultiLedgerAudit:
             deployment.config.virtual_state_dir / f"{account}_durable.db",
             Path(paper_fence._session._verifier.db_path),
         )
-        if any(path.is_symlink() for path in paths):
+        if any(p.is_symlink() for path in paths for p in (path, *path.parents)):
             raise Stage54ReconciliationBlocked("Ledger/approval/coordinator DB symlink is unsupported")
         resolved = [path.resolve() for path in paths]
         if len(set(resolved)) != len(resolved):
             raise Stage54ReconciliationBlocked("Independent ledger DB files must not alias")
+        identities = [(p.stat().st_dev, p.stat().st_ino) for p in resolved if p.exists()]
+        if len(set(identities)) != len(identities):
+            raise Stage54ReconciliationBlocked("Independent ledger DB files must not hardlink alias")
         self._fence = paper_fence
         self._budget = synthetic_budget
         self._paths = tuple(resolved)
@@ -155,7 +165,7 @@ class Stage54ReadOnlyMultiLedgerAudit:
             if virtual.account_id != deployment.config.account_id:
                 issues.append("VIRTUAL_ACCOUNT_ID_MISMATCH")
             report = virtual.reconcile()
-            v_ok = bool(report.is_reconciled)
+            v_ok = report.is_reconciled is True
             if not v_ok:
                 issues.append("VIRTUAL_INTERNAL_RECONCILIATION_FAILED")
             if virtual.kill_switched:
@@ -166,7 +176,7 @@ class Stage54ReadOnlyMultiLedgerAudit:
 
         try:
             ledger = deployment.research_ledger
-            r_ok = bool(ledger.guarded_paper_mode and ledger.verify_integrity())
+            r_ok = ledger.guarded_paper_mode is True and ledger.verify_integrity() is True
             research = ledger.status()
             r_cash = _cent_exact(research.cash_balance)
             if research.account_id != deployment.config.account_id:
@@ -197,14 +207,14 @@ class Stage54ReadOnlyMultiLedgerAudit:
                 row = conn.execute(
                     "SELECT request_id,status,order_id,reference_exposure_cents,"
                     "virtual_revision,risk_policy_hash "
-                    "FROM admission_attempts ORDER BY rowid"
+                    "FROM admission_attempts ORDER BY rowid LIMIT 2"
                 ).fetchall()
                 coordinator_ok = True
-                attempt_count = len(row)
+                attempt_count = conn.execute("SELECT COUNT(*) FROM admission_attempts").fetchone()[0]
                 if attempt_count > 1:
                     issues.append("MULTIPLE_COORDINATOR_ATTEMPTS")
-                if row:
-                    rid, state, oid, exposure, reserved_revision, policy_hash = row[-1]
+                if row and attempt_count == 1:
+                    rid, state, oid, exposure, reserved_revision, policy_hash = row[0]
                     if state not in ("PREPARING", "PENDING", "UNKNOWN"):
                         issues.append("UNKNOWN_COORDINATOR_STATE")
                     attempt_state = state
@@ -235,7 +245,7 @@ class Stage54ReadOnlyMultiLedgerAudit:
 
         try:
             b = self._budget.inspect()
-            budget_ok = b.local_integrity_verified
+            budget_ok = b.local_integrity_verified is True
             if not budget_ok:
                 issues.append("STAGE53_BUDGET_INTEGRITY_UNVERIFIED")
             if b.account_id != deployment.config.account_id or b.initial_cents != initial:
@@ -243,7 +253,11 @@ class Stage54ReadOnlyMultiLedgerAudit:
             budget_held = b.held_cents
             budget_free = b.remaining_cents
             budget_count = b.hold_count
-            if budget_count is not None and budget_count > 0:
+            if (any(type(v) is not int or v < 0 for v in (budget_held, budget_free, budget_count))
+                    or budget_held + budget_free != initial):
+                budget_ok = False
+                issues.append("STAGE53_BUDGET_CONSERVATION_UNVERIFIED")
+            if type(budget_count) is int and budget_count > 0:
                 issues.append("UNLINKED_STANDALONE_BUDGET_HOLDS_NEED_MANUAL_REVIEW")
         except Exception:
             issues.append("STAGE53_BUDGET_UNAVAILABLE")

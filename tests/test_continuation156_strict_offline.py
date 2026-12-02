@@ -48,7 +48,10 @@ ROOT = Path(__file__).resolve().parents[1]
     ("tests/test_continuation191_194_recovery_stress.py", "tests/test_stage9_shadow_validation.py",
      "tests/test_market_data_service.py", "tests/test_stage61_fo_evidence_scorecard.py",
      "tests/test_stage58_execution_stress.py"),
-], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import", "fo-oos-replay", "fo-cost-margin-reconciliation", "fo-paper-readiness", "feed-paper-validation", "recovery-stress"])
+    ("tests/test_continuation195_198_recovery_security.py", "tests/test_stage54_multi_ledger_recovery_audit.py",
+     "tests/test_stage96_accounting_review.py", "tests/test_stage52_release_security_audit.py",
+     "tests/test_stage96_real_stage95_integration.py"),
+], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import", "fo-oos-replay", "fo-cost-margin-reconciliation", "fo-paper-readiness", "feed-paper-validation", "recovery-stress", "recovery-security"])
 def test_strict_offline_regression_group(files):
     env = dict(os.environ)
     env.pop("PYTEST_ADDOPTS", None)
