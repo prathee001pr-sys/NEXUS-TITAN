@@ -55,7 +55,12 @@ class Stage224FinalAuditReceipt:
 
 
 def _blob_sha(path: Path) -> str:
-    data = path.read_bytes()
+    if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file():
+        raise ValueError('Unsafe local source pin path')
+    with path.open('rb') as stream:
+        data = stream.read(2_000_001)
+    if len(data) > 2_000_000:
+        raise ValueError('Oversized local source pin')
     return sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data).hexdigest()
 
 
@@ -103,6 +108,10 @@ def _valid_evidence(data: object) -> tuple[bool, tuple[str, ...]]:
         issues.append('Targeted run cannot certify full suite')
     if data['run_scope'] == 'BOUNDED_FULL' and data['full_suite_run_completed'] is not True:
         issues.append('Full-suite status contradicted by scope')
+    if data['run_scope'] in ('TARGETED', 'BOUNDED_FULL') and all(
+            _nonneg_int(data[k], 100_000) for k in ('local_pytest_passed', 'local_pytest_failed', 'local_pytest_skipped')):
+        if data['local_pytest_passed'] + data['local_pytest_failed'] == 0:
+            issues.append('Reported test run has no executed test cases')
     # These are not accepted as independently verifiable claims via local JSON.
     for key in ('recovery_root_cause_proven', 'authoritative_ci_proof_supplied',
                 'external_market_data_verified', 'live_trading_enabled', 'risk_controls_changed'):

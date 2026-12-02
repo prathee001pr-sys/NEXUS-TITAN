@@ -127,7 +127,7 @@ class AgentRuntime:
                       handler: Callable[[Mapping[str, Any], ToolExecutionContext], Any],
                       *, retry_safe: bool = False, max_attempts: int = 1) -> None:
         """Register a trusted adapter. This registers host code, not agent code."""
-        if name not in _ALLOWED_TOOLS or name in _PROTECTED_CAPABILITIES:
+        if type(name) is not str or name not in _ALLOWED_TOOLS or name in _PROTECTED_CAPABILITIES:
             raise AgentRuntimeError(f"Tool is not in the runtime allowlist: {name}")
         if not callable(handler):
             raise AgentRuntimeError("Tool handler must be callable.")
@@ -135,7 +135,8 @@ class AgentRuntime:
             raise AgentRuntimeError("max_attempts must be an integer from 1 to 3.")
         if type(retry_safe) is not bool:
             raise AgentRuntimeError("retry_safe must be an explicit boolean.")
-        self._tools[name] = RegisteredTool(name, handler, retry_safe, max_attempts)
+        with self._lock:
+            self._tools[name] = RegisteredTool(name, handler, retry_safe, max_attempts)
 
     def _approved_spec(self, agent_id: str) -> dict[str, Any]:
         with self._connect() as db:
@@ -249,19 +250,29 @@ class AgentRuntime:
                 # Re-check approval at execution time; revocation blocks queued tasks.
                 spec = self._approved_spec(agent_id)
                 permitted = set(spec.get("tools", []))
+                if (type(inputs) is not dict or type(calls) is not list or not 1 <= len(calls) <= 20
+                        or any(type(call) is not dict or set(call) != {"tool", "args"}
+                               or type(call["tool"]) is not str or type(call["args"]) is not dict
+                               or call["tool"] not in permitted or call["tool"] not in self._tools
+                               for call in calls)):
+                    raise AgentRuntimeError("Persisted task shape or permissions invalid.")
+                inputs = _json_safe(inputs)
+                calls = _json_safe(calls)
+                dependencies = _json_safe(dict(dependency_outputs or {}))
                 for index, call in enumerate(calls):
                     tool_def = self._tools.get(call["tool"])
                     if tool_def is None or call["tool"] not in permitted:
                         raise AgentRuntimeError("Runtime tool permission changed after task submission.")
-                    context = ToolExecutionContext(task_id, agent_id, inputs,
-                                                   _json_safe(dict(dependency_outputs or {})),
-                                                   _json_safe(dict(prior_outputs)))
                     attempts = 0
                     while True:
+                        if call["tool"] not in set(self._approved_spec(agent_id).get("tools", [])):
+                            raise AgentRuntimeError("Runtime approval changed before adapter invocation.")
+                        context = ToolExecutionContext(task_id, agent_id, _json_safe(inputs),
+                                                       _json_safe(dependencies), _json_safe(prior_outputs))
                         attempts += 1
                         total_attempts += 1
                         try:
-                            result = tool_def.handler(call["args"], context)
+                            result = tool_def.handler(_json_safe(call["args"]), context)
                             prior_outputs[f"{index}:{call['tool']}"] = _json_safe(result)
                             break
                         except Exception:
@@ -346,6 +357,8 @@ class AgentRuntime:
     def inbox(self, agent_id: str, *, limit: int = 100, consume: bool = False) -> list[dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
             raise AgentRuntimeError("Inbox limit must be between 1 and 500.")
+        if type(consume) is not bool:
+            raise AgentRuntimeError("Inbox consumption requires an explicit boolean.")
         with self._connect() as db:
             if consume:
                 db.execute("BEGIN IMMEDIATE")

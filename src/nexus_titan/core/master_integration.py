@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 import math
+from itertools import islice
 from typing import Iterable
 
 from nexus_titan.core.events import Event
@@ -109,7 +110,16 @@ class MasterTradingOrchestrator:
         verified: list[SpecialistEvidence] = []
         source_ids: set[str] = set()
         evidence_ids: set[str] = set()
-        for envelope in evidence_envelopes:
+        if type(stage_virtual_order) is not bool:
+            raise ValueError("stage_virtual_order must be an explicit boolean")
+        if type(max_evidence_age_seconds) is not int or not 0 <= max_evidence_age_seconds <= 86400:
+            raise ValueError("bounded evidence age required")
+        envelopes = tuple(islice(evidence_envelopes, 257))
+        if len(envelopes) > 256:
+            raise ValueError("specialist evidence batch exceeds 256 entries")
+        for envelope in envelopes:
+            if type(envelope) is not EvidenceEnvelope or type(envelope.payload) is not dict:
+                raise ValueError("typed specialist evidence required")
             ok, issues = verify_evidence_envelope(
                 envelope, max_age_seconds=max_evidence_age_seconds
             )
@@ -168,9 +178,11 @@ class MasterTradingOrchestrator:
         instrument_type: str = "FUTURES",
     ) -> MasterCycleResult:
         """Evaluate one complete deterministic cycle without transmitting orders."""
-        if isinstance(expected_edge_bps, bool) or not isinstance(expected_edge_bps, (int, float)) or not math.isfinite(expected_edge_bps):
+        if type(stage_virtual_order) is not bool:
+            raise ValueError("stage_virtual_order must be an explicit boolean")
+        if type(expected_edge_bps) not in (int, float) or not -1e6 <= expected_edge_bps <= 1e6 or not math.isfinite(expected_edge_bps):
             raise ValueError("expected_edge_bps must be finite numeric input")
-        if target_price is not None and (isinstance(target_price, bool) or not isinstance(target_price, (int, float)) or not math.isfinite(target_price) or target_price <= 0):
+        if target_price is not None and (type(target_price) not in (int, float) or not 0 < target_price <= 1e12 or not math.isfinite(target_price)):
             raise ValueError("target_price must be a finite positive number")
         if stage_virtual_order and virtual_account is None:
             raise ValueError("virtual_account is required when stage_virtual_order is enabled")

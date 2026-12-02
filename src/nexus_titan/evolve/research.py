@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from datetime import datetime, timezone
 from uuid import uuid4
+import re
+import unicodedata
 
 
 PROTECTED_TARGETS = frozenset({
@@ -10,6 +12,16 @@ PROTECTED_TARGETS = frozenset({
     "permissions",
     "live_trading",
 })
+
+
+def _bounded_text(value, field, maximum=8192):
+    if type(value) is not str or not value.strip() or len(value) > maximum or "\x00" in value:
+        raise ValueError(f"{field} must be bounded non-empty text")
+    return value
+
+
+def _target_key(value):
+    return re.sub(r"[^a-z0-9]+", "", unicodedata.normalize("NFKC", value).casefold())
 
 
 class ExperimentStatus(StrEnum):
@@ -29,9 +41,10 @@ class ResearchNote:
     note_id: str = field(default_factory=lambda: str(uuid4()))
 
     def __post_init__(self) -> None:
-        if not self.title.strip() or not self.hypothesis.strip() or not self.source.strip():
-            raise ValueError("title, hypothesis, and source must not be empty")
-        if self.created_at.tzinfo is None:
+        for value, field, cap in ((self.title, "title", 512), (self.hypothesis, "hypothesis", 8192),
+                                  (self.source, "source", 1024), (self.note_id, "note_id", 128)):
+            _bounded_text(value, field, cap)
+        if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
             raise ValueError("created_at must be timezone-aware")
 
 
@@ -58,6 +71,8 @@ class EvolveResearch:
         self._experiments: dict[str, Experiment] = {}
 
     def add_note(self, note: ResearchNote) -> None:
+        if type(note) is not ResearchNote:
+            raise ValueError("Typed research note required")
         if any(existing.note_id == note.note_id for existing in self._notes):
             raise ValueError("duplicate research note id")
         self._notes.append(note)
@@ -70,9 +85,11 @@ class EvolveResearch:
         return len(self._experiments)
 
     def propose(self, *, name: str, hypothesis: str, target: str) -> Experiment:
-        if not name.strip() or not hypothesis.strip() or not target.strip():
-            raise ValueError("name, hypothesis, and target must not be empty")
-        if target in PROTECTED_TARGETS:
+        _bounded_text(name, "name", 512)
+        _bounded_text(hypothesis, "hypothesis")
+        _bounded_text(target, "target", 128)
+        key = _target_key(target)
+        if not key or any(key == _target_key(item) for item in PROTECTED_TARGETS):
             raise ValueError(f"protected target cannot be modified by TITAN EVOLVE: {target}")
         experiment = Experiment(name=name, hypothesis=hypothesis, target=target)
         self._experiments[experiment.experiment_id] = experiment
@@ -85,8 +102,7 @@ class EvolveResearch:
             raise KeyError(f"unknown experiment: {experiment_id}") from exc
 
     def approve(self, experiment_id: str, *, approved_by: str) -> Experiment:
-        if not approved_by.strip():
-            raise ValueError("human approver identity is required")
+        _bounded_text(approved_by, "human approver identity", 128)
         experiment = self.get(experiment_id)
         if experiment.status is not ExperimentStatus.PROPOSED:
             raise ValueError("only proposed experiments can be approved")
@@ -111,8 +127,7 @@ class EvolveResearch:
         return updated
 
     def complete(self, experiment_id: str, *, result: str) -> Experiment:
-        if not result.strip():
-            raise ValueError("experiment result must not be empty")
+        _bounded_text(result, "experiment result")
         experiment = self.get(experiment_id)
         if experiment.status is not ExperimentStatus.RUNNING:
             raise ValueError("only running experiments can be completed")
