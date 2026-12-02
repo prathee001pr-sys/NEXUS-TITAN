@@ -67,3 +67,25 @@ def test_invalid_tolerance_rejected():
 def test_invalid_type_rejected():
     with pytest.raises(TypeError):
         validate_backtest_execution(None)
+
+
+@pytest.mark.parametrize("tolerance",[0.011,1,1000,float("inf"),True,10**1000])
+def test_175_excessive_tolerance_cannot_bypass_reconciliation(tolerance):
+    with pytest.raises(ValueError,match="tolerance"):
+        validate_backtest_execution(sample(reported_net_pnl=1000),tolerance=tolerance)
+
+
+def test_175_exact_decimal_cent_boundary_independent_of_context():
+    from decimal import localcontext
+    with localcontext() as ctx:
+        ctx.prec=3
+        result=validate_backtest_execution(sample(gross_pnl=0.3,brokerage=0.1,
+            taxes_fees=0.2,spread_cost=0,slippage_cost=0,reported_net_pnl=0),tolerance=0)
+    assert result.accepted and result.calculated_net_pnl==0
+    assert result.total_costs==0.3 and not result.live_authorized
+
+
+@pytest.mark.parametrize("value",[10**1000,1e13,-1e13])
+def test_175_unbounded_financial_values_rejected(value):
+    with pytest.raises(ValueError,match="financial value"):
+        validate_backtest_execution(sample(gross_pnl=value))

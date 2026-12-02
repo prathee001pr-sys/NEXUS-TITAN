@@ -434,3 +434,25 @@ def test_stage58_offline_script_smoke_only_research():
     assert data["baseline"]["live_orders_transmitted"] == 0
     assert data["baseline"]["depth_provenance_independently_authenticated"] is False
     assert data["baseline"]["production_ready"] is False
+
+
+@pytest.mark.parametrize("age,accepted",[(1880,True),(1881,False),(2000,False)])
+def test_176_latency_counts_against_quote_age(age,accepted):
+    if accepted:
+        assert _run((_obs(age_ms=age),)).filled_quantity>0
+    else:
+        with pytest.raises(Stage58ExecutionBlocked,match="Stale"):
+            _run((_obs(age_ms=age),))
+
+
+def test_176_arrival_after_close_cannot_fill():
+    at=AT.replace(hour=15,minute=29,second=59,microsecond=950000)
+    with pytest.raises(Stage58ExecutionBlocked,match="arrival outside"):
+        _run((_obs(at=at),))
+
+
+@pytest.mark.parametrize("changes",[{"ask_qty":10**1000},{"bid_qty":10**1000},
+                                     {"queue_traded_volume":10**1000}])
+def test_176_oversized_depth_and_queue_denied(changes):
+    with pytest.raises(Stage58ExecutionBlocked):
+        _run((_obs(**changes),))

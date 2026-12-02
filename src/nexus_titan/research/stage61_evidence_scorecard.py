@@ -19,12 +19,14 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from typing import Literal
 
 from nexus_titan.data.historical_fo_catalog import HistoricalCatalogResult
 from nexus_titan.data.stage59_futures_history import Stage59FuturesHistory
-from nexus_titan.research.stage60_purged_oos import Stage60OfflineResearchReport
+from nexus_titan.research.stage60_purged_oos import (
+    Stage60OfflineResearchReport, derive_stage60_directional_evidence,
+)
 from nexus_titan.simulation.stage58_execution_stress import Stage58ExecutionScenario
 
 _SHA = re.compile(r"[a-f0-9]{64}\Z", re.ASCII)
@@ -142,7 +144,7 @@ def _authority_clear(item: object, attrs: tuple[str, ...]) -> bool:
 
 
 def _finite_nonnegative(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    return type(value) in (int, float) and 0 <= value <= 1e15 and math.isfinite(value)
 
 
 def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
@@ -199,6 +201,9 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
         return False
     cumulative = 0
     fee_total = 0.0
+    notional_total = 0.0
+    signed_shortfall = 0.0
+    adverse_shortfall = 0.0
     prior = None
     observed_events = set()
     for fragment in candidate.fragments:
@@ -219,9 +224,15 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
         if (fragment.remaining_quantity != candidate.requested_quantity - cumulative
                 or cumulative > candidate.requested_quantity):
             return False
+        if (not _finite_nonnegative(fragment.notional)
+                or type(fragment.mid_shortfall) not in (int,float)
+                or not -1e15 <= fragment.mid_shortfall <= 1e15
+                or type(fragment.remaining_quantity) is not int
+                or type(fragment.live_orders_transmitted) is not int):
+            return False
         if fragment.filled_quantity == 0:
             if (fragment.fees is not None or fragment.execution_price is not None
-                    or fragment.notional != 0):
+                    or fragment.notional != 0 or fragment.mid_shortfall != 0):
                 return False
         else:
             if (fragment.fees is None
@@ -230,9 +241,20 @@ def _check_execution(candidate: Stage58ExecutionScenario) -> bool:
                     or fragment.execution_price == 0
                     or not _finite_nonnegative(fragment.notional)):
                 return False
+            if abs(round(fragment.execution_price * fragment.filled_quantity,2) - fragment.notional) > 0.011:
+                return False
             fee_total += fragment.fees.total_charges
+        notional_total += fragment.notional
+        signed_shortfall += fragment.mid_shortfall
+        adverse_shortfall += max(0.0,fragment.mid_shortfall)
     return (cumulative == candidate.filled_quantity
-            and abs(round(fee_total, 2) - candidate.fragment_fees_sum) <= 0.011)
+            and abs(round(fee_total, 2) - candidate.fragment_fees_sum) <= 0.011
+            and abs(round(notional_total,2) - candidate.filled_notional) <= 0.011
+            and abs(round(signed_shortfall,2) - candidate.signed_mid_shortfall) <= 0.011
+            and abs(round(candidate.conservative_fee_reserve + adverse_shortfall,2)
+                    - candidate.conservative_execution_friction) <= 0.011
+            and (not cumulative or abs(round(notional_total/cumulative,8)
+                    - candidate.average_fill_price) <= 1e-8))
 
 
 def _check_folds(oos: Stage60OfflineResearchReport) -> bool:
@@ -306,6 +328,21 @@ def _check_folds(oos: Stage60OfflineResearchReport) -> bool:
     )
 
 
+def _replay_folds(history, oos):
+    """Recompute labels, predictions, configured splits and digest from local candles."""
+    try:
+        with localcontext(Context(prec=28)):
+            if not _check_folds(oos):
+                return False
+            folds, digest = derive_stage60_directional_evidence(history,oos.research_config)
+        return (folds == oos.folds and digest == oos.local_evidence_digest
+                and type(oos.evidence_sample_sufficient) is bool
+                and oos.evidence_sample_sufficient ==
+                    (oos.total_directional_predictions >= oos.research_config.minimum_oos_predictions))
+    except (AttributeError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
 def inspect_stage61_fo_evidence(
     history: Stage59FuturesHistory,
     oos: Stage60OfflineResearchReport,
@@ -365,7 +402,7 @@ def inspect_stage61_fo_evidence(
     )
     check("S61-STAGE60-HISTORY-BINDING", metadata_ok,
           "OOS report matches futures partition identity, contract expiry and claimed file digest")
-    check("S61-STAGE60-HELDOUT-LABELS", _check_folds(oos),
+    check("S61-STAGE60-HELDOUT-LABELS", history_ok and _replay_folds(history,oos),
           "Recount held-out directional observations and label/embargo boundaries")
     if not oos.evidence_sample_sufficient:
         needs("S61-OOS-SAMPLE-INSUFFICIENT",
