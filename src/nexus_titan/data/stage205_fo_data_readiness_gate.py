@@ -59,10 +59,17 @@ def evaluate_fo_data_readiness(
                 or len(windows) != len(ids)
                 or any(type(w) is not tuple or len(w) != 3
                        or type(w[0]) is not str or type(w[1]) is not str
-                       or type(w[2]) is not str for w in windows)):
+                       or type(w[2]) is not str
+                       or not 1 <= len(w[1]) <= 64
+                       or not 1 <= len(w[2]) <= 64 for w in windows)):
             return False
         names = [w[0] for w in windows]
         return len(set(names)) == len(names) and set(names) == set(ids)
+
+    def valid_underlyings(values: object) -> bool:
+        return (type(values) is tuple and 1 <= len(values) <= 2
+                and all(type(v) is str and v in ('NIFTY', 'BANKNIFTY') for v in values)
+                and len(set(values)) == len(values))
 
     checks = {
         'unique source and holdout dataset identities':
@@ -82,7 +89,8 @@ def evaluate_fo_data_readiness(
             and 1 <= sources.file_count <= 128
             and type(temporal.train_count) is int
             and type(temporal.holdout_count) is int
-            and temporal.train_count >= 2 and temporal.holdout_count >= 2,
+            and temporal.train_count >= 2 and temporal.holdout_count >= 2
+            and temporal.train_count + temporal.holdout_count <= 10_000,
         'external verification flags cannot be self-attested':
             type(inventory) is FOCatalogInventoryReceipt
             and type(contracts) is FOContractMasterReceipt
@@ -96,21 +104,25 @@ def evaluate_fo_data_readiness(
             and temporal.upstream_feature_leakage_audited is False,
         'linked Stage201 catalog': type(inventory) is FOCatalogInventoryReceipt
             and inventory.accepted_structurally is True and not inventory.blockers
-            and digest(inventory.inventory_sha256) and inventory.snapshot_count > 0
-            and bool(inventory.dataset_ids) and inventory.live_trading_authorized is False
-            and digest(inventory.source_manifest_sha256) and bool(inventory.underlyings)
-            and len(inventory.observation_windows) == len(inventory.dataset_ids),
+            and digest(inventory.inventory_sha256)
+            and type(inventory.snapshot_count) is int and inventory.snapshot_count > 0
+            and unique_windows(inventory.dataset_ids, inventory.observation_windows)
+            and inventory.live_trading_authorized is False
+            and digest(inventory.source_manifest_sha256)
+            and valid_underlyings(inventory.underlyings),
         'Stage202 contract metadata': type(contracts) is FOContractMasterReceipt
             and contracts.accepted_structurally is True and not contracts.blockers
-            and digest(contracts.contract_master_sha256) and bool(contracts.underlyings)
+            and digest(contracts.contract_master_sha256) and valid_underlyings(contracts.underlyings)
             and contracts.live_trading_authorized is False,
         'contract underlying matches catalog': type(inventory) is FOCatalogInventoryReceipt
             and type(contracts) is FOContractMasterReceipt
-            and type(inventory.underlyings) is tuple and type(contracts.underlyings) is tuple
-            and bool(inventory.underlyings) and set(inventory.underlyings).issubset(set(contracts.underlyings)),
+            and valid_underlyings(inventory.underlyings)
+            and valid_underlyings(contracts.underlyings)
+            and set(inventory.underlyings).issubset(set(contracts.underlyings)),
         'Stage203 on-disk source bytes': type(sources) is FOSourceIntegrityReceipt
             and sources.accepted_byte_integrity is True and not sources.blockers
-            and digest(sources.source_sha256) and sources.file_count > 0
+            and digest(sources.source_sha256)
+            and type(sources.file_count) is int and sources.file_count > 0
             and sources.live_trading_authorized is False and digest(sources.source_manifest_sha256),
         'Stage201/203 source hashes agree': type(inventory) is FOCatalogInventoryReceipt
             and type(sources) is FOSourceIntegrityReceipt
@@ -118,9 +130,11 @@ def evaluate_fo_data_readiness(
             and inventory.source_manifest_sha256 == sources.source_manifest_sha256,
         'Stage204 holdout and embargo': type(temporal) is FOTemporalEmbargoReceipt
             and temporal.accepted_structurally is True and not temporal.blockers
-            and digest(temporal.temporal_sha256) and temporal.train_count >= 2
-            and temporal.holdout_count >= 2 and temporal.live_trading_authorized is False
-            and len(temporal.observation_windows) == len(temporal.dataset_ids),
+            and digest(temporal.temporal_sha256)
+            and type(temporal.train_count) is int and temporal.train_count >= 2
+            and type(temporal.holdout_count) is int and temporal.holdout_count >= 2
+            and temporal.live_trading_authorized is False
+            and unique_windows(temporal.dataset_ids, temporal.observation_windows),
         'same dataset IDs across checks': type(inventory) is FOCatalogInventoryReceipt
             and type(sources) is FOSourceIntegrityReceipt and type(temporal) is FOTemporalEmbargoReceipt
             and bool(inventory.dataset_ids) and inventory.dataset_ids == sources.dataset_ids == temporal.dataset_ids,
@@ -137,7 +151,8 @@ def evaluate_fo_data_readiness(
     # Compare timezone-aware ISO UTC windows only after typed receipts exist.
     bounds_ok = False
     if (type(inventory) is FOCatalogInventoryReceipt and type(temporal) is FOTemporalEmbargoReceipt
-            and inventory.observation_windows and temporal.observation_windows):
+            and unique_windows(inventory.dataset_ids, inventory.observation_windows)
+            and unique_windows(temporal.dataset_ids, temporal.observation_windows)):
         try:
             catalog_bounds = {ds: (datetime.fromisoformat(start),datetime.fromisoformat(end))
                               for ds,start,end in inventory.observation_windows}
@@ -150,7 +165,7 @@ def evaluate_fo_data_readiness(
                                  and test_bounds[ds][1].utcoffset() is not None
                                  and catalog_bounds[ds][0] <= test_bounds[ds][0] <= test_bounds[ds][1] <= catalog_bounds[ds][1]
                                  for ds in catalog_bounds))
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, OverflowError):
             pass
     checks['holdout timestamps inside catalog windows'] = bounds_ok
     blockers = tuple(name for name, valid in checks.items() if not valid)

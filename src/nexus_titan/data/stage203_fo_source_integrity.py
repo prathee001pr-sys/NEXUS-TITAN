@@ -39,9 +39,12 @@ def audit_fo_source_files(root: str | Path, files: tuple[FOSourceFile, ...], *, 
     if not isinstance(root, (str, Path)) or not isinstance(files, tuple) or not 1 <= len(files) <= 128 or type(max_total_bytes) is not int or not 1 <= max_total_bytes <= 512*1024*1024:
         return FOSourceIntegrityReceipt(False, (), '', 0, ('invalid bounded file manifest',))
     base = Path(root)
-    if base.is_symlink() or not base.is_dir():
+    try:
+        if base.is_symlink() or not base.is_dir():
+            raise ValueError('unsafe or missing source directory')
+        base = base.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
         return FOSourceIntegrityReceipt(False, (), '', 0, ('unsafe or missing source directory',))
-    base = base.resolve(strict=True)
     records, names, dataset_ids, total = [], set(), set(), 0
     for i, item in enumerate(files):
         if type(item) is not FOSourceFile:
@@ -85,11 +88,17 @@ def audit_fo_source_files(root: str | Path, files: tuple[FOSourceFile, ...], *, 
                         or (opened.st_dev, opened.st_ino) != (pre.st_dev, pre.st_ino)
                         or opened.st_size != pre.st_size):
                     raise ValueError('source changed before descriptor open')
-                while True:
-                    chunk = handle.read(64*1024)
+                # Bound actual reads, not just the declared manifest size.
+                # An adversarially growing regular file must not extend this loop.
+                remaining = item.byte_count
+                while remaining:
+                    chunk = handle.read(min(64*1024, remaining))
                     if not chunk:
-                        break
+                        raise ValueError('source truncated during hashing')
+                    remaining -= len(chunk)
                     hasher.update(chunk)
+                if handle.read(1):
+                    raise ValueError('source exceeded declared byte count')
                 read_end = os.fstat(handle.fileno())
             post = path.lstat()
             if (not stat.S_ISREG(post.st_mode)
