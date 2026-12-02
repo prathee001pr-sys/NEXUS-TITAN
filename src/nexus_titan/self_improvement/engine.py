@@ -256,18 +256,18 @@ class TitanEvolveEngine:
         if not isinstance(out_of_sample, bool) or not isinstance(safety_checks_passed, bool):
             raise ValueError("Validation flags must be booleans.")
         metric = _required_text(metric_name, "metric_name")
-        with self.store._connect() as db:
-            proposal = db.execute("SELECT status FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
-            if not proposal:
-                raise ValueError("Unknown proposal_id.")
-            if proposal["status"] in {"REJECTED", "PROMOTED"}:
-                raise ValueError("Cannot experiment on a rejected or already promoted proposal.")
         # Direction is explicit so lower-is-better metrics (e.g. drawdown) are handled correctly.
         improved = candidate_metric > baseline_metric if metric_direction == "higher" else candidate_metric < baseline_metric
         result = "PASS" if improved and out_of_sample and safety_checks_passed else "FAIL"
         exp = ExperimentResult(str(uuid.uuid4()), proposal_id, float(baseline_metric), float(candidate_metric),
                                metric, sample_size, out_of_sample, safety_checks_passed, result, _now())
         with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            proposal = db.execute("SELECT status FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
+            if not proposal:
+                raise ValueError("Unknown proposal_id.")
+            if proposal["status"] in {"REJECTED", "PROMOTED"}:
+                raise ValueError("Cannot experiment on a rejected or already promoted proposal.")
             db.execute("INSERT INTO experiments VALUES(?,?,?,?,?,?,?,?,?,?)", (exp.experiment_id, exp.proposal_id,
                 exp.baseline_metric, exp.candidate_metric, exp.metric_name, exp.sample_size, int(exp.out_of_sample),
                 int(exp.safety_checks_passed), exp.result, exp.recorded_at))
@@ -282,6 +282,7 @@ class TitanEvolveEngine:
         """Promote validated skill metadata only; this method never executes code."""
         approver = _required_text(approved_by, "approved_by")
         with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             proposal = db.execute("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
             if not proposal:
                 raise ValueError("Unknown proposal_id.")
@@ -304,6 +305,7 @@ class TitanEvolveEngine:
         """Reactivate an existing version with an explicit human operator recorded."""
         approver = _required_text(approved_by, "approved_by")
         with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             target = db.execute("SELECT * FROM skills WHERE skill_id=? AND version=?", (skill_id, target_version)).fetchone()
             if not target:
                 raise ValueError("Target skill version does not exist.")
