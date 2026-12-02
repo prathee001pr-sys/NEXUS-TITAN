@@ -6,6 +6,7 @@ from unittest.mock import patch
 import hashlib
 import runpy
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -212,7 +213,7 @@ def test_tampered_durable_ledger_is_not_reported_as_valid_dashboard(tmp_path):
     env,p=setup(tmp_path)
     op,_=open_order(env,p)
     fill_order(env,p,op)
-    with sqlite3.connect(env['path']) as db:db.execute('UPDATE execution_events SET price_cents=999 WHERE kind="FILL"')
+    with closing(sqlite3.connect(env['path'])) as db, db:db.execute('UPDATE execution_events SET price_cents=999 WHERE kind="FILL"')
     with pytest.raises(Stage55SyntheticBookBlocked):p.dashboard()
 
 
