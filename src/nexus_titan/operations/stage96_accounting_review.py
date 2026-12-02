@@ -63,12 +63,13 @@ def reconcile_fo_snapshot(snapshot, valuation=None) -> FOAccountingReview:
     realized_fees = s.realized_gross_pnl_cents - s.realized_net_pnl_cents
     if not 0 <= realized_fees <= s.paid_fees_cents:
         raise FOAccountingBlocked('Realized fee accounting does not reconcile')
-    if not isinstance(s.account_id, str) or not s.account_id:
+    if (type(s.account_id) is not str or not 1 <= len(s.account_id) <= 128
+            or s.account_id.strip() != s.account_id or not s.account_id.isprintable()):
         raise FOAccountingBlocked('Missing account identity')
-    if not isinstance(s.journal_tip, str) or re.fullmatch(r'[0-9a-f]{64}',s.journal_tip) is None:
+    if type(s.journal_tip) is not str or re.fullmatch(r'[0-9a-f]{64}',s.journal_tip) is None:
         raise FOAccountingBlocked('Missing checked durable journal tip')
     orders = s.orders
-    if not isinstance(orders, tuple):
+    if type(orders) is not tuple or len(orders) > 1_000_000:
         raise FOAccountingBlocked('Expected immutable verified journal orders')
     if s.cash_cents + s.remaining_cost_basis_cents != s.initial_cents + s.realized_net_pnl_cents:
         raise FOAccountingBlocked('Journal cash/cost/realized conservation failed')
@@ -78,6 +79,8 @@ def reconcile_fo_snapshot(snapshot, valuation=None) -> FOAccountingReview:
             _exact_int(getattr(p,field),nonnegative=field!='realized_net_pnl_cents')
         if p.open_quantity > p.filled_quantity:
             raise FOAccountingBlocked('Held quantity exceeds filled quantity')
+        if p.open_quantity > 0 and p.remaining_premium_cents <= 0:
+            raise FOAccountingBlocked('Open position has no premium basis')
         if p.open_quantity == 0 and (p.remaining_premium_cents or p.remaining_entry_fees_cents):
             raise FOAccountingBlocked('Flat position retains open cost basis')
     open_positions = [p for p in orders if p.open_quantity > 0]
@@ -91,7 +94,9 @@ def reconcile_fo_snapshot(snapshot, valuation=None) -> FOAccountingReview:
         equity = s.cash_cents if not open_positions else None
     else:
         v = valuation
-        if (v.account_id != s.account_id or v.journal_revision != s.journal_revision
+        _exact_int(v.journal_revision, nonnegative=True)
+        if (type(v.account_id) is not str or type(v.journal_sha256) is not str
+                or v.account_id != s.account_id or v.journal_revision != s.journal_revision
                 or v.journal_sha256 != s.journal_tip or v.market_evidence_verified is not False
                 or v.synthetic_only is not True or v.live_trading_enabled is not False):
             raise FOAccountingBlocked('Market provenance or exact journal head mismatch')
@@ -99,6 +104,9 @@ def reconcile_fo_snapshot(snapshot, valuation=None) -> FOAccountingReview:
         for field in ('unrealized_net_pnl_cents','total_hypothetical_equity_cents',
                       'portfolio_exposure_cents','estimated_exit_cost_cents'):
             _exact_int(getattr(v,field), nonnegative=field in ('portfolio_exposure_cents','estimated_exit_cost_cents'))
+        if not open_positions and (v.portfolio_exposure_cents or v.estimated_exit_cost_cents
+                                   or v.unrealized_net_pnl_cents):
+            raise FOAccountingBlocked('Flat account cannot claim open position valuation')
         if (v.total_hypothetical_equity_cents != s.cash_cents + v.portfolio_exposure_cents - v.estimated_exit_cost_cents
                 or v.total_hypothetical_equity_cents != s.initial_cents + s.realized_net_pnl_cents + v.unrealized_net_pnl_cents
                 or v.open_quantity != sum(p.open_quantity for p in open_positions)):
