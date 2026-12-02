@@ -80,6 +80,11 @@ def reconcile_fo_with_expiry_scenarios(
         _integer(getattr(account, name), signed=True)
     for name in ("position_count", "closed_position_count"):
         _integer(getattr(account, name))
+    if account.initial_cents <= 0:
+        raise Stage100Blocked("Positive initial account capital required")
+    realized_fees = account.realized_gross_pnl_cents - account.realized_net_pnl_cents
+    if not 0 <= realized_fees <= account.total_paid_execution_fees_cents:
+        raise Stage100Blocked("Realized P&L and paid fee components do not reconcile")
     if account.cash_cents + account.remaining_cost_basis_cents != account.initial_cents + account.realized_net_pnl_cents:
         raise Stage100Blocked("Cash, held basis and realized journal P&L do not conserve")
     if account.position_count == 0 and account.remaining_cost_basis_cents != 0:
@@ -89,6 +94,8 @@ def reconcile_fo_with_expiry_scenarios(
             raise Stage100Blocked("Unmarked open position cannot have fabricated synthetic equity/P&L")
     else:
         _integer(account.unrealized_net_pnl_cents, signed=True)
+        if account.position_count == 0 and account.unrealized_net_pnl_cents != 0:
+            raise Stage100Blocked("Flat account cannot carry unrealized P&L")
         if account.synthetic_equity_cents is None or account.net_pnl_cents is None:
             raise Stage100Blocked("Partial synthetic mark must fail closed")
         _integer(account.synthetic_equity_cents, signed=True)
@@ -122,18 +129,29 @@ def reconcile_fo_with_expiry_scenarios(
                 or item.instrument_type not in ("OPTIONS_LONG", "OPTIONS_SHORT", "FUTURES")
                 or type(item.contract_id) is not str
                 or re.fullmatch(r"(NIFTY|BANKNIFTY)-\d{4}-\d{2}-\d{2}-(CE|PE|FUT)(?:-\d+(?:\.\d+)?)?", item.contract_id) is None
-                or item.contract_id in seen or type(item.lots) is not int or item.lots <= 0):
+                or len(item.contract_id)>120 or item.contract_id in seen
+                or type(item.lots) is not int or not 1<=item.lots<=1_000_000):
             raise Stage100Blocked("Invalid or duplicate expiry scenario / authority boundary")
         if (type(item.indicative_margin_blocked) not in (int, float)
-                or not math.isfinite(item.indicative_margin_blocked)
-                or not 0 <= item.indicative_margin_blocked <= 10**12):
+                or not 0 <= item.indicative_margin_blocked <= 10**12
+                or not math.isfinite(item.indicative_margin_blocked)):
             raise Stage100Blocked("Invalid indicative synthetic margin")
         for estimate in (item.synthetic_gross_pnl, item.synthetic_net_pnl):
             if estimate is not None and (type(estimate) not in (int, float)
-                    or not math.isfinite(estimate) or abs(estimate) > 10**12):
+                    or not -10**12 <= estimate <= 10**12 or not math.isfinite(estimate)):
                 raise Stage100Blocked("Invalid bounded synthetic settlement amount")
-        if item.instrument_type == "FUTURES" and item.synthetic_net_pnl is not None:
-            raise Stage100Blocked("Futures final net P&L not independently evidenced")
+        if item.instrument_type == "FUTURES":
+            if (item.synthetic_net_pnl is not None or item.synthetic_gross_pnl is None
+                    or item.is_exercised is not None
+                    or item.settlement_mode != "SYNTHETIC_CASH_INDEX_PREVIEW"
+                    or not item.contract_id.endswith("-FUT")):
+                raise Stage100Blocked("Futures final net P&L or settlement mode not independently evidenced")
+        elif (item.synthetic_gross_pnl is None or item.synthetic_net_pnl is None
+                or item.synthetic_net_pnl > item.synthetic_gross_pnl
+                or type(item.is_exercised) is not bool
+                or item.settlement_mode != ("CASH_INDEX" if item.is_exercised else "EXPIRED_WORTHLESS")
+                or not re.search(r"-(CE|PE)-[0-9]+(?:\.[0-9]+)?$", item.contract_id)):
+            raise Stage100Blocked("Inconsistent synthetic option settlement evidence")
         seen.add(item.contract_id)
     payload = json.dumps([asdict(x) for x in batch.cases], sort_keys=True, separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(payload.encode()).hexdigest()
