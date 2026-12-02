@@ -1,0 +1,36 @@
+"""Strict-warning subprocess gates for previously reported reliability issues.
+
+The selected tests are existing offline fixtures, not broker or live-market
+validation. No warning filter is relaxed and no production permissions change.
+"""
+from pathlib import Path
+import os
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("files", [
+    ("tests/test_stage42_gateway_risk_e2e.py",),
+    ("tests/test_stage121_startup_hardening.py",
+     "tests/test_stage123_recovery_fault_lab.py",
+     "tests/test_stage142_isolated_crash_runner_contract.py",
+     "tests/test_stage88_combined_fo_reliability.py",
+     "tests/test_stage89_synthetic_option_close.py"),
+    ("tests/test_stage201_205_batch.py",),
+], ids=["fo-gateway", "recovery", "fo-data-intake"])
+def test_strict_offline_regression_group(files):
+    env = dict(os.environ)
+    env.pop("PYTEST_ADDOPTS", None)
+    env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-W", "error", *files],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=120, check=False,
+    )
+    assert completed.returncode == 0, (
+        f"Strict offline regression failed: {files!r}\n"
+        f"{completed.stdout[-12000:]}\n{completed.stderr[-4000:]}"
+    )

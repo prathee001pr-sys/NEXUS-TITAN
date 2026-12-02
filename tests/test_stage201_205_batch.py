@@ -394,3 +394,77 @@ def test_203_clean_descriptor_hash_still_accepts_manual_qa(tmp_path):
     assert len(result.source_sha256) == 64
     assert result.live_trading_authorized is False
     assert not result.licensed_vendor_authenticated
+
+
+# Continuation 156: bounded reads and malformed receipt rejection.
+def test_203_growth_cannot_exceed_declared_read_budget(tmp_path, monkeypatch):
+    from nexus_titan.data import stage203_fo_source_integrity as src
+    _, files = make_data(tmp_path)
+    target = tmp_path / 'sample.csv'
+    real_fdopen = src.os.fdopen
+    sizes = []
+
+    class GrowingFile:
+        def __init__(self, fd, mode):
+            self.handle = real_fdopen(fd, mode)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.handle.close()
+        def fileno(self):
+            return self.handle.fileno()
+        def read(self, count):
+            if not sizes:
+                with target.open('ab') as writer:
+                    writer.write(b'x' * (256 * 1024))
+            sizes.append(count)
+            return self.handle.read(count)
+
+    monkeypatch.setattr(src.os, 'fdopen', GrowingFile)
+    result = audit_fo_source_files(tmp_path, files)
+    assert sizes == [files[0].byte_count, 1]
+    assert not result.accepted_byte_integrity
+    assert result.source_sha256 == ''
+    assert result.live_trading_authorized is False
+
+
+def test_203_directory_resolution_failure_returns_denial(tmp_path, monkeypatch):
+    _, files = make_data(tmp_path)
+    original_resolve = Path.resolve
+    def unavailable(self, *args, **kwargs):
+        if self == tmp_path:
+            raise OSError('synthetic directory disappearance')
+        return original_resolve(self, *args, **kwargs)
+    monkeypatch.setattr(Path, 'resolve', unavailable)
+    result = audit_fo_source_files(tmp_path, files)
+    assert not result.accepted_byte_integrity and result.blockers
+    assert result.source_sha256 == ''
+
+
+@pytest.mark.parametrize('source,field,value', [
+    ('inventory', 'snapshot_count', None),
+    ('inventory', 'snapshot_count', '1'),
+    ('inventory', 'dataset_ids', 123),
+    ('inventory', 'observation_windows', 7),
+    ('inventory', 'observation_windows', None),
+    ('inventory', 'underlyings', ([],)),
+    ('inventory', 'underlyings', ('SENSEX',)),
+    ('contracts', 'underlyings', ({},)),
+    ('contracts', 'underlyings', ('NIFTY', 'NIFTY')),
+    ('sources', 'file_count', '1'),
+    ('sources', 'file_count', None),
+    ('temporal', 'train_count', '2'),
+    ('temporal', 'holdout_count', None),
+    ('temporal', 'holdout_count', 10_000),
+    ('temporal', 'dataset_ids', 1),
+    ('temporal', 'observation_windows', 3),
+    ('temporal', 'observation_windows', (('fixture1', 'x'*65, 'y'*65),)),
+])
+def test_205_malformed_receipt_denies_without_exception(tmp_path, source, field, value):
+    args = valid_receipts(tmp_path)
+    args[source] = replace(args[source], **{field: value})
+    result = evaluate_fo_data_readiness(**args)
+    assert not result.eligible_for_internal_manual_dataset_review
+    assert result.blockers and result.linked_evidence_sha256 == ''
+    assert not result.live_trading_authorized
+    assert not result.real_market_backtest_verified
