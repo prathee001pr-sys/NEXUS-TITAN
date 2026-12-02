@@ -53,7 +53,10 @@ ROOT = Path(__file__).resolve().parents[1]
      "tests/test_stage96_real_stage95_integration.py"),
     ("tests/test_continuation199_202_integration_governance.py", "tests/test_master_integration.py",
      "tests/test_evolve.py", "tests/test_phase6_agent_runtime.py", "tests/test_stage224_final_audit.py"),
-], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import", "fo-oos-replay", "fo-cost-margin-reconciliation", "fo-paper-readiness", "feed-paper-validation", "recovery-stress", "recovery-security", "integration-governance"])
+    ("tests/test_continuation203_206_intelligence_performance.py", "tests/test_signal_consensus.py",
+     "tests/test_trading_intelligence_pipeline.py", "tests/test_stage6_strategy_lab.py",
+     "tests/test_stage221_profile.py", "tests/test_stage70_fo_integration_gate.py"),
+], ids=["fo-gateway", "recovery", "fo-data-intake", "fo-execution", "fo-portfolio-replay", "fo-accounting-evidence", "fo-capital-chain", "evolve-review", "evolve-services", "agent-feedback", "historical-fo-import", "fo-oos-replay", "fo-cost-margin-reconciliation", "fo-paper-readiness", "feed-paper-validation", "recovery-stress", "recovery-security", "integration-governance", "intelligence-performance"])
 def test_strict_offline_regression_group(files):
     env = dict(os.environ)
     env.pop("PYTEST_ADDOPTS", None)
