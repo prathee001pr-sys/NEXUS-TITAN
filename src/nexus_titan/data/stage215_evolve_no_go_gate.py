@@ -5,6 +5,7 @@ Accepted is permission for human reading of synthetic research evidence ONLY.
 from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
+from decimal import Decimal
 import json
 import re
 from .stage210_execution_no_go_gate import SyntheticExecutionNoGoReceipt
@@ -48,10 +49,10 @@ def evaluate_evolve_safety_no_go(*,candidate:EvolveCandidate,candidate_receipt:C
           and execution.exchange_fee_schedule_verified is False and execution.historical_execution_verified is False
           and execution.live_trading_authorized is False and execution.autonomous_execution_authorized is False
           and execution.strategy_promotion_authorized is False,
-        'Stage211 candidate revalidated':type(candidate_receipt) is CandidateIntakeReceipt and c==candidate_receipt and c.eligible_for_offline_research is True,
-        'Stage212 independent review revalidated':type(review_receipt) is OfflineReviewReceipt and r==review_receipt and r.eligible_for_offline_research is True,
-        'Stage213 causal holdout revalidated':type(holdout) is EvolveHoldoutReceipt and h==holdout and h.eligible_for_offline_research is True,
-        'Stage214 risk veto revalidated':type(veto) is IndependentVetoReceipt and v==veto and v.eligible_for_offline_risk_review is True,
+        'Stage211 candidate revalidated':type(candidate_receipt) is CandidateIntakeReceipt and c==candidate_receipt and c.eligible_for_offline_research is True and candidate_receipt.eligible_for_offline_research is True,
+        'Stage212 independent review revalidated':type(review_receipt) is OfflineReviewReceipt and r==review_receipt and r.eligible_for_offline_research is True and review_receipt.eligible_for_offline_research is True,
+        'Stage213 causal holdout revalidated':type(holdout) is EvolveHoldoutReceipt and h==holdout and h.eligible_for_offline_research is True and holdout.eligible_for_offline_research is True and type(holdout.train_count) is int and type(holdout.holdout_count) is int and type(holdout.holdout_net_pnl) is Decimal,
+        'Stage214 risk veto revalidated':type(veto) is IndependentVetoReceipt and v==veto and v.eligible_for_offline_risk_review is True and veto.eligible_for_offline_risk_review is True,
         'approved risk policy fingerprint matches risk veto':type(review) is OfflineReview and review.risk_policy_sha256==fingerprint_veto_policy(policy) and bool(fingerprint_veto_policy(policy)),
         'research baseline links Stage210 receipt':type(candidate) is EvolveCandidate and type(execution) is SyntheticExecutionNoGoReceipt and candidate.baseline_sha256==execution.evidence_sha256,
         'live prohibited':live_requested is False,
@@ -60,6 +61,14 @@ def evaluate_evolve_safety_no_go(*,candidate:EvolveCandidate,candidate_receipt:C
         'risk change prohibited':risk_change_requested is False,
         'strategy promotion prohibited':promotion_requested is False,
     }
+    # Dataclass equality alone treats integer 0/1 as booleans. Require literal flags.
+    for label, receipt, flags in (
+        ('candidate', candidate_receipt, ('code_execution_authorized','risk_change_authorized','live_trading_authorized','autonomous_execution_authorized','strategy_promotion_authorized')),
+        ('review', review_receipt, ('reviewer_identity_authenticated','code_execution_authorized','risk_change_authorized','live_trading_authorized','autonomous_execution_authorized','strategy_promotion_authorized')),
+        ('holdout', holdout, ('real_market_verified','live_trading_authorized','strategy_promotion_authorized')),
+        ('veto', veto, ('independent_runtime_risk_engine_verified','live_trading_authorized','autonomous_execution_authorized','strategy_promotion_authorized')),
+    ):
+        checks[label+' explicit denied authority flags'] = all(getattr(receipt, flag, None) is False for flag in flags)
     blockers=tuple(k for k,ok in checks.items() if not ok)
     digest=hashlib.sha256(json.dumps({'stage210':execution.evidence_sha256,'stage211':c.candidate_sha256,'stage212':r.review_sha256,'stage213':h.evidence_sha256,'stage214':v.veto_sha256,'scope':'human_read_only_synthetic_evolve_NO_GO'},sort_keys=True,separators=(',',':')).encode()).hexdigest() if not blockers else ''
     return EvolveSafetyNoGoReceipt(not blockers,digest,blockers)
