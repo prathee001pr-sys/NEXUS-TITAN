@@ -47,3 +47,31 @@ pinned JSON, not a cryptographically authenticated receipt or replay provenance.
 ```sh
 python -m pytest -q tests/test_fo_reference_comparison.py
 ```
+
+## Fresh prepared replay with original document bytes
+
+The stronger local comparison does not accept a saved replay report. It
+runs the existing eight-file digest-pinned verifier again and compares its
+fresh closed-case accounting with the same reference schema above. Supply
+a separate original document (any nonempty regular file up to 8 MiB) whose
+SHA-256 matches the reference transcription. Keep both files outside the
+prepared bundle. A copied generated input is rejected by digest. Private
+reference, document, and preparation evidence are rechecked after replay.
+
+```sh
+python scripts/compare_prepared_fo_reference.py --root PRIVATE_BUNDLE --reference reference.json --document original.pdf --evidence-sha256 EVIDENCE_SHA --reference-sha256 REFERENCE_SHA
+python dist/nexus_titan_fo.pyz compare-prepared-reference --root PRIVATE_BUNDLE --reference reference.json --document original.pdf --evidence-sha256 EVIDENCE_SHA --reference-sha256 REFERENCE_SHA
+```
+
+Rebuild the zipapp and notebook from this candidate. The exit codes remain
+0 (arithmetic match only), 3 (differences), and 2 (blocked). The replay hash
+is the SHA-256 of sorted compact JSON encoded as UTF-8, not the hash of a
+previous pretty-printed CLI report. The document is hashed, never parsed or
+uploaded. A matching document digest does not establish its author,
+authenticity, accuracy, independence, or the accuracy of the transcription.
+No broker fills, charges, licensing, strategy performance, or live permission
+are certified. Independent review and actual external evidence remain required.
+
+```sh
+python -m pytest -q tests/test_fo_prepared_reference_comparison.py
+```

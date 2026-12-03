@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "scripts")]
 
 from scripts import prepare_fo_intake, run_fo_local_intake, verify_fo_cash_sequence
-from scripts import verify_fo_replay_batch, verify_prepared_fo_replay, compare_fo_reference
+from scripts import verify_fo_replay_batch, verify_prepared_fo_replay, compare_fo_reference, compare_prepared_fo_reference
 from scripts import screen_fo_vendor_sample, screen_fo_vendor_rows, audit_fo_session_pair
 
 
@@ -70,6 +70,7 @@ COMMANDS = {
     "batch": (verify_fo_replay_batch.main, "replay independent cases with separate starting balances"),
     "sequence": (verify_fo_cash_sequence.main, "carry cash between flat cases and report results"),
     "compare-reference": (compare_fo_reference.main, "compare a closed replay with a pinned private reference"),
+    "compare-prepared-reference": (compare_prepared_fo_reference.main, "fresh replay and private source document comparison"),
 }
 
 
