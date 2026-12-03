@@ -256,6 +256,12 @@ class AgentRuntime:
         db.execute("INSERT INTO runtime_task_events(task_id,event,details_json,created_at) VALUES(?,?,?,?)",
                    (task_id, event, _json(dict(details)), _now()))
 
+    def _require_running(self,task_id):
+        with self._connect() as db:
+            row=db.execute("SELECT status FROM runtime_tasks WHERE task_id=?",(task_id,)).fetchone()
+        if row is None or row["status"]!="RUNNING":
+            raise AgentRuntimeError("Task no longer running; adapter invocation blocked.")
+
     def run_task(self, task_id: str,
                  dependency_outputs: Mapping[str, Any] | None = None) -> RuntimeTaskResult:
         """Run one task. Completed idempotent tasks are returned without re-execution."""
@@ -307,19 +313,22 @@ class AgentRuntime:
                     while True:
                         if call["tool"] not in set(self._approved_spec(agent_id).get("tools", [])):
                             raise AgentRuntimeError("Runtime approval changed before adapter invocation.")
+                        self._require_running(task_id)
                         context = ToolExecutionContext(task_id, agent_id, _json_safe(inputs),
                                                        _json_safe(dependencies), _json_safe(prior_outputs))
                         attempts += 1
                         total_attempts += 1
                         try:
                             result = tool_def.handler(_json_safe(call["args"]), context)
-                            checked = _json_safe(result)
                             break
                         except Exception:
                             if not tool_def.retry_safe or attempts >= tool_def.max_attempts:
                                 raise
                             time.sleep(min(0.05 * (2 ** (attempts - 1)), 0.2))
-                    # Aggregate validation is not a reason to retry a tool.
+                    # A returned result or an aggregate serialization failure is
+                    # not a reason to invoke a completed callback again.
+                    self._require_running(task_id)
+                    checked = _json_safe(result)
                     prior_outputs[f"{index}:{call['tool']}"] = checked
                     _json_safe(prior_outputs)
                 output = {"tool_outputs": prior_outputs,
@@ -331,7 +340,15 @@ class AgentRuntime:
                 duration = round((time.perf_counter() - started) * 1000, 3)
                 # Adapter errors can contain private inputs/credentials.
                 error = f"{type(exc).__name__}: Runtime task failed; review local adapter configuration."
-                self._finish(task_id, "FAILED", {}, error, total_attempts, duration)
+                try:
+                    self._finish(task_id, "FAILED", {}, error, total_attempts, duration)
+                except AgentRuntimeError:
+                    # Recovery may already have committed a terminal failure.
+                    # Never overwrite it or resurrect the task.
+                    terminal=self.get_task(task_id)
+                    if terminal.status not in ("FAILED","BLOCKED"):
+                        raise
+                    return terminal
             return self.get_task(task_id)
 
     def _finish(self, task_id: str, status: str, output: Mapping[str, Any],
@@ -410,7 +427,7 @@ class AgentRuntime:
                 ORDER BY created_at,message_id LIMIT ?""", (agent_id, limit)).fetchall()
             messages = [{"message_id": r["message_id"], "workflow_id": r["workflow_id"],
                          "from_agent": r["from_agent"], "to_agent": r["to_agent"],
-                         "task_id": r["task_id"], "payload": json.loads(r["payload_json"]),
+                         "task_id": r["task_id"], "payload": _strict_json(r["payload_json"]),
                          "created_at": r["created_at"]} for r in rows]
             if consume and messages:
                 db.executemany("UPDATE agent_messages SET consumed_at=? WHERE message_id=?",
@@ -421,7 +438,7 @@ class AgentRuntime:
         with self._connect() as db:
             rows = db.execute("SELECT event,details_json,created_at FROM runtime_task_events "
                               "WHERE task_id=? ORDER BY event_id", (task_id,)).fetchall()
-        return [{"event": r["event"], "details": json.loads(r["details_json"]),
+        return [{"event": r["event"], "details": _strict_json(r["details_json"]),
                  "created_at": r["created_at"]} for r in rows]
 
     def recover_interrupted_tasks(self) -> int:
