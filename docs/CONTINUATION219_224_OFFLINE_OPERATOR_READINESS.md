@@ -183,3 +183,17 @@ all five operator checks remain required. A stale 145-case receipt fails.
 No live Kaggle deployment, authenticated market data, global capital/risk
 control or actual forward paper performance is certified. Exact-head CI
 required. No main merge or permission changes.
+
+## Combined candidate: 177-case offline acceptance including agents
+
+The previous portable checkpoint 7278cab288d75f144fc959e26e1ab946ebff0857
+passed hosted regression and Secret Scan (PR CI 47096178828). The next
+candidate includes 23 additional mandatory test scenarios for approved
+ACE workflow integrity, duplicate messages, strict JSON, bounded outputs,
+fixed twelve-specialist EVOLVE execution, explicit offline provider mode
+and QA claim handling. The complete fixed suite remains required; a
+154-case receipt no longer satisfies it. This tests deterministic local
+research specialists and fabricated approved runtime tasks, not all
+possible or deployed agents, genuine market training, autonomous promotion,
+independent owner identity or all-path trading risk. Exact-head CI
+required. No main merge or trading permissions changed.

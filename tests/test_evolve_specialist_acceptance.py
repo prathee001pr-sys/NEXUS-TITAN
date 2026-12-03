@@ -19,7 +19,7 @@ def test_fixed_twelve_specialist_cycle(monkeypatch):
     assert result["all_deployed_agents_verified"] is result["live_trading_authorized"] is False
 
 
-@pytest.mark.parametrize("passed",[1,"false","true",None,False])
+@pytest.mark.parametrize("passed",[1,"false","true",None,False],ids=("integer","false-string","true-string","none","false-bool"))
 def test_qa_does_not_accept_truthy_test_claim(tmp_path,passed):
     engine=TitanEvolveEngine(LearningStore(tmp_path/"test.sqlite"))
     src=tmp_path/"src"

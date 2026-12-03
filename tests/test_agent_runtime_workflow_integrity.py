@@ -18,7 +18,7 @@ def setup():
         f.tearDown()
 
 
-@pytest.mark.parametrize("raw",['{"x":1,"x":2}','{"x":NaN}','{"x":1e999}','{','['*2000+']'*2000])
+@pytest.mark.parametrize("raw",['{"x":1,"x":2}','{"x":NaN}','{"x":1e999}','{','['*2000+']'*2000],ids=("duplicate","nan","overflow","malformed","deep"))
 def test_invalid_stored_json_fails_terminal_without_adapter(setup,raw):
     r=setup.runtime
     calls=[]

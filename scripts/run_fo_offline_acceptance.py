@@ -124,6 +124,17 @@ GROUPS = (
     ("tests/test_fo_portable_runner.py", "test_portable_vendor_screen_and_pair_audit", ()),
     ("tests/test_fo_portable_runner.py", "test_notebook_result_preserves_valid_sequence_stop", ()),
     ("tests/test_fo_portable_runner.py", "test_portable_screen_denies_nonregular_or_linked_files", ("screen-header", "screen-rows")),
+    ("tests/test_agent_runtime_workflow_integrity.py", "test_invalid_stored_json_fails_terminal_without_adapter", ("duplicate", "nan", "overflow", "malformed", "deep")),
+    ("tests/test_agent_runtime_workflow_integrity.py", "test_aggregate_output_budget_and_no_extra_retry", ()),
+    ("tests/test_agent_runtime_workflow_integrity.py", "test_adapter_error_does_not_persist_private_message", ()),
+    ("tests/test_agent_runtime_workflow_integrity.py", "test_workflow_replay_after_restart_never_duplicates_adapter_or_message", ()),
+    ("tests/test_agent_runtime_workflow_integrity.py", "test_changed_graph_cannot_extend_old_workflow", ()),
+    ("tests/test_agent_runtime_workflow_integrity.py", "test_legacy_workflow_requires_review", ()),
+    ("tests/test_agent_runtime_workflow_integrity.py", "test_bad_later_node_preflight_before_any_adapter", ("unknown-agent", "bad-tool", "bad-input", "duplicate-dep", "numeric-id")),
+    ("tests/test_evolve_specialist_acceptance.py", "test_fixed_twelve_specialist_cycle", ()),
+    ("tests/test_evolve_specialist_acceptance.py", "test_qa_missing_source_cannot_pass", ()),
+    ("tests/test_evolve_specialist_acceptance.py", "test_offline_mode_rejects_supplied_provider", ()),
+    ("tests/test_evolve_specialist_acceptance.py", "test_qa_does_not_accept_truthy_test_claim", ("integer", "false-string", "true-string", "none", "false-bool")),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)
