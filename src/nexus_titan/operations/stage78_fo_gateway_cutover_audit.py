@@ -13,6 +13,8 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from nexus_titan.data.bounded_source import read_bounded_regular_file
+
 from nexus_titan.operations.risk_boundary_inventory import (
     Stage56BypassInventory, inspect_stage56_bypass_paths,
 )
@@ -85,8 +87,8 @@ def _read_source(root: Path, relative: str) -> bytes:
     if not current.is_file() or not 0 < current.stat().st_size <= 512_000:
         raise Stage78CutoverBlocked("Missing/oversized cutover source: " + relative)
     try:
-        return current.read_bytes()
-    except OSError as exc:
+        return read_bounded_regular_file(current,512_000)
+    except (OSError,ValueError) as exc:
         raise Stage78CutoverBlocked("Unreadable cutover source: " + relative) from exc
 
 
@@ -146,7 +148,8 @@ def _validate_stage77_tree(tree: ast.AST) -> tuple[tuple[str, ...], tuple[str, .
 
 def inspect_stage78_fo_cutover(repo_root: Path) -> Stage78FOMandatoryGatewayCutoverAudit:
     """Review known source surfaces; local inventory completion is NOT GO."""
-    if not isinstance(repo_root, Path) or repo_root.is_symlink() or not repo_root.is_dir():
+    if (not isinstance(repo_root, Path) or not repo_root.is_dir()
+            or any(p.is_symlink() for p in (repo_root,*repo_root.parents))):
         raise Stage78CutoverBlocked("Explicit real repository directory required")
     first: Stage56BypassInventory = inspect_stage56_bypass_paths(repo_root)
     try:
