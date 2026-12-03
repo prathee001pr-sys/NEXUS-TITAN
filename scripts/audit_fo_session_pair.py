@@ -10,14 +10,13 @@ from screen_fo_vendor_sample import unique_pairs
 from nexus_titan.data.fo_vendor_row_screen import MAX_BYTES
 from nexus_titan.data.fo_session_pair_audit import MAX_MASTER_BYTES, audit_fo_session_pair
 from nexus_titan.data.fo_vendor_sample_screen import VendorSampleBlocked
+from nexus_titan.data.bounded_source import read_bounded_regular_file
 
 
 def bounded(path, limit):
-    with path.open("rb") as f:
-        data=f.read(limit+1)
-    if len(data)>limit:
-        raise VendorSampleBlocked("Input budget exceeded")
-    return data
+    if any(p.is_symlink() for p in (path,*path.parents)):
+        raise VendorSampleBlocked("Linked private source blocked")
+    return read_bounded_regular_file(path,limit)
 
 
 def main(argv=None):

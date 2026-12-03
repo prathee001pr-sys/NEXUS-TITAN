@@ -125,7 +125,7 @@ class SyntheticCloseAuthorization:
 
     @classmethod
     def decode(cls, raw):
-        if not isinstance(raw,str) or len(raw)>16384:
+        if type(raw) is not str or not 1 <= len(raw) <= 16384:
             raise SyntheticPositionBlocked('Invalid close authorization journal record')
         try:
             body=json.loads(raw)
@@ -134,7 +134,7 @@ class SyntheticCloseAuthorization:
             if value.encode()!=raw:
                 raise ValueError('Noncanonical authorization')
             return value
-        except (TypeError,ValueError,KeyError) as exc:
+        except (TypeError,ValueError,KeyError,RecursionError,AttributeError) as exc:
             raise SyntheticPositionBlocked('Malformed close authorization journal record') from exc
 
 

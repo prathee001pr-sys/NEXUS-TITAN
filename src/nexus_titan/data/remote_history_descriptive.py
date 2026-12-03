@@ -83,7 +83,8 @@ def describe_pinned_session(partitions,*,session_date):
     partitions is a bounded tuple of (pinned spec, exact immutable bytes).
     Volumes are source field sums only; units and semantics are unverified.
     """
-    if type(partitions) is not tuple or any(type(p) is not tuple or len(p)!=2 for p in partitions):
+    if (type(partitions) is not tuple or not 1<=len(partitions)<=MAX_FILES
+            or any(type(p) is not tuple or len(p)!=2 for p in partitions)):
         raise RemoteHistoryBlocked("Typed immutable source pairs required")
     _preflight(tuple(p[0] for p in partitions),session_date)
     rows=[_series(spec,raw,session_date) for spec,raw in partitions]

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import hashlib
 import io
 import json
 import math
+from pathlib import Path
 
 from nexus_titan.data.fo_session_pair_audit import audit_fo_session_pair, _parse_master
 from nexus_titan.data.fo_vendor_sample_screen import REQUIRED, VendorSampleBlocked
@@ -28,7 +29,7 @@ def _require(ok, message):
 
 
 def _ref(x):
-    return type(x) is str and 1 <= len(x.strip()) <= 512
+    return type(x) is str and 1 <= len(x) <= 512 and bool(x.strip()) and x.isprintable()
 
 
 def _json(x):
@@ -65,7 +66,7 @@ def _contract(c, settings, ref):
     freeze, step, maxlots=(settings[k] for k in ("freeze_quantity","strike_step","max_lots_per_trade"))
     _require(type(freeze) is int and c["lot_size"]<=freeze<=10**12
              and type(maxlots) is int and 1<=maxlots<=10**6
-             and type(step) in (int,float) and math.isfinite(step) and 0<step<=10**9,
+             and type(step) in (int,float) and 0<step<=10**9 and math.isfinite(step),
              "Invalid declared contract settings")
     return {k:c[k] for k in ("symbol","underlying","lot_size","expiry_date","effective_from","effective_to")} | {
         "exchange":"NSE","segment":c["role"].upper(),"tick_size":_number(c["tick_size"]),
@@ -81,6 +82,8 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     rows are synthesized. Operator attestations are carried as declarations,
     not authenticated evidence. The dataset claim remains unverified.
     """
+    _require(type(session_date) is date and type(underlying) is str
+             and underlying in ("NIFTY","BANKNIFTY"), "Explicit session date and underlying required")
     _require(type(plan) is dict and set(plan)==PLAN_KEYS,"Invalid preparation plan")
     refs=plan["references"]
     _require(type(refs) is dict and set(refs)==REF_KEYS and all(_ref(x) for x in refs.values()),
@@ -95,7 +98,6 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     _require(type(costs) is dict and set(costs)==COST_KEYS
              and _ref(costs["version"]) and _ref(costs["source_reference"]),
              "Explicit cost schedule required")
-    from datetime import date
     try:
         cost_start=date.fromisoformat(costs["effective_from"])
         cost_end=date.fromisoformat(costs["effective_to"])
@@ -205,3 +207,54 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
         "license_verified":False,"real_replay_verified":False,"paper_order_authorized":False,
         "live_trading_authorized":False,"broker_orders_transmitted":0})
     return files
+
+
+_PREPARED_NAMES=frozenset((
+    "future/future.csv","options/chain_0.csv","options/chain_1.csv",
+    "future.json","options.json","depth.json","replay.json","intake.json",
+    "preparation-evidence.json",
+))
+
+
+def write_prepared_bundle(output, files):
+    """Write an exclusive new private directory, committing intake.json last.
+
+    Controlled write failures remove only files/directories this call created.
+    A process crash before the final entrypoint leaves an incomplete directory.
+    This is not a durability guarantee against power loss or hostile filesystem
+    races; use the separately retained evidence digest before replay.
+    """
+    _require(type(files) is dict and set(files)==_PREPARED_NAMES
+             and all(type(v) is bytes and v for v in files.values()),
+             "Unexpected prepared bundle inventory")
+    _require(isinstance(output,Path) and not output.exists() and not output.is_symlink()
+             and not any(p.is_symlink() for p in output.parents),
+             "New private output directory required")
+    created_files=[]
+    created_dirs=[]
+    output.mkdir(mode=0o700)
+    created_dirs.append(output)
+    try:
+        ordered=[name for name in files if name!="intake.json"]+["intake.json"]
+        for name in ordered:
+            target=output/name
+            if target.parent!=output and not target.parent.exists():
+                target.parent.mkdir(mode=0o700)
+                created_dirs.append(target.parent)
+            with target.open("xb") as handle:
+                created_files.append(target)
+                if handle.write(files[name])!=len(files[name]):
+                    raise OSError("Short prepared bundle write")
+        return _sha(files["preparation-evidence.json"])
+    except (OSError,ValueError,TypeError):
+        for target in reversed(created_files):
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        raise

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 from nexus_titan.risk.portfolio_risk import (
@@ -37,6 +38,20 @@ class AuthoritativeRiskEngine:
         side: Literal["BUY", "SELL"] = "BUY",
     ) -> PreTradeRiskResult:
         """Evaluate risk and compute whole-lot quantity within configured limits."""
+        def denied():
+            return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0,
+                                      "Invalid symbol, side, price or slippage buffer.")
+        if (type(symbol) is not str or not 1 <= len(symbol) <= 128
+                or not symbol.isprintable() or symbol.strip() != symbol
+                or type(side) is not str or side.upper() not in ("BUY", "SELL")):
+            return denied()
+        try:
+            if (any(type(v) not in (int, float) or not math.isfinite(v)
+                    for v in (entry_price, stop_price, slippage_buffer))
+                    or slippage_buffer < 0):
+                return denied()
+        except (OverflowError, TypeError, ValueError):
+            return denied()
         base_spec = DEFAULT_INSTRUMENT_SPECS.get(symbol.upper(), DEFAULT_INSTRUMENT_SPECS["EQUITY_DEFAULT"])
         effective_lot = lot_size if lot_size is not None else base_spec.lot_size
         effective_spec = InstrumentSpec(

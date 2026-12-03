@@ -380,11 +380,26 @@ class Stage55IsolatedSyntheticExecutionBook:
         self._check_fo_history(conn, derived[0])
         return derived
 
+    @staticmethod
+    def _read_risk_proof(conn, seq):
+        # Check byte length inside SQLite before returning the proof to Python.
+        row = conn.execute(
+            "SELECT CASE WHEN typeof(permit_json)='text' "
+            "AND length(CAST(permit_json AS BLOB)) BETWEEN 1 AND 16384 "
+            "THEN permit_json ELSE NULL END FROM execution_fo_permits WHERE seq=?",
+            (seq,),
+        ).fetchone()
+        if row is None:
+            raise Stage55SyntheticBookBlocked("Missing persisted synthetic risk proof")
+        if row[0] is None:
+            raise Stage55SyntheticBookBlocked("Invalid persisted synthetic risk proof size or type")
+        return row[0]
+
     def _check_fo_history(self, conn, orders):
         marker = conn.execute("SELECT scope_sha,boundary_sha FROM execution_fo_boundary WHERE singleton=1").fetchone()
         # Do not materialize an oversized or non-text proof from a damaged DB.
         proof_rows = conn.execute(
-            "SELECT seq, CASE WHEN typeof(permit_json)='text' AND length(permit_json) BETWEEN 1 AND 16384 "
+            "SELECT seq, CASE WHEN typeof(permit_json)='text' AND length(CAST(permit_json AS BLOB)) BETWEEN 1 AND 16384 "
             "THEN permit_json ELSE NULL END FROM execution_fo_permits LIMIT ?", (_MAX_EVENTS+1,)
         ).fetchall()
         if len(proof_rows) > _MAX_EVENTS:
@@ -483,10 +498,8 @@ class Stage55IsolatedSyntheticExecutionBook:
                 order['open_premium'] += qty*price
                 order['open_fees'] += fee
                 if self._fo_boundary is not None:
-                    proof=conn.execute('SELECT permit_json FROM execution_fo_permits WHERE seq=?',(seq,)).fetchone()
-                    if proof is None:
-                        raise Stage55SyntheticBookBlocked('Missing fill risk proof')
-                    order['last_fill_epoch']=SyntheticFORiskPermit.decode(proof[0]).issued_epoch
+                    proof=self._read_risk_proof(conn,seq)
+                    order['last_fill_epoch']=SyntheticFORiskPermit.decode(proof).issued_epoch
                 if order["filled"] == order["qty"]:
                     reserved -= order["fee_budget"] - order["fee_spent"]
                     order["state"] = "FILLED_SYNTHETIC"
@@ -515,10 +528,8 @@ class Stage55IsolatedSyntheticExecutionBook:
                 request=SyntheticCloseRequest(op,oid,sym,contract['contract_sha256'],qty,price,fee)
                 positions=[self._order_snapshot(k,o) for k,o in orders.items()]
                 validate_close_position(self._fo_boundary,request,positions)
-                proof=conn.execute('SELECT permit_json FROM execution_fo_permits WHERE seq=?',(seq,)).fetchone()
-                if proof is None:
-                    raise Stage55SyntheticBookBlocked('Missing close risk proof')
-                authorization=SyntheticCloseAuthorization.decode(proof[0])
+                proof=self._read_risk_proof(conn,seq)
+                authorization=SyntheticCloseAuthorization.decode(proof)
                 if authorization.quote.observed_epoch<order['last_fill_epoch']:
                     raise Stage55SyntheticBookBlocked('Close quote predates position fill')
                 held_qty=order['filled']-order['closed']
@@ -666,8 +677,8 @@ class Stage55IsolatedSyntheticExecutionBook:
                         raise Stage55SyntheticBookBlocked("Idempotency ID conflicts with committed operation")
                     if kind=='CLOSE':
                         seq,old_tip=conn.execute('SELECT seq,previous_sha FROM execution_events WHERE operation_id=?',(op,)).fetchone()
-                        stored=conn.execute('SELECT permit_json FROM execution_fo_permits WHERE seq=?',(seq,)).fetchone()
-                        if stored is None or close_authorization.encode()!=stored[0]:
+                        stored=self._read_risk_proof(conn,seq)
+                        if close_authorization.encode()!=stored:
                             raise Stage55SyntheticBookBlocked('Exact authenticated committed close retry required')
                         verify_close_authorization(self._fo_boundary,close_authorization,close_request,
                             scope=self._scope,revision=seq-1,tip=old_tip,
