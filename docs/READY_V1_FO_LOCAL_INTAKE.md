@@ -103,3 +103,24 @@ The independently aligned options catalog is not fed into the futures-only
 directional scoring function: opening-minute option observations without
 a prior completed futures bar cannot be treated as causally aligned.
 No real data or strategy performance has been independently verified.
+
+
+## Explicit session profile and evidence replay
+
+```sh
+python scripts/run_fo_local_intake.py --root /path/to/private-fo --directional-oos --oos-profile session
+```
+
+The existing default diagnostic remains unchanged. The optional session
+profile requires a complete declared 375-bar one-minute session; it uses a
+fixed 60-bar initial history, 5-bar embargo, 30-bar holdout, up to eight
+folds and at least 100 non-neutral directional predictions for local
+exploratory sample sufficiency. Maximum candidate labels are 232. These are
+predeclared research settings, not optimized parameters, trading risk caps
+or statistical proof. Passing a sample floor never certifies a strategy.
+Stage61 replays the same futures evidence and reports mandatory external
+release blockers. The options alignment is separate from the futures-only
+scorecard; missing option-execution linkage remains explicit. The original
+CSV files and manifests are rehashed after the downstream checks. This
+does not authenticate the provider or protect against every concurrent
+filesystem attack. No execution permit is issued.
