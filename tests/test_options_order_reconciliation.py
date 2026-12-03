@@ -276,3 +276,47 @@ def test_reconciliation_is_pure_deterministic_no_external_order_side_effects():
     result2=_reconcile(*events)
     assert result1==result2
     assert result1.live_orders_transmitted==0
+
+
+def test_roundtrip_cash_cannot_go_one_paisa_negative_but_can_sell_from_zero():
+    buy = _fragment(lots=4, ask_depth=400)
+    debit = round(buy.notional + buy.estimated_fees, 2)
+    with pytest.raises(OptionsReconciliationError, match="Insufficient virtual cash"):
+        _reconcile(_evt(1, buy), starting_cash=round(debit - 0.01, 2))
+    entry = _reconcile(_evt(1, buy), starting_cash=debit)
+    assert entry.projected_cash == 0
+    sell = _fragment(side="SELL", lots=4, bid_depth=400)
+    exit_order = _reconcile(_evt(2, sell), side="SELL", starting_cash=entry.projected_cash,
+                            starting_inventory_quantity=entry.projected_inventory_quantity)
+    assert exit_order.projected_inventory_quantity == 0
+    assert exit_order.projected_cash == round(sell.notional - sell.estimated_fees, 2)
+
+
+@pytest.mark.parametrize("field", ["notional", "estimated_fees", "total_estimated_friction"])
+def test_one_paisa_fragment_difference_rejected(field):
+    buy = _fragment()
+    with pytest.raises(OptionsReconciliationError):
+        _reconcile(_evt(1, replace(buy, **{field: round(getattr(buy, field) + 0.01, 2)})))
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("notional", 0.01), ("estimated_fees", float("nan")), ("total_estimated_friction", True),
+    ("execution_shortfall_vs_mid", float("inf")), ("spread_cost_per_unit", 0.01),
+    ("impact_slippage_per_unit", -0.01), ("latency_drift_per_unit", "0"),
+])
+def test_unfilled_fragment_requires_zero_finite_amounts(field, invalid):
+    empty = _fragment(ask_depth=0)
+    with pytest.raises(OptionsReconciliationError, match="phantom"):
+        _reconcile(_evt(1, replace(empty, **{field: invalid})))
+
+
+@pytest.mark.parametrize("value", [0.0, False])
+def test_live_order_count_must_be_an_integer(value):
+    with pytest.raises(OptionsReconciliationError, match="promotion/live"):
+        _reconcile(_evt(1, replace(_fragment(), live_orders_transmitted=value)))
+
+
+def test_invalid_fee_model_rejected_even_when_depth_has_no_fill():
+    empty = _fragment(ask_depth=0)
+    with pytest.raises(ValueError, match="finite"):
+        _reconcile(_evt(1, empty), cost_config=IndianCostConfig(brokerage_pct=float("nan")))

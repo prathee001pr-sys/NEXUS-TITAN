@@ -12,12 +12,11 @@ from datetime import datetime, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from nexus_titan.cost.charges import IndianCostConfig, calculate_indian_trade_costs
+from nexus_titan.cost.charges import IndianCostConfig, calculate_indian_trade_costs, validate_indian_cost_config
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
 from nexus_titan.simulation.options_research_execution import OptionResearchFill
 
 _INDIA = ZoneInfo("Asia/Kolkata")
-_TOLERANCE = 0.011
 
 
 class OptionsReconciliationError(ValueError):
@@ -107,7 +106,7 @@ def reconcile_options_research_order(
     _int("requested_lots", requested_lots)
     _int("starting_inventory_quantity", starting_inventory_quantity, zero=True)
     _int("max_events", max_events)
-    _finite("starting_cash", starting_cash, zero=False)
+    _finite("starting_cash", starting_cash, zero=side == "SELL")
     if not isinstance(events, (tuple, list)):
         raise OptionsReconciliationError("events must be a list or tuple")
     if not events or len(events) > max_events:
@@ -115,6 +114,7 @@ def reconcile_options_research_order(
     if cost_config is not None and not isinstance(cost_config, IndianCostConfig):
         raise OptionsReconciliationError("Invalid cost schedule configuration")
     fees_config = cost_config or IndianCostConfig()
+    validate_indian_cost_config(fees_config)
 
     requested = requested_lots * contract.lot_size
     if requested_lots > contract.max_lots_per_trade or requested > contract.freeze_quantity:
@@ -162,7 +162,8 @@ def reconcile_options_research_order(
             raise OptionsReconciliationError(f"Event {index}: OptionResearchFill required")
         if frag.option_type != option_type or frag.side != side or frag.strike != strike:
             raise OptionsReconciliationError(f"Event {index}: option identity/side mismatch")
-        if frag.approved_for_strategy_promotion is not False or frag.live_orders_transmitted != 0:
+        if (frag.approved_for_strategy_promotion is not False
+                or type(frag.live_orders_transmitted) is not int or frag.live_orders_transmitted != 0):
             raise OptionsReconciliationError(f"Event {index}: promotion/live order boundary violated")
         for name in ("requested_quantity", "filled_quantity", "remaining_quantity"):
             _int(f"Event {index} {name}", getattr(frag, name), zero=name != "requested_quantity")
@@ -176,7 +177,10 @@ def reconcile_options_research_order(
         if frag.filled_quantity == 0:
             if frag.status != "UNFILLED" or frag.execution_price is not None or frag.fees_breakdown is not None:
                 raise OptionsReconciliationError(f"Event {index}: unfilled outcome inconsistent")
-            if any(abs(v) > _TOLERANCE for v in (frag.notional, frag.estimated_fees, frag.execution_shortfall_vs_mid, frag.total_estimated_friction)):
+            amounts = (frag.notional, frag.estimated_fees, frag.execution_shortfall_vs_mid,
+                       frag.total_estimated_friction, frag.spread_cost_per_unit,
+                       frag.impact_slippage_per_unit, frag.latency_drift_per_unit)
+            if any(type(v) not in (int, float) or v != 0 for v in amounts):
                 raise OptionsReconciliationError(f"Event {index}: phantom unfilled charges")
             no_fill_count += 1
             continue
@@ -187,18 +191,18 @@ def reconcile_options_research_order(
         price = float(frag.execution_price)
         _finite("notional", frag.notional)
         _finite("estimated_fees", frag.estimated_fees)
-        if abs(frag.notional - round(price * frag.filled_quantity, 2)) > _TOLERANCE:
+        if frag.notional != round(price * frag.filled_quantity, 2):
             raise OptionsReconciliationError(f"Event {index}: notional does not reconcile to execution")
         expected_fee = calculate_indian_trade_costs(
             side, price, frag.filled_quantity, "OPTIONS", fees_config
         )
-        if frag.fees_breakdown != expected_fee or abs(frag.estimated_fees - expected_fee.total_charges) > _TOLERANCE:
+        if frag.fees_breakdown != expected_fee or frag.estimated_fees != expected_fee.total_charges:
             raise OptionsReconciliationError(f"Event {index}: fragment fees differ from recomputed cost schedule")
-        if not isinstance(frag.execution_shortfall_vs_mid, (int, float)) or not math.isfinite(frag.execution_shortfall_vs_mid):
+        if type(frag.execution_shortfall_vs_mid) not in (int, float) or not math.isfinite(frag.execution_shortfall_vs_mid):
             raise OptionsReconciliationError(f"Event {index}: invalid execution shortfall")
-        if not isinstance(frag.total_estimated_friction, (int, float)) or not math.isfinite(frag.total_estimated_friction):
+        if type(frag.total_estimated_friction) not in (int, float) or not math.isfinite(frag.total_estimated_friction):
             raise OptionsReconciliationError(f"Event {index}: invalid total friction")
-        if abs(frag.total_estimated_friction - round(frag.estimated_fees + frag.execution_shortfall_vs_mid, 2)) > _TOLERANCE:
+        if frag.total_estimated_friction != round(frag.estimated_fees + frag.execution_shortfall_vs_mid, 2):
             raise OptionsReconciliationError(f"Event {index}: friction double-count/mismatch")
         executed_notional += price * frag.filled_quantity
         per_fill_charges += expected_fee.total_charges
@@ -220,7 +224,7 @@ def reconcile_options_research_order(
         total_notional = fragment_fees = order_fees = reserved_fees = 0.0
         signed_cashflow = 0.0
     projected_cash = round(starting_cash + signed_cashflow, 2)
-    if projected_cash < -_TOLERANCE:
+    if projected_cash < 0:
         raise OptionsReconciliationError("Insufficient virtual cash for simulated premium and fees")
     projected_inventory = starting_inventory_quantity + (filled if side == "BUY" else -filled)
     return ResearchOptionsOrderStatement(

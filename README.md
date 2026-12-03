@@ -8,6 +8,14 @@ backtest modules while integrating selected capabilities from the V6 Phase 6 ZIP
 
 For the latest continuation candidate, use the [offline operator readiness guide](docs/CONTINUATION219_224_OFFLINE_OPERATOR_READINESS.md). Run `python scripts/run_titan_offline_readiness.py` from the installed source checkout (add `--full` for the local full regression). This is synthetic/offline only; no broker or production permission is granted. Exact-head CI and operational acceptance remain required.
 
+Run one fabricated NIFTY options trade from local quotes and view the quantities, fees, net P&L and ending cash.
+
+```sh
+python scripts/run_fo_local_intake.py --root examples/fo_quote_replay --quote-replay replay.json
+```
+
+The example and private-data input format are described in the [Indian F&O intake guide](docs/READY_V1_FO_LOCAL_INTAKE.md#replay-one-long-option-against-quoted-depth).
+
 ## Historical Phase 6/7 branch status
 
 The Phase 6/7 code snapshot is a research and virtual-trading development branch.

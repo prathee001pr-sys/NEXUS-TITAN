@@ -66,28 +66,8 @@ class IndianCostConfig:
     stamp_duty_options_pct: float = 0.003
 
 
-def calculate_indian_trade_costs(
-    side: Literal["BUY", "SELL"],
-    price: float,
-    quantity: int,
-    instrument: InstrumentType = "EQUITY_DELIVERY",
-    config: IndianCostConfig = IndianCostConfig(),
-) -> TradeCostBreakdown:
-    """Calculate indicative India charges using the configured exchange schedule.
-
-    This helper does not fully model option exercise/physical settlement; it is
-    an entry/exit estimate, not an official contract-note calculator.
-    """
-    if (isinstance(price, bool) or not isinstance(price, (int, float))
-            or isinstance(quantity, bool) or not isinstance(quantity, int)):
-        raise ValueError("Price must be numeric and quantity must be a whole integer.")
-    if not (0 < price <= 1e9 and 1 <= quantity <= 10**9 and math.isfinite(price)
-            and price * quantity <= 1e15):
-        raise ValueError("Price, quantity and turnover must be finite and within research bounds.")
-    if not isinstance(side, str) or side.upper() not in ("BUY", "SELL"):
-        raise ValueError("side must be BUY or SELL.")
-    if instrument not in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "FUTURES", "OPTIONS"):
-        raise ValueError("Unsupported instrument type.")
+def validate_indian_cost_config(config: IndianCostConfig) -> None:
+    """Validate the indicative schedule even when a scenario produces no fills."""
     if type(config) is not IndianCostConfig:
         raise ValueError("Typed indicative cost configuration required.")
     config_numbers = (config.brokerage_pct, config.brokerage_flat_cap, config.gst_pct,
@@ -113,6 +93,31 @@ def calculate_indian_trade_costs(
             raise ValueError("Noncanonical date")
     except ValueError as exc:
         raise ValueError("Cost schedule effective date must be ISO YYYY-MM-DD.") from exc
+
+
+def calculate_indian_trade_costs(
+    side: Literal["BUY", "SELL"],
+    price: float,
+    quantity: int,
+    instrument: InstrumentType = "EQUITY_DELIVERY",
+    config: IndianCostConfig = IndianCostConfig(),
+) -> TradeCostBreakdown:
+    """Calculate indicative India charges using the configured exchange schedule.
+
+    This helper does not fully model option exercise/physical settlement; it is
+    an entry/exit estimate, not an official contract-note calculator.
+    """
+    if (isinstance(price, bool) or not isinstance(price, (int, float))
+            or isinstance(quantity, bool) or not isinstance(quantity, int)):
+        raise ValueError("Price must be numeric and quantity must be a whole integer.")
+    if not (0 < price <= 1e9 and 1 <= quantity <= 10**9 and math.isfinite(price)
+            and price * quantity <= 1e15):
+        raise ValueError("Price, quantity and turnover must be finite and within research bounds.")
+    if not isinstance(side, str) or side.upper() not in ("BUY", "SELL"):
+        raise ValueError("side must be BUY or SELL.")
+    if instrument not in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "FUTURES", "OPTIONS"):
+        raise ValueError("Unsupported instrument type.")
+    validate_indian_cost_config(config)
     turnover = price * quantity
     is_buy = side.upper() == "BUY"
     raw_brokerage = turnover * (config.brokerage_pct / 100.0)
