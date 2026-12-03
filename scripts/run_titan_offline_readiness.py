@@ -30,6 +30,13 @@ CHECKS = (
       "second_parallel_intent_blocked": True, "no_paper_fills": True,
       "global_risk_veto_independently_enforced": False, "production_ready": False,
       "live_orders_transmitted": 0}, 60),
+    ("fo_lifecycle_acceptance", ("scripts/run_fo_offline_acceptance.py",),
+     {"schema": "titan.fo.operator.synthetic-acceptance.v1",
+      "status": "SYNTHETIC_ACCEPTANCE_PASSED", "expected_cases": 20, "passed_cases": 20,
+      "actual_market_data_verified": False, "realistic_fo_backtest_verified": False,
+      "global_risk_veto_verified": False, "global_capital_authority_verified": False,
+      "paper_order_authorized": False, "production_ready": False,
+      "live_trading_authorized": False, "broker_orders_transmitted": 0}, 200),
     ("python_profile", ("scripts/run_stage221_performance_profile.py", "--warmups", "1",
                         "--iterations", "1", "--samples", "3"),
      {"schema": "titan.stage221.synthetic_python_bench.v1",
@@ -78,6 +85,10 @@ def _validate_report(name, raw, expected):
                 or any(type(r) is not dict or r.get("market_realism_verified") is not False
                        or type(r.get("strategies")) is not int or r["strategies"] <= 0 for r in rows)):
             raise ValueError("missing synthetic scorecards")
+    elif name == "fo_lifecycle_acceptance":
+        digest = report.get("receipt_sha256")
+        if type(digest) is not str or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise ValueError("missing synthetic lifecycle test receipt")
     elif name == "python_profile":
         rows = report.get("profile")
         if (type(rows) is not list or len(rows) != 4
