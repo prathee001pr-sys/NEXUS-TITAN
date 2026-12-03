@@ -213,3 +213,32 @@ def test_legacy_stage77_gateway_cannot_bypass_selected_account_boundary(tmp_path
             telemetry=env['telemetry'],
         )
     assert env['book'].inspect().revision == 0
+
+
+@pytest.mark.parametrize("symbol",[None,[],False,"a"*65,"BAD\x00SYMBOL"])
+def test_operation_symbols_require_bounded_exact_strings(symbol):
+    with pytest.raises(SyntheticFORiskBlocked,match="symbol"):
+        SyntheticFOOperation("CANCEL","cancel","order",symbol=symbol)
+
+
+def test_overlong_configuration_rejected_before_packet_iteration(tmp_path):
+    env=environment(tmp_path)
+    boundary=env["boundary"]
+    with pytest.raises(SyntheticFORiskBlocked,match="bounded"):
+        replace(boundary,packets=boundary.packets*11,instruments=boundary.instruments*11)
+
+
+def test_permit_decoder_blocks_deeply_nested_input():
+    from nexus_titan.operations.fo_risk_boundary import SyntheticFORiskPermit
+    with pytest.raises(SyntheticFORiskBlocked):
+        SyntheticFORiskPermit.decode("["*2000+"0"+"]"*2000)
+
+
+def test_wrong_telemetry_shape_refused_even_with_valid_mac(tmp_path):
+    env=environment(tmp_path)
+    op=opening(env)
+    valid=issue(env,op)
+    forged=resign(env,valid,telemetry={"account_id":env["telemetry"].account_id})
+    with pytest.raises(Stage55SyntheticBookBlocked):
+        execute(env,op,forged)
+    assert env["book"].inspect().revision==0

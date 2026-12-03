@@ -44,11 +44,13 @@ class SyntheticFOOperation:
     fee_buffer_cents: int = 0
 
     def __post_init__(self):
-        if self.kind not in ("OPEN", "FILL", "CANCEL") or any(
-            not isinstance(x, str) or not _ID.fullmatch(x)
+        if type(self.kind) is not str or self.kind not in ("OPEN", "FILL", "CANCEL") or any(
+            type(x) is not str or not _ID.fullmatch(x)
             for x in (self.operation_id, self.order_id)
         ):
             raise SyntheticFORiskBlocked("Invalid synthetic operation identity")
+        if type(self.symbol) is not str or len(self.symbol)>64 or (self.symbol and not self.symbol.isprintable()):
+            raise SyntheticFORiskBlocked("Invalid synthetic operation symbol")
         values = (self.quantity, self.price_cents, self.fee_cents, self.fee_buffer_cents)
         if any(type(x) is not int or not 0 <= x <= 10**14 for x in values):
             raise SyntheticFORiskBlocked("Invalid operation amounts")
@@ -104,7 +106,7 @@ class SyntheticFORiskPermit:
 
     @classmethod
     def decode(cls, raw):
-        if not isinstance(raw, str) or len(raw) > 8192:
+        if type(raw) is not str or not 1 <= len(raw) <= 8192:
             raise SyntheticFORiskBlocked("Invalid persisted risk permit")
         try:
             body = json.loads(raw)
@@ -113,7 +115,7 @@ class SyntheticFORiskPermit:
             if value.encode() != raw:
                 raise ValueError("Noncanonical risk permit")
             return value
-        except (TypeError, KeyError, ValueError) as exc:
+        except (TypeError, KeyError, ValueError, RecursionError, AttributeError) as exc:
             raise SyntheticFORiskBlocked("Malformed persisted risk permit") from exc
 
 
@@ -128,21 +130,29 @@ class SyntheticFORiskBoundary:
 
     def __post_init__(self):
         if (type(self.verification_key) is not bytes or len(self.verification_key) < 32
-                or not isinstance(self.policy, Stage76FOResearchPolicy)
+                or type(self.policy) is not Stage76FOResearchPolicy
                 or type(self.max_data_age_seconds) is not int
                 or not 1 <= self.max_data_age_seconds <= 300
                 or type(self.permit_ttl_seconds) is not int
                 or not 1 <= self.permit_ttl_seconds <= 30
-                or not isinstance(self.packets, tuple) or not self.packets
-                or not isinstance(self.instruments, tuple)
+                or type(self.packets) is not tuple or not 1 <= len(self.packets) <= 20
+                or type(self.instruments) is not tuple
                 or len(self.instruments) != len(self.packets)):
             raise SyntheticFORiskBlocked("Explicit bounded synthetic risk configuration required")
-        accounts = {p.account_id for p in self.packets if isinstance(p, Stage75FOShadowReadinessPacket)}
-        if len(accounts) != 1 or any(not isinstance(p, Stage75FOShadowReadinessPacket) for p in self.packets):
+        self.policy.__post_init__()
+        if len(self.packets) > self.policy.max_research_ideas or any(
+                type(p) is not Stage75FOShadowReadinessPacket or type(p.account_id) is not str
+                for p in self.packets):
+            raise SyntheticFORiskBlocked("Bounded typed F&O research packets required")
+        accounts = {p.account_id for p in self.packets}
+        if len(accounts) != 1:
             raise SyntheticFORiskBlocked("One F&O account required")
         seen = set()
         for spec in self.instruments:
-            if not isinstance(spec, SyntheticFOInstrument):
+            if (type(spec) is not SyntheticFOInstrument or type(spec.symbol) is not str
+                    or not 1 <= len(spec.symbol) <= 64 or not spec.symbol.isprintable()
+                    or type(spec.underlying) is not str or type(spec.research_packet_sha256) is not str
+                    or re.fullmatch(r"[0-9a-f]{64}",spec.research_packet_sha256) is None):
                 raise SyntheticFORiskBlocked("Typed synthetic contract required")
             packets = [p for p in self.packets if p.research_packet_sha256 == spec.research_packet_sha256]
             if len(packets) != 1:
@@ -180,6 +190,7 @@ class SyntheticFORiskBoundary:
     def review(self, operation, telemetry, now_epoch, stopped, order_symbols):
         if type(operation) is not SyntheticFOOperation or type(stopped) is not bool:
             raise SyntheticFORiskBlocked("Typed operation and explicit kill-switch state required")
+        operation.__post_init__()
         if stopped:
             raise SyntheticFORiskBlocked("Local kill switch veto")
         if type(now_epoch) is not int or now_epoch < 1:
@@ -213,7 +224,8 @@ class SyntheticFORiskBoundary:
                 or now_epoch < 1 or type(revision) is not int or revision < 0
                 or type(risk_revision) is not int or risk_revision < 0):
             raise SyntheticFORiskBlocked("Typed operation, clock and journal revisions required")
-        if not isinstance(permit, SyntheticFORiskPermit):
+        operation.__post_init__()
+        if type(permit) is not SyntheticFORiskPermit:
             raise SyntheticFORiskBlocked("Mandatory signed synthetic risk permit missing")
         ints = (permit.book_revision, permit.risk_revision, permit.issued_epoch, permit.expires_epoch)
         if (any(type(x) is not int or x < 0 for x in ints)
@@ -224,6 +236,11 @@ class SyntheticFORiskBoundary:
                 or not permit.issued_epoch <= now_epoch < permit.expires_epoch
                 or permit.expires_epoch - permit.issued_epoch != self.permit_ttl_seconds):
             raise SyntheticFORiskBlocked("Stale or mismatched synthetic risk permit")
+        if (type(permit.telemetry) is not Stage76UntrustedRiskTelemetry
+                or any(type(v) is not str or re.fullmatch(r"[0-9a-f]{64}",v) is None
+                       for v in (permit.boundary_sha256,permit.ledger_scope_sha256,
+                                 permit.operation_sha256,permit.journal_tip))):
+            raise SyntheticFORiskBlocked("Malformed synthetic risk permit fields")
         expected = hmac.new(self.verification_key, _json(permit.payload()).encode(), hashlib.sha256).hexdigest()
         if (type(permit.signature_hex) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", permit.signature_hex) is None

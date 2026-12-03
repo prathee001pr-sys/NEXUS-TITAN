@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 
 from nexus_titan.operations.isolated_atomic_execution_book import (
@@ -31,6 +32,7 @@ class Stage83MarketHold:
     known_open_order_count: int
     reserved_cents: int
     stage76_hypothetical_debit_limit_cents: int
+    gross_entry_commitment_cents: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +81,14 @@ def inspect_stage83_fo_account_reconciliation(
             or research.paper_order_authorized is not False
             or research.live_trading_enabled is not False
             or research.global_mandatory_fo_risk_veto_enforced is not False
-            or research.broker_orders_transmitted != 0):
+            or type(research.broker_orders_transmitted) is not int
+            or research.broker_orders_transmitted != 0
+            or any(getattr(research,k) is not False for k in (
+                "current_positions_and_pending_orders_reconciled",
+                "authoritative_capital_or_reservation_performed",
+                "independent_risk_telemetry_authenticated", "historical_real_fo_data_verified",
+                "actual_fill_or_shadow_pnl_verified", "owner_approval_authenticated",
+                "strategy_promotion_authorized"))):
         raise Stage83LedgerMismatch("Stage76 research-only boundary violated")
     if (research.account_id != book.account_id
             or type(research.virtual_capital_cents) is not int
@@ -104,14 +113,25 @@ def inspect_stage83_fo_account_reconciliation(
         snap = book.snapshot_local_synthetic_portfolio()
     except Stage55SyntheticBookBlocked as exc:
         raise Stage83LedgerMismatch("Single-SQLite replay or local kill-state unreadable") from exc
-    if (not snap.local_integrity_verified
+    if (snap.local_integrity_verified is not True
             or snap.initial_cents != research.virtual_capital_cents
             or snap.account_id != research.account_id
             or snap.cross_ledger_authority_verified is not False
             or snap.live_trading_enabled is not False
-            or snap.broker_orders_transmitted != 0):
+            or snap.real_market_data_authenticated is not False
+            or snap.paper_order_authorized is not False
+            or type(snap.broker_orders_transmitted) is not int
+            or snap.broker_orders_transmitted != 0
+            or type(snap.kill_switch_active) is not bool
+            or any(type(v) is not int or v < 0 for v in (
+                snap.initial_cents,snap.cash_cents,snap.reserved_cents,snap.available_cents,
+                snap.paid_notional_cents,snap.paid_fees_cents,snap.exit_proceeds_cents,
+                snap.entry_fees_cents,snap.exit_fees_cents,snap.remaining_cost_basis_cents,
+                snap.gross_entry_commitment_cents,snap.journal_revision,snap.risk_revision))
+            or type(snap.realized_net_pnl_cents) is not int
+            or type(snap.journal_tip) is not str or re.fullmatch(r"[0-9a-f]{64}",snap.journal_tip) is None):
         raise Stage83LedgerMismatch("Unverified local synthetic snapshot")
-    groups = {k: [0, 0] for k in limits}
+    groups = {k: [0, 0, 0] for k in limits}
     for order in snap.orders:
         underlyings = [k for k, symbol in _KNOWN.items() if order.symbol == symbol]
         if len(underlyings) != 1 or underlyings[0] not in groups:
@@ -120,18 +140,25 @@ def inspect_stage83_fo_account_reconciliation(
         if (type(order.open_hold_cents) is not int or order.open_hold_cents < 0
                 or type(order.quantity) is not int or order.quantity < 1
                 or type(order.filled_quantity) is not int
-                or not 0 <= order.filled_quantity <= order.quantity):
+                or not 0 <= order.filled_quantity <= order.quantity
+                or any(type(v) is not int or v < 0 for v in (order.paid_notional_cents,order.entry_fees_cents))):
             raise Stage83LedgerMismatch("Invalid local synthetic order economics")
         g[0] += int(order.open_hold_cents > 0)
         g[1] += order.open_hold_cents
+        g[2] += order.open_hold_cents + order.paid_notional_cents + order.entry_fees_cents
     markets = tuple(Stage83MarketHold(
         underlying=k, known_open_order_count=groups[k][0],
         reserved_cents=groups[k][1],
         stage76_hypothetical_debit_limit_cents=limits[k],
+        gross_entry_commitment_cents=groups[k][2],
     ) for k in sorted(limits))
     if sum(x.reserved_cents for x in markets) != snap.reserved_cents:
         raise Stage83LedgerMismatch("Per-market holds disagree with SQLite head")
     committed = snap.gross_entry_commitment_cents
+    if (sum(m.gross_entry_commitment_cents for m in markets) != committed
+            or committed != snap.paid_notional_cents + snap.entry_fees_cents + snap.reserved_cents
+            or snap.paid_fees_cents != snap.entry_fees_cents + snap.exit_fees_cents):
+        raise Stage83LedgerMismatch("Per-market gross entry commitment mismatch")
     if (snap.initial_cents+snap.exit_proceeds_cents != snap.cash_cents+snap.paid_notional_cents+snap.paid_fees_cents
             or snap.cash_cents+snap.remaining_cost_basis_cents!=snap.initial_cents+snap.realized_net_pnl_cents
             or not 0 <= snap.reserved_cents <= snap.cash_cents
@@ -141,13 +168,17 @@ def inspect_stage83_fo_account_reconciliation(
         research.local_research_fence_passed is True
         and not snap.kill_switch_active
         and committed <= research.total_hypothetical_debit_cents
-        and all(m.reserved_cents <= m.stage76_hypothetical_debit_limit_cents
+        and research.local_portfolio_budget_checks_passed is True
+        and research.local_untrusted_risk_telemetry_checks_passed is True
+        and all(m.gross_entry_commitment_cents <= m.stage76_hypothetical_debit_limit_cents
                 for m in markets)
     )
     payload = json.dumps([
         snap.account_id, snap.journal_revision, snap.journal_tip,
         snap.risk_revision, snap.kill_switch_active, committed,
         research.local_research_audit_sha256,
+        [(m.underlying,m.reserved_cents,m.gross_entry_commitment_cents,
+          m.stage76_hypothetical_debit_limit_cents) for m in markets],
     ], separators=(",", ":"), allow_nan=False).encode("utf-8")
     return Stage83OneFileFOReconciliation(
         account_id=snap.account_id, virtual_starting_cents=snap.initial_cents,
