@@ -75,7 +75,7 @@ descriptions may predate later fixes; close only after current acceptance eviden
 ## Ready v1.0: selected F&O lifecycle acceptance
 
 The default operator smoke now has five checks. It includes the fixed
-31-case F&O synthetic acceptance suite. Run it directly from the checkout.
+68-case F&O synthetic acceptance suite. Run it directly from the checkout.
 
 ```sh
 python scripts/run_fo_offline_acceptance.py
@@ -92,3 +92,23 @@ data, broker reconciliation, real-data paper results or deployment.
 No operator capital, provider credentials or real historical data is used.
 
 The fixed cases include local quote replay, partial entry and exit, and zero-cash exits. The receipt checks every selected case and parameter identity. See the [local F&O intake guide](READY_V1_FO_LOCAL_INTAKE.md#replay-one-long-option-against-quoted-depth).
+
+
+## Combined candidate: expanded 68-case F&O acceptance
+
+The previous 31 fixed cases are retained. The combined branch adds 37
+existing regression scenario identities to the same fixed runner:
+14 prepared-source/replay and integrity checks, 2 cross-market restart
+checks, 11 portfolio quantity/configuration checks, 4 clock/transaction
+recovery checks, and 6 read-only selected-account dashboard checks.
+The single-command readiness runner requires all 68 identities to pass;
+a stale 31-case receipt, skipped case, substitute identity or malformed
+receipt is not acceptable. Receipt XML is bounded and UTF-8 only, with
+DTD/entity declarations rejected.
+
+These are selected synthetic regression scenarios, not the complete
+test suite, an externally authenticated receipt, or real-data trading
+acceptance. The exact combined commit must pass hosted regression and
+Secret Scan. The existing PWA host attachment, real licensed data,
+global risk/capital authority and forward paper-trading trial remain
+unverified. No change to risk thresholds, main, or live permission.
