@@ -75,3 +75,35 @@ are certified. Independent review and actual external evidence remain required.
 ```sh
 python -m pytest -q tests/test_fo_prepared_reference_comparison.py
 ```
+
+## Multi-session reference comparison
+
+Use a private parent directory containing `reference-batch.json` and one
+unique direct child per case. Each child contains `bundle/` (the eight
+prepared inputs and preparation evidence), `reference.json` (the previous
+reference schema), and `original.bin` (unchanged original document bytes;
+the name is fixed regardless of the document format).
+
+Manifest schema: `titan.fo.reference-batch.v1`, with a `cases` array of 1–12
+objects. Each object has exactly `folder`, `session_date` (YYYY-MM-DD),
+`underlying` (NIFTY/BANKNIFTY), `evidence_sha256` and `reference_sha256`.
+Sort by date, then underlying (BANKNIFTY before NIFTY on the same date).
+At most one case per market/date; use separately retained pins and documents.
+Repeated document digests, repeated evidence, identity mismatches and linked
+inputs block the batch. This intentionally excludes multiple cases sourced
+from the same contract note. No automatic case selection or capital carry.
+
+```sh
+python scripts/compare_fo_reference_batch.py --root PRIVATE_ROOT --manifest-sha256 MANIFEST_SHA
+python dist/nexus_titan_fo.pyz compare-reference-batch --root PRIVATE_ROOT --manifest-sha256 MANIFEST_SHA
+```
+
+Rebuild the portable runner first. 0 means all arithmetic comparisons match;
+3 means at least one differs; 2 means blocked (no partial success receipt).
+The report retains separate NIFTY/BANKNIFTY counts and sums of absolute
+fee, notional, unit and net P&L differences; opposing errors cannot cancel.
+All case reference pins and document hashes are rechecked after the last
+replay. Prepared replay uses verified private snapshots, not a continuous
+filesystem lock. No document or transcription authentication, licensed data,
+portfolio results, forward paper acceptance, risk authority or live permission
+is certified. Never upload private evidence to the public repository.

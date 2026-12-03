@@ -157,6 +157,18 @@ GROUPS = (
     ("tests/test_agent_runtime_recovery_boundary.py", "test_retry_safe_exception_can_still_retry", ()),
     ("tests/test_agent_runtime_recovery_boundary.py", "test_corrupted_inbox_not_consumed", ("duplicate", "nonfinite")),
     ("tests/test_fo_portable_runner.py", "test_portable_discovers_replay_windows", ()),
+    ("tests/test_fo_reference_comparison.py", "test_exact_match_is_not_authenticated", ()),
+    ("tests/test_fo_reference_comparison.py", "test_offsetting_differences_never_match", ()),
+    ("tests/test_fo_reference_comparison.py", "test_pinned_files_and_portable_cli", ()),
+    ("tests/test_fo_reference_comparison.py", "test_duplicate_key_blocks_even_if_pinned", ()),
+    ("tests/test_fo_prepared_reference_comparison.py", "test_fresh_prepared_case_and_source_integrity", ("NIFTY-CE", "NIFTY-PE", "BANKNIFTY-CE", "BANKNIFTY-PE",)),
+    ("tests/test_fo_prepared_reference_comparison.py", "test_portable_match_difference_and_tamper", ()),
+    ("tests/test_fo_prepared_reference_comparison.py", "test_nonclosed_case_not_accepted", ()),
+    ("tests/test_fo_reference_batch.py", "test_two_market_batch_and_no_authority", ()),
+    ("tests/test_fo_reference_batch.py", "test_offsetting_case_deltas_do_not_cancel", ()),
+    ("tests/test_fo_reference_batch.py", "test_invalid_batch_preflight_blocks_before_replay", ("duplicate", "unordered", "path", "identity", "reference-pin", "document", "reused-document", "manifest-pin",)),
+    ("tests/test_fo_reference_batch.py", "test_late_change_to_earlier_document_blocks", ()),
+    ("tests/test_fo_reference_batch.py", "test_portable_batch_differences_and_blocked", ()),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)
