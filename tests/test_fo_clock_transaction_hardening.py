@@ -89,3 +89,16 @@ def test_event_insert_fault_rolls_back_signed_transaction(tmp_path,monkeypatch):
     result=execute(env,op,permit)
     assert result.revision==1 and not result.replayed
     assert execute(env,op,permit).replayed
+
+
+@pytest.mark.parametrize("bad",["x"*16385,b"\x01\x02",""])
+def test_invalid_stored_proof_blocks_recovery(tmp_path,bad):
+    from contextlib import closing
+    env=environment(tmp_path)
+    op=opening(env)
+    execute(env,op,issue(env,op))
+    with closing(sqlite3.connect(env["path"])) as db,db:
+        db.execute("UPDATE execution_fo_permits SET permit_json=?",(bad,))
+    assert not env["book"].inspect().local_integrity_verified
+    with pytest.raises(ledger.Stage55SyntheticBookBlocked,match="proof size or type"):
+        reopen(env)
