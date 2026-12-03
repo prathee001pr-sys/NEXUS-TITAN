@@ -167,3 +167,97 @@ def test_prepared_replay_respects_source_depth(tmp_path,entry_depth,exit_depth,s
     assert report["status"]==status and report["remaining_units"]==remaining
     assert report["ending_cash_paise"]+report["remaining_cost_basis_paise"]==report["starting_cash_paise"]+(report["realized_net_pnl_paise"] or 0)
     assert report["broker_orders_transmitted"]==0
+
+
+def _prepared_fixture(root):
+    a=inputs()
+    a["options"]=a["options"].replace(b",100,200\n",b",500,500\n")
+    files=prepare_fo_intake(**a)
+    for name,payload in files.items():
+        target=root/name
+        target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_bytes(payload)
+    return hashlib.sha256(files["preparation-evidence.json"]).hexdigest(),files
+
+
+def test_pinned_prepared_runner_uses_isolated_copy(tmp_path,monkeypatch):
+    from scripts import verify_prepared_fo_replay as runner
+    digest,files=_prepared_fixture(tmp_path)
+    actual=runner.run_local_intake
+    copied=[]
+    def checked(root,**kwargs):
+        assert root!=tmp_path
+        copied.append(root)
+        assert all((root/name).read_bytes()==data for name,data in files.items()
+                   if name!="preparation-evidence.json")
+        return actual(root,**kwargs)
+    monkeypatch.setattr(runner,"run_local_intake",checked)
+    report=runner.run_prepared_replay(tmp_path,expected_evidence_sha256=digest)
+    assert report["status"]=="OFFLINE_RESEARCH_REPLAY_ONLY"
+    assert report["verified_input_count"]==8
+    assert report["quote_replay"]["status"]=="POSITION_CLOSED"
+    assert report["live_trading_authorized"] is False
+    assert len(copied)==1 and not copied[0].exists()
+    assert all((tmp_path/name).read_bytes()==data for name,data in files.items())
+
+
+@pytest.mark.parametrize("name",["depth.json","replay.json","future/future.csv",
+                                "options/chain_0.csv","preparation-evidence.json"])
+def test_pinned_runner_rejects_changed_bytes_before_replay(tmp_path,monkeypatch,name):
+    from scripts import verify_prepared_fo_replay as runner
+    digest,_=_prepared_fixture(tmp_path)
+    target=tmp_path/name
+    target.write_bytes(target.read_bytes()+b"\n")
+    def forbidden(*args,**kwargs):
+        pytest.fail("Invalid bundle must never reach replay")
+    monkeypatch.setattr(runner,"run_local_intake",forbidden)
+    with pytest.raises(ValueError,match="digest mismatch"):
+        runner.run_prepared_replay(tmp_path,expected_evidence_sha256=digest)
+
+
+def test_pinned_runner_rejects_missing_file_and_wrong_digest(tmp_path):
+    from scripts.verify_prepared_fo_replay import run_prepared_replay
+    digest,_=_prepared_fixture(tmp_path)
+    with pytest.raises(ValueError,match="digest mismatch"):
+        run_prepared_replay(tmp_path,expected_evidence_sha256="0"*64)
+    (tmp_path/"depth.json").unlink()
+    with pytest.raises(OSError):
+        run_prepared_replay(tmp_path,expected_evidence_sha256=digest)
+
+
+def test_pinned_runner_rejects_extra_inventory_even_if_evidence_rehashed(tmp_path):
+    from scripts.verify_prepared_fo_replay import run_prepared_replay
+    _prepared_fixture(tmp_path)
+    target=tmp_path/"preparation-evidence.json"
+    evidence=json.loads(target.read_bytes())
+    evidence["generated_sha256"]["../outside"]="0"*64
+    target.write_text(json.dumps(evidence))
+    digest=hashlib.sha256(target.read_bytes()).hexdigest()
+    with pytest.raises(ValueError,match="inventory"):
+        run_prepared_replay(tmp_path,expected_evidence_sha256=digest)
+
+
+def test_pinned_runner_rejects_rehashed_promotion_claim(tmp_path):
+    from scripts.verify_prepared_fo_replay import run_prepared_replay
+    _prepared_fixture(tmp_path)
+    target=tmp_path/"preparation-evidence.json"
+    evidence=json.loads(target.read_bytes())
+    evidence["live_trading_authorized"]=True
+    target.write_text(json.dumps(evidence))
+    digest=hashlib.sha256(target.read_bytes()).hexdigest()
+    with pytest.raises(ValueError,match="scope mismatch"):
+        run_prepared_replay(tmp_path,expected_evidence_sha256=digest)
+
+
+def test_pinned_runner_blocks_linked_file(tmp_path):
+    from scripts.verify_prepared_fo_replay import run_prepared_replay
+    digest,_=_prepared_fixture(tmp_path)
+    path=tmp_path/"depth.json"
+    moved=tmp_path/"depth-copy.json"
+    path.rename(moved)
+    try:
+        path.symlink_to(moved)
+    except (OSError,NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(ValueError,match="Linked path"):
+        run_prepared_replay(tmp_path,expected_evidence_sha256=digest)
