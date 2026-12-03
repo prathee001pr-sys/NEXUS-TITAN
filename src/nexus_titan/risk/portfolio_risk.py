@@ -82,7 +82,10 @@ class PortfolioRiskManager:
         side: Literal["BUY", "SELL"] = "BUY",
     ) -> PreTradeRiskResult:
         """Run pre-trade risk checks including lot rounding, freeze qty, and circuit breakers."""
-        spec = spec or DEFAULT_INSTRUMENT_SPECS["EQUITY_DEFAULT"]
+        if spec is None:
+            spec = DEFAULT_INSTRUMENT_SPECS["EQUITY_DEFAULT"]
+        if not isinstance(spec, InstrumentSpec) or not isinstance(self.config, PortfolioRiskConfig):
+            return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Invalid risk or instrument configuration.")
         for val in (capital, current_exposure, realized_daily_loss_pct, entry_price, stop_price, current_drawdown_pct):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                 return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Inputs must be finite numbers.")
@@ -95,8 +98,9 @@ class PortfolioRiskManager:
         if isinstance(consecutive_losses, bool) or not isinstance(consecutive_losses, int) or consecutive_losses < 0:
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "consecutive_losses must be a non-negative integer.")
         if (not isinstance(spec.lot_size, int) or isinstance(spec.lot_size, bool) or spec.lot_size < 1
-                or not math.isfinite(spec.tick_size) or spec.tick_size <= 0
-                or not isinstance(spec.max_lots_per_trade, int) or spec.max_lots_per_trade < 1):
+                or type(spec.tick_size) not in (int, float) or not math.isfinite(spec.tick_size) or spec.tick_size <= 0
+                or type(spec.max_lots_per_trade) is not int or spec.max_lots_per_trade < 1
+                or type(spec.freeze_quantity) is not int or spec.freeze_quantity < 1):
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Instrument lot/tick configuration is invalid.")
         if not isinstance(side, str) or side.upper() not in ("BUY", "SELL"):
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "side must be BUY or SELL.")
@@ -111,7 +115,9 @@ class PortfolioRiskManager:
             and 0 < self.config.max_portfolio_exposure_pct <= 100
             and 0 < self.config.daily_loss_limit_pct <= 100
             and 0 < self.config.max_drawdown_limit_pct <= 100
+            and type(self.config.max_concurrent_positions) is int
             and self.config.max_concurrent_positions >= 1
+            and type(self.config.consecutive_loss_limit) is int
             and self.config.consecutive_loss_limit >= 1
         ):
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Risk configuration is outside supported limits.")
@@ -145,7 +151,8 @@ class PortfolioRiskManager:
         target_qty = min(raw_quantity, exposure_cap_qty)
         lot_rounded_qty = (target_qty // spec.lot_size) * spec.lot_size
         max_allowed_qty = min(spec.max_lots_per_trade * spec.lot_size, getattr(spec, "freeze_quantity", 100000))
-        final_qty = min(lot_rounded_qty, max_allowed_qty)
+        # A freeze quantity is a unit ceiling, not necessarily a lot multiple.
+        final_qty = (min(lot_rounded_qty, max_allowed_qty) // spec.lot_size) * spec.lot_size
 
         if final_qty < spec.lot_size:
             return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop,
