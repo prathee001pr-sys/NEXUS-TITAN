@@ -7,7 +7,7 @@ from nexus_titan.operations.stage96_accounting_review import reconcile_fo_snapsh
 def base(opened=False):
     p=S(filled_quantity=10,open_quantity=10 if opened else 0,open_hold_cents=0,
         remaining_premium_cents=960 if opened else 0,
-        remaining_entry_fees_cents=40 if opened else 0,realized_net_pnl_cents=0)
+        remaining_entry_fees_cents=40 if opened else 0,realized_net_pnl_cents=0 if opened else 250)
     return S(account_id='fo-a',journal_revision=3,journal_tip='a'*64,
              initial_cents=50000,cash_cents=49000 if opened else 50250,
              remaining_cost_basis_cents=1000 if opened else 0,
@@ -52,3 +52,19 @@ def test_reject_valuation_mismatch(change):
 def test_corrupt_snapshot_fails_closed(field,value):
     s=base(True);setattr(s,field,value)
     with pytest.raises(FOAccountingBlocked):reconcile_fo_snapshot(s)
+
+
+@pytest.mark.parametrize("net",[249,251,True])
+def test_per_position_realized_net_must_reconcile(net):
+    s=base()
+    s.orders[0].realized_net_pnl_cents=net
+    with pytest.raises(FOAccountingBlocked):
+        reconcile_fo_snapshot(s)
+
+
+@pytest.mark.parametrize("paid",[39,41,50])
+def test_all_paid_fees_must_be_explained(paid):
+    s=base(True)
+    s.paid_fees_cents=paid
+    with pytest.raises(FOAccountingBlocked):
+        reconcile_fo_snapshot(s)
