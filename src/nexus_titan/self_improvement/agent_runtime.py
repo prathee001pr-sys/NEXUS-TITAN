@@ -141,10 +141,21 @@ class AgentRuntime:
     def _approved_spec(self, agent_id: str) -> dict[str, Any]:
         with self._connect() as db:
             row = db.execute(
-                "SELECT specification_json FROM permanent_agent_registry WHERE agent_id=?",
+                """SELECT r.specification_json, r.version, r.approved_by,
+                          c.specification_json AS reviewed_specification, c.status AS reviewed_status,
+                          c.reviewed_by, c.agent_id AS reviewed_agent_id
+                   FROM permanent_agent_registry r
+                   LEFT JOIN agent_creation_records c ON c.creation_id=r.creation_id
+                   WHERE r.agent_id=?""",
                 (agent_id,)).fetchone()
         if row is None:
             raise AgentRuntimeError("Agent is not present in the human-approved permanent registry.")
+        if (row["reviewed_status"] != "APPROVED_REGISTERED" or row["reviewed_agent_id"] != agent_id
+                or type(row["approved_by"]) is not str or not row["approved_by"].strip()
+                or row["approved_by"] != row["reviewed_by"]
+                or row["specification_json"] != row["reviewed_specification"]
+                or type(row["version"]) is not int):
+            raise AgentRuntimeError("Approved registry and local review record do not match.")
         try:
             spec = json.loads(row["specification_json"])
         except (TypeError, json.JSONDecodeError) as exc:
@@ -155,7 +166,7 @@ class AgentRuntime:
             normalized = AgentCreationEngine._normalize(spec)
         except (ValueError, PermissionError, TypeError) as exc:
             raise AgentRuntimeError("Approved specification failed schema or permission checks.") from exc
-        if normalized.agent_id != agent_id:
+        if normalized.agent_id != agent_id or normalized.version != row["version"]:
             raise AgentRuntimeError("Approved specification identity mismatch.")
         return spec
 
