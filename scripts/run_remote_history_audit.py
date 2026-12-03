@@ -14,6 +14,8 @@ from nexus_titan.data.remote_history_inspection import (
 REV="906fc2378b82e50de78f62844a3ecb3f9306a85d"
 REPO="mlayek21/nifty-banknifty_data"
 SAMPLES={
+    "NIFTY_F2":GitHubTextPartition(REPO,REV,"2013/24JUN2013/NIFTY_F2.txt",
+                              "0e34f9f390fff663d7984d1c9cbc65d977265fea",23032,"NIFTY_F2"),
     "NIFTY":GitHubTextPartition(REPO,REV,"2013/24JUN2013/NIFTY_F1.txt",
                               "25b0b900596d090b3d9d0689a7d9e121faf58e2a",23251,"NIFTY_F1"),
     "BANKNIFTY":GitHubTextPartition(REPO,REV,"2013/24JUN2013/BANKNIFTY_F1.txt",
