@@ -83,3 +83,23 @@ The existing tests use fabricated NIFTY/BANKNIFTY input. Licensed actual data,
 verified contract/cost/margin references, real out-of-sample evaluation,
 forward paper observations, independent security/risk and deployed private
 PWA remain outstanding. This is not the full 15-year universe or a backtest.
+
+
+## Optional initial directional research
+
+```sh
+python scripts/run_fo_local_intake.py --root /path/to/private-fo --directional-oos
+```
+
+This invokes the existing fixed moving-average Stage60 diagnostic on the exact
+inspected futures candles. Default configuration uses 12 initial bars, 2-bar
+embargo, 8-bar holdout and at most three folds. At least 22 bars are required
+for one complete fold. The default 30 directional-prediction threshold cannot
+be reached with the default three 8-bar holdouts (maximum 21 labels); the
+report therefore remains insufficient for sample acceptance. No changes to
+those existing research defaults are made here. The output explicitly
+distinguishes directional correctness from P&L and executable fills.
+The independently aligned options catalog is not fed into the futures-only
+directional scoring function: opening-minute option observations without
+a prior completed futures bar cannot be treated as causally aligned.
+No real data or strategy performance has been independently verified.

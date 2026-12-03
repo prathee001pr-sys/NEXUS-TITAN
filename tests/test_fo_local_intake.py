@@ -121,3 +121,45 @@ def test_cli_missing_data_is_explicit_block(tmp_path):
     assert p.returncode==2
     d=json.loads(p.stdout)
     assert d["status"]=="BLOCKED" and d["live_trading_authorized"] is False
+
+
+@pytest.mark.parametrize("underlying",["NIFTY","BANKNIFTY"])
+def test_optional_oos_uses_same_inspected_futures_bytes(tmp_path,setup,underlying):
+    root=setup(tmp_path,underlying,future_count=46)
+    plain=run_local_intake(root)
+    assert plain["directional_oos"] is None
+    r=run_local_intake(root,directional_oos=True)
+    assert r==run_local_intake(root,directional_oos=True)
+    assert r["futures_sha256"]==plain["futures_sha256"]
+    oos=r["directional_oos"]
+    assert oos["scope"]=="FIXED_MA_DIRECTIONAL_OOS_NOT_FO_BACKTEST_PNL"
+    assert oos["fold_count"]==3 and oos["candidate_labels"]==21
+    assert oos["directional_predictions"]==0 and oos["hit_rate"] is None
+    assert oos["sample_sufficient"] is False
+    assert len(oos["evidence_sha256"])==64
+    assert all(oos[k] is False for k in ("options_pnl_verified","actual_fills_verified",
+        "strategy_promotion_authorized","live_trading_authorized"))
+    assert r["aligned_observations"]==2 and r["real_market_backtest_verified"] is False
+
+
+def test_oos_cannot_use_too_short_history(tmp_path,setup):
+    root=setup(tmp_path)
+    assert run_local_intake(root)["status"]=="STRUCTURAL_QA_PASSED_ONLY"
+    with pytest.raises(ValueError,match="too short"):
+        run_local_intake(root,directional_oos=True)
+
+
+def test_oos_flag_is_exact_bool(tmp_path,setup):
+    root=setup(tmp_path)
+    with pytest.raises(ValueError,match="explicit boolean"):
+        run_local_intake(root,directional_oos=1)
+
+
+def test_actual_operator_cli_oos(tmp_path,setup):
+    root=setup(tmp_path,future_count=46)
+    p=subprocess.run([sys.executable,str(ROOT/"scripts/run_fo_local_intake.py"),
+                      "--root",str(root),"--directional-oos"],
+                      capture_output=True,text=True,timeout=30)
+    assert p.returncode==0,p.stderr
+    d=json.loads(p.stdout)
+    assert d["directional_oos"]["fold_count"]==3 and d["broker_orders_transmitted"]==0
