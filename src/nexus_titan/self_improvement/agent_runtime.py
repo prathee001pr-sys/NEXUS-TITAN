@@ -8,6 +8,7 @@ coordinated through explicit dependencies and an append-only message inbox.
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 import threading
 import time
@@ -30,12 +31,33 @@ def _json(value: Any) -> str:
                       ensure_ascii=False, allow_nan=False)
 
 
+def _strict_json(raw: str) -> Any:
+    def pairs(items):
+        result={}
+        for k,v in items:
+            if k in result:
+                raise ValueError("Duplicate JSON key")
+            result[k]=v
+        return result
+    def constant(_):
+        raise ValueError("Nonfinite JSON constant")
+    try:
+        if type(raw) is not str or len(raw.encode("utf-8"))>1_000_000:
+            raise ValueError("Invalid JSON byte budget")
+        parsed=json.loads(raw,object_pairs_hook=pairs,parse_constant=constant)
+        # Also rejects overflowed numeric literals such as 1e999.
+        _json(parsed)
+        return parsed
+    except (ValueError,TypeError,UnicodeError,RecursionError,OverflowError) as exc:
+        raise AgentRuntimeError("Invalid or oversized runtime JSON payload.") from exc
+
+
 def _json_safe(value: Any) -> Any:
-    """Round-trip bounded JSON data; reject objects, NaN/Infinity and oversized payloads."""
-    encoded = _json(value)
-    if len(encoded.encode("utf-8")) > 1_000_000:
-        raise AgentRuntimeError("Task/tool JSON payload exceeds the 1 MB safety limit.")
-    return json.loads(encoded)
+    """Round-trip bounded JSON data; reject invalid and oversized payloads."""
+    try:
+        return _strict_json(_json(value))
+    except (ValueError,TypeError,UnicodeError,RecursionError,OverflowError) as exc:
+        raise AgentRuntimeError("Invalid or oversized task/tool JSON payload.") from exc
 
 
 @dataclass(frozen=True)
@@ -106,6 +128,9 @@ class AgentRuntime:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_messages_inbox
                     ON agent_messages(to_agent,consumed_at,created_at);
+                CREATE TABLE IF NOT EXISTS runtime_workflow_plans (
+                    workflow_id TEXT PRIMARY KEY, plan_sha256 TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -157,8 +182,8 @@ class AgentRuntime:
                 or type(row["version"]) is not int):
             raise AgentRuntimeError("Approved registry and local review record do not match.")
         try:
-            spec = json.loads(row["specification_json"])
-        except (TypeError, json.JSONDecodeError) as exc:
+            spec = _strict_json(row["specification_json"])
+        except AgentRuntimeError as exc:
             raise AgentRuntimeError("Approved agent specification is invalid.") from exc
         if not isinstance(spec, dict) or spec.get("agent_id") != agent_id:
             raise AgentRuntimeError("Approved agent registry entry failed integrity validation.")
@@ -249,8 +274,8 @@ class AgentRuntime:
                 if row["status"] != "PENDING":
                     raise AgentRuntimeError("Unknown task state; execution blocked.")
                 agent_id = row["agent_id"]
-                inputs = json.loads(row["input_json"])
-                calls = json.loads(row["calls_json"])
+                input_json = row["input_json"]
+                calls_json = row["calls_json"]
                 db.execute("UPDATE runtime_tasks SET status='RUNNING',updated_at=? WHERE task_id=?",
                            (_now(), task_id))
                 self._event(db, task_id, "TASK_STARTED", {"agent_id": agent_id})
@@ -258,6 +283,10 @@ class AgentRuntime:
             prior_outputs: dict[str, Any] = {}
             total_attempts = 0
             try:
+                # Decode inside the terminal-failure handler, after claiming
+                # the task. Invalid stored JSON cannot remain indefinitely queued.
+                inputs = _strict_json(input_json)
+                calls = _strict_json(calls_json)
                 # Re-check approval at execution time; revocation blocks queued tasks.
                 spec = self._approved_spec(agent_id)
                 permitted = set(spec.get("tools", []))
@@ -284,20 +313,24 @@ class AgentRuntime:
                         total_attempts += 1
                         try:
                             result = tool_def.handler(_json_safe(call["args"]), context)
-                            prior_outputs[f"{index}:{call['tool']}"] = _json_safe(result)
+                            checked = _json_safe(result)
                             break
                         except Exception:
                             if not tool_def.retry_safe or attempts >= tool_def.max_attempts:
                                 raise
                             time.sleep(min(0.05 * (2 ** (attempts - 1)), 0.2))
+                    # Aggregate validation is not a reason to retry a tool.
+                    prior_outputs[f"{index}:{call['tool']}"] = checked
+                    _json_safe(prior_outputs)
                 output = {"tool_outputs": prior_outputs,
                           "dependency_outputs_received": sorted((dependency_outputs or {}).keys()),
                           "agent_id": agent_id}
                 duration = round((time.perf_counter() - started) * 1000, 3)
-                self._finish(task_id, "COMPLETED", output, None, total_attempts, duration)
+                self._finish(task_id, "COMPLETED", _json_safe(output), None, total_attempts, duration)
             except Exception as exc:
                 duration = round((time.perf_counter() - started) * 1000, 3)
-                error = f"{type(exc).__name__}: {str(exc)[:500]}"
+                # Adapter errors can contain private inputs/credentials.
+                error = f"{type(exc).__name__}: Runtime task failed; review local adapter configuration."
                 self._finish(task_id, "FAILED", {}, error, total_attempts, duration)
             return self.get_task(task_id)
 
@@ -316,7 +349,7 @@ class AgentRuntime:
     @staticmethod
     def _to_result(row: sqlite3.Row) -> RuntimeTaskResult:
         return RuntimeTaskResult(row["task_id"], row["agent_id"], row["status"],
-                                 json.loads(row["output_json"]), row["error"],
+                                 _strict_json(row["output_json"]), row["error"],
                                  int(row["attempts"]), float(row["duration_ms"]),
                                  row["created_at"], row["updated_at"])
 
@@ -412,13 +445,19 @@ class AgentWorkflowCoordinator:
 
     @staticmethod
     def _topological_order(tasks: Sequence[Mapping[str, Any]]) -> list[str]:
-        ids = [str(task.get("task_id", "")).strip() for task in tasks]
-        if not ids or any(not item for item in ids) or len(set(ids)) != len(ids):
+        if not isinstance(tasks,(list,tuple)) or not 1<=len(tasks)<=100 or any(
+                not isinstance(t,Mapping) for t in tasks):
+            raise AgentRuntimeError("Bounded workflow task list required.")
+        ids = [task.get("task_id") for task in tasks]
+        if any(type(item) is not str or not 1<=len(item)<=100
+               or not item.isprintable() or item.strip()!=item for item in ids) or len(set(ids)) != len(ids):
             raise AgentRuntimeError("Workflow must have unique, non-empty task_id values.")
         known = set(ids)
-        if any(not isinstance(t.get("depends_on", []), (list, tuple, set))
-               for t in tasks):
-            raise AgentRuntimeError("depends_on must be a list of task IDs.")
+        for task in tasks:
+            dep=task.get("depends_on",[])
+            if (not isinstance(dep,(list,tuple)) or len(dep)>100
+                    or any(type(d) is not str for d in dep) or len(set(dep))!=len(dep)):
+                raise AgentRuntimeError("depends_on must contain unique task IDs.")
         deps = {str(t["task_id"]): set(t.get("depends_on", [])) for t in tasks}
         if any(dep not in known for values in deps.values() for dep in values):
             raise AgentRuntimeError("Workflow references an unknown dependency.")
@@ -437,13 +476,41 @@ class AgentWorkflowCoordinator:
 
     def execute_workflow(self, tasks: Sequence[Mapping[str, Any]], *,
                          workflow_id: str | None = None) -> dict[str, Any]:
-        if len(tasks) > 100:
-            raise AgentRuntimeError("A workflow may contain at most 100 tasks.")
         order = self._topological_order(tasks)
-        workflow_id = workflow_id or str(uuid.uuid4())
-        if not isinstance(workflow_id, str) or not workflow_id.strip() or len(workflow_id) > 200:
+        if workflow_id is None:
+            workflow_id = str(uuid.uuid4())
+        if type(workflow_id) is not str or not workflow_id.isprintable() or not workflow_id.strip() or len(workflow_id) > 200:
             raise AgentRuntimeError("workflow_id must be a non-empty string up to 200 characters.")
-        by_id = {str(t["task_id"]): t for t in tasks}
+        # Validate every node before invoking the first adapter. Approval is
+        # also rechecked at actual submission/execution time.
+        tasks=_json_safe(list(tasks))
+        for task in tasks:
+            if (set(task)-{"task_id","agent_id","inputs","tool_calls","depends_on"}
+                    or type(task.get("agent_id")) is not str
+                    or type(task.get("inputs",{})) is not dict
+                    or type(task.get("tool_calls")) is not list
+                    or not 1<=len(task["tool_calls"])<=20
+                    or len(workflow_id)+1+len(task["task_id"])>200):
+                raise AgentRuntimeError("Invalid workflow node declaration.")
+            spec=self.runtime._approved_spec(task["agent_id"])
+            for call in task["tool_calls"]:
+                if (type(call) is not dict or set(call)-{"tool","args"}
+                        or type(call.get("tool")) is not str
+                        or type(call.get("args",{})) is not dict
+                        or call["tool"] not in spec["tools"]
+                        or call["tool"] not in self.runtime._tools):
+                    raise AgentRuntimeError("Workflow tool permission or shape invalid.")
+        plan_sha=hashlib.sha256(_json(tasks).encode("utf-8")).hexdigest()
+        with self.runtime._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT plan_sha256 FROM runtime_workflow_plans WHERE workflow_id=?",(workflow_id,)).fetchone()
+            if row is None:
+                if db.execute("SELECT 1 FROM runtime_tasks WHERE workflow_id=? LIMIT 1",(workflow_id,)).fetchone():
+                    raise AgentRuntimeError("Legacy workflow lacks a pinned plan; manual review required.")
+                db.execute("INSERT INTO runtime_workflow_plans VALUES (?,?)",(workflow_id,plan_sha))
+            elif row[0]!=plan_sha:
+                raise AgentRuntimeError("Workflow ID conflicts with pinned plan.")
+        by_id = {t["task_id"]: t for t in tasks}
         results: dict[str, RuntimeTaskResult] = {}
         blocked: list[str] = []
         for node_id in order:
@@ -463,10 +530,12 @@ class AgentWorkflowCoordinator:
             for downstream in tasks:
                 if node_id in downstream.get("depends_on", []):
                     with self.runtime._connect() as db:
-                        db.execute("""INSERT INTO agent_messages
+                        message_id=str(uuid.uuid5(uuid.NAMESPACE_URL,
+                            _json([workflow_id,node_id,downstream["task_id"]])))
+                        db.execute("""INSERT OR IGNORE INTO agent_messages
                             (message_id,workflow_id,from_agent,to_agent,task_id,payload_json,created_at)
                             VALUES(?,?,?,?,?,?,?)""",
-                            (str(uuid.uuid4()), workflow_id, result.agent_id,
+                            (message_id, workflow_id, result.agent_id,
                              str(downstream["agent_id"]), task_id,
                              _json({"status": result.status, "output": result.output,
                                     "error": result.error}), _now()))
