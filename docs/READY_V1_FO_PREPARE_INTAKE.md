@@ -44,3 +44,17 @@ test; PR #185 quote execution must be separately tested after combining
 branches. Existing importers may impose stricter validation. Neither
 conversion nor replay certifies license, authentic depth, actual fills,
 official contract metadata or production readiness.
+
+## Single-command preparation and replay
+
+Append `--verify-replay` to the existing preparation command to run the
+pinned offline quote replay from an isolated copy of the generated inputs.
+Output must be outside the repository. This explicit option does not
+change the two-observation/selected-strike profile or risk policy. The
+command returns a digest and nested verification report, with all order
+permissions false. If replay fails after successful preparation, the
+command returns BLOCKED and the preparation digest; the private bundle
+remains available for inspection. The digest produced in the same run
+is an integrity anchor for later independent retention, not independent
+market provenance. No actual order, strategy acceptance or real data
+certification. The normal two-step verification remains supported.
