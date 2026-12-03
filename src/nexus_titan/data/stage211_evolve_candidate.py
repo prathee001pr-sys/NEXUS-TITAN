@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import re
+import unicodedata
 
 _SHA=re.compile(r'[0-9a-f]{64}\Z')
 _ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
@@ -49,7 +50,7 @@ def audit_evolve_candidate(candidate: EvolveCandidate, *, execution_requested: b
             'safe candidate ID':type(candidate.candidate_id) is str and bool(_ID.fullmatch(candidate.candidate_id)),
             'safe proposer ID':type(candidate.proposer_id) is str and bool(_ID.fullmatch(candidate.proposer_id)),
             'research-only target':type(candidate.research_target) is str and candidate.research_target in _ALLOWED_TARGETS,
-            'bounded nonempty hypothesis':type(candidate.hypothesis) is str and len(candidate.hypothesis)<=1000 and 12<=len(candidate.hypothesis.strip()) and '\x00' not in candidate.hypothesis,
+            'bounded nonempty hypothesis':type(candidate.hypothesis) is str and len(candidate.hypothesis)<=1000 and 12<=len(candidate.hypothesis.strip()) and all(ch in '\n\t' or not unicodedata.category(ch).startswith('C') for ch in candidate.hypothesis),
             'code fingerprint':type(candidate.code_sha256) is str and bool(_SHA.fullmatch(candidate.code_sha256)),
             'data fingerprint':type(candidate.dataset_sha256) is str and bool(_SHA.fullmatch(candidate.dataset_sha256)),
             'baseline fingerprint':type(candidate.baseline_sha256) is str and bool(_SHA.fullmatch(candidate.baseline_sha256)),

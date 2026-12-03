@@ -32,18 +32,20 @@ class OfflineReviewReceipt:
 
 def audit_evolve_review(candidate:EvolveCandidate,review:OfflineReview,*,
                         live_requested:bool=False,execution_requested:bool=False,
-                        risk_change_requested:bool=False,promotion_requested:bool=False)->OfflineReviewReceipt:
+                        risk_change_requested:bool=False,promotion_requested:bool=False,
+                        autonomous_requested:bool=False)->OfflineReviewReceipt:
     c=audit_evolve_candidate(candidate)
     checks={'Stage211 candidate revalidated':c.eligible_for_offline_research and not c.blockers,
             'typed review':type(review) is OfflineReview,
             'live prohibited':live_requested is False,
             'execution prohibited':execution_requested is False,
             'risk change prohibited':risk_change_requested is False,
-            'promotion prohibited':promotion_requested is False}
+            'promotion prohibited':promotion_requested is False,
+            'autonomous execution prohibited':autonomous_requested is False}
     if type(review) is OfflineReview and type(candidate) is EvolveCandidate:
         checks.update({'candidate ID linked':type(review.candidate_id) is str and review.candidate_id==candidate.candidate_id,
             'candidate SHA linked':type(review.candidate_sha256) is str and review.candidate_sha256==c.candidate_sha256 and bool(c.candidate_sha256),
-            'independent reviewer ID':type(review.reviewer_id) is str and bool(_ID.fullmatch(review.reviewer_id)) and type(candidate.proposer_id) is str and review.reviewer_id.casefold()!=candidate.proposer_id.casefold(),
+            'independent reviewer ID':type(review.reviewer_id) is str and bool(_ID.fullmatch(review.reviewer_id)) and type(candidate.proposer_id) is str and re.sub(r'[^a-z0-9]', '', review.reviewer_id.casefold())!=re.sub(r'[^a-z0-9]', '', candidate.proposer_id.casefold()),
             'offline review only':type(review.decision) is str and review.decision=='APPROVE_OFFLINE_RESEARCH',
             'risk policy locked':type(review.risk_policy_sha256) is str and bool(re.fullmatch('[0-9a-f]{64}',review.risk_policy_sha256))})
     blockers=tuple(k for k,ok in checks.items() if not ok)
