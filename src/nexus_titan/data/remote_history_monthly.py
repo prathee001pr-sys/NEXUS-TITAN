@@ -29,7 +29,7 @@ def _preflight(specs,month):
         raise RemoteHistoryBlocked("Unmatched monthly source identity or payload budget")
 
 
-def _group(spec,raw,month):
+def _group(spec,raw,month,*,close_type=float):
     audit=audit_text_partition(spec,raw)
     groups={}
     for row in csv.reader(io.StringIO(raw.decode("ascii")),strict=True):
@@ -37,7 +37,7 @@ def _group(spec,raw,month):
         if (d.year,d.month)!=(month.year,month.month):
             raise RemoteHistoryBlocked("Source contains data outside declared month")
         group=groups.setdefault(d,[])
-        group.append((row[2],float(row[6])))
+        group.append((row[2],close_type(row[6])))
     return audit,groups
 
 

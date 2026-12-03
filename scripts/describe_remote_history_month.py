@@ -8,6 +8,9 @@ from nexus_titan.data.remote_history_inspection import RemoteHistoryBlocked
 from nexus_titan.data.remote_history_monthly import fetch_and_describe_month
 
 PAIRS={
+    "jul2013-futures":(date(2013,7,1),"JUL2013_NIFTY_F1","JUL2013_BANKNIFTY_F1"),
+    "aug2013-futures":(date(2013,8,1),"AUG2013_NIFTY_F1","AUG2013_BANKNIFTY_F1"),
+    "sep2013-futures":(date(2013,9,1),"SEP2013_NIFTY_F1","SEP2013_BANKNIFTY_F1"),
     "dec2012-futures":(date(2012,12,1),"DEC2012_NIFTY_F1","DEC2012_BANKNIFTY_F1"),
     "dec2012-spot":(date(2012,12,1),"DEC2012_NIFTY","DEC2012_BANKNIFTY"),
     "jun2013-futures":(date(2013,6,1),"JUN2013_NIFTY_F1","JUN2013_BANKNIFTY_F1"),
