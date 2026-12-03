@@ -74,3 +74,19 @@ def test_runner_excludes_credentials_and_stops_on_failure(monkeypatch):
     result=runner.run_acceptance()
     assert result["status"]=="BLOCKED" and result["passed_cases"]==0
     assert result["production_ready"] is False and result["live_trading_authorized"] is False
+
+
+def test_legacy_31_case_receipt_cannot_pass():
+    tree,suite=fixture()
+    suite.set("tests","31")
+    for case in list(suite)[31:]:
+        suite.remove(case)
+    with pytest.raises(ValueError,match="incomplete"):
+        runner.validate_xml(ET.tostring(tree))
+
+
+@pytest.mark.parametrize("encoding",["utf-16","utf-16-le","utf-16-be","utf-32"])
+def test_non_utf8_receipt_blocks_hidden_declarations(encoding):
+    raw='<!DOCTYPE a [<!ENTITY x "synthetic">]><a>&x;</a>'.encode(encoding)
+    with pytest.raises(ValueError):
+        runner.validate_xml(raw)
