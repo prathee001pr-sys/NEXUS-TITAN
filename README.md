@@ -29,6 +29,8 @@ python scripts/run_fo_local_intake.py --root examples/fo_quote_replay --quote-re
 
 The example and private-data input format are described in the [Indian F&O intake guide](docs/READY_V1_FO_LOCAL_INTAKE.md#replay-one-long-option-against-quoted-depth).
 
+For a separate private closed-trade comparison, see the [reference comparison guide](docs/READY_V1_FO_REFERENCE_COMPARISON.md). A matching transcription is not authenticated broker evidence.
+
 ## Historical Phase 6/7 branch status
 
 The Phase 6/7 code snapshot is a research and virtual-trading development branch.
