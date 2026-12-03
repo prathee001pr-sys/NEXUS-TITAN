@@ -163,3 +163,82 @@ def test_actual_operator_cli_oos(tmp_path,setup):
     assert p.returncode==0,p.stderr
     d=json.loads(p.stdout)
     assert d["directional_oos"]["fold_count"]==3 and d["broker_orders_transmitted"]==0
+
+
+def test_directional_replay_records_missing_release_evidence(tmp_path,setup):
+    root=setup(tmp_path,future_count=46)
+    oos=run_local_intake(root,directional_oos=True)["directional_oos"]
+    assert len(oos["replay_scorecard_sha256"])==64
+    assert oos["profile"]=="diagnostic"
+    assert all(x["status"]!="CONFLICT" for x in oos["replay_checks"])
+    assert "NO_AUTHENTICATED_LICENSED_REAL_FO_DATA" in oos["mandatory_release_blockers"]
+    assert "NO_INDEPENDENT_HUMAN_IDENTITY_OR_GLOBAL_RISK_VETO" in oos["mandatory_release_blockers"]
+    assert oos["global_risk_veto_verified"] is False
+    assert oos["execution_or_options_pnl_reconciled"] is False
+
+
+@pytest.mark.parametrize("underlying",["NIFTY","BANKNIFTY"])
+def test_full_session_predeclared_oos_profile(tmp_path,setup,underlying):
+    root=setup(tmp_path,underlying,future_count=375)
+    oos=run_local_intake(root,directional_oos=True,oos_profile="session")["directional_oos"]
+    assert oos["profile"]=="session" and oos["fold_count"]==8
+    assert oos["candidate_labels"]==232
+    assert oos["configuration"]["minimum_oos_predictions"]==100
+    assert oos["directional_predictions"]==0 and oos["sample_sufficient"] is False
+    assert oos["strategy_promotion_authorized"] is False
+
+
+@pytest.mark.parametrize("profile",["unknown",False,None])
+def test_unknown_oos_profile_rejected(tmp_path,setup,profile):
+    root=setup(tmp_path)
+    with pytest.raises(ValueError,match="unknown predeclared"):
+        run_local_intake(root,directional_oos=True,oos_profile=profile)
+
+
+def test_session_profile_requires_explicit_opt_in_and_complete_grid(tmp_path,setup):
+    root=setup(tmp_path,future_count=46)
+    with pytest.raises(ValueError,match="explicit directional"):
+        run_local_intake(root,oos_profile="session")
+    with pytest.raises(ValueError,match="375 one-minute"):
+        run_local_intake(root,directional_oos=True,oos_profile="session")
+
+
+@pytest.mark.parametrize("relative",["future/future.csv","options/chain_0.csv"])
+def test_mid_research_source_mutation_rejected(tmp_path,setup,monkeypatch,relative):
+    import scripts.run_fo_local_intake as intake
+    root=setup(tmp_path,future_count=46)
+    original=intake.inspect_stage61_fo_evidence
+    def changed(*a,**kw):
+        score=original(*a,**kw)
+        path=root/relative
+        path.write_bytes(path.read_bytes()+b"changed")
+        return score
+    monkeypatch.setattr(intake,"inspect_stage61_fo_evidence",changed)
+    with pytest.raises(ValueError,match="bytes changed"):
+        intake.run_local_intake(root,directional_oos=True)
+
+
+def test_session_profile_can_reach_sample_floor_without_changing_threshold(tmp_path,setup):
+    root=setup(tmp_path,future_count=375)
+    path=root/"future/future.csv"
+    rows=path.read_text().splitlines()
+    # Bounded fabricated rising prices, no claim about actual market direction.
+    for i,row in enumerate(rows[1:]):
+        fields=row.split(",")
+        price=10000+5*i
+        fields[6:10]=[f"{price//100}.{price%100:02d}"]*4
+        rows[i+1]=",".join(fields)
+    path.write_text("\n".join(rows)+"\n")
+    manifest=root/"future.json"
+    obj=json.loads(manifest.read_text())
+    obj["declaration"]["expected_sha256"]=hashlib.sha256(path.read_bytes()).hexdigest()
+    _write(manifest,obj)
+    r=run_local_intake(root,directional_oos=True,oos_profile="session")
+    oos=r["directional_oos"]
+    assert oos["directional_predictions"]==232
+    assert oos["correct_directions"]==232
+    assert oos["sample_sufficient"] is True
+    assert oos["verdict"]=="EXPLORATORY_SAMPLE_ONLY"
+    assert oos["global_risk_veto_verified"] is False
+    assert r["real_market_backtest_verified"] is False
+    assert r["live_trading_authorized"] is False

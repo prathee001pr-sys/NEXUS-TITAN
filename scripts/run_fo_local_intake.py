@@ -7,6 +7,7 @@ hashes are NOT independent vendor/licence/exchange authentication.
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 from datetime import date, datetime
 import hashlib
 import json
@@ -28,6 +29,7 @@ from nexus_titan.data.stage201_fo_catalog_inventory import audit_fo_catalog_inve
 from nexus_titan.data.stage202_fo_contract_master_review import audit_fo_contract_master
 from nexus_titan.data.stage71_fo_asof_alignment import align_stage71_fo_research_inputs
 from nexus_titan.research.stage60_purged_oos import Stage60ResearchConfig,inspect_stage60_purged_oos
+from nexus_titan.research.stage61_evidence_scorecard import inspect_stage61_fo_evidence
 
 
 def _object(pairs):
@@ -100,9 +102,13 @@ def _futures(raw):
 
 
 def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=300,
-                     directional_oos=False):
+                     directional_oos=False, oos_profile="diagnostic"):
     if type(directional_oos) is not bool:
         raise ValueError("explicit boolean directional research selection required")
+    if type(oos_profile) is not str or oos_profile not in ("diagnostic","session"):
+        raise ValueError("unknown predeclared OOS profile")
+    if not directional_oos and oos_profile != "diagnostic":
+        raise ValueError("session profile requires explicit directional OOS")
     root=Path(root)
     if not root.is_dir() or any(p.is_symlink() for p in (root,*root.parents)):
         raise ValueError("existing nonlinked local dataset root required")
@@ -159,15 +165,41 @@ def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=3
     # opening-minute snapshot cannot imply complete causal options coverage.
     oos=None
     if directional_oos:
-        r=inspect_stage60_purged_oos(future,contract=fc,calendar=fcal,
-                                     config=Stage60ResearchConfig())
+        if oos_profile == "session" and (future.timeframe != "1m" or future.count != 375):
+            raise ValueError("session profile requires 375 one-minute futures bars")
+        if oos_profile == "session":
+            # A complete grid must be verified using the declared calendar, not just a count.
+            from dataclasses import replace
+            session_decl=replace(fdecl,coverage_mode="FULL_SESSION")
+            verified=preflight_stage59_futures_csv(directories[0],declaration=session_decl,contract=fc,calendar=fcal)
+            if verified.file_sha256 != future.file_sha256 or verified.candles != future.candles:
+                raise ValueError("session data changed during coverage check")
+        config=(Stage60ResearchConfig() if oos_profile=="diagnostic" else
+                Stage60ResearchConfig(initial_train_bars=60,holdout_bars=30,embargo_bars=5,
+                    max_folds=8,minimum_oos_predictions=100))
+        r=inspect_stage60_purged_oos(future,contract=fc,calendar=fcal,config=config)
         if (r.source_file_sha256!=future.file_sha256 or r.underlying!=aligned.underlying
                 or r.real_fo_backtest_performance_verified is not False
                 or r.strategy_promotion_authorized is not False
                 or r.live_trading_enabled is not False
                 or type(r.live_orders_transmitted) is not int or r.live_orders_transmitted!=0):
             raise ValueError('directional diagnostic scope mismatch')
+        score=inspect_stage61_fo_evidence(future,r)
+        if (score.local_inputs_structurally_consistent is not True or score.structural_conflicts
+                or not score.local_evidence_sha256 or score.production_ready is not False
+                or score.global_risk_veto_unbypassable is not False
+                or score.strategy_promotion_authorized is not False
+                or score.live_trading_enabled is not False
+                or type(score.broker_orders_transmitted) is not int or score.broker_orders_transmitted!=0):
+            raise ValueError('directional evidence replay rejected')
         oos={'scope':r.implementation_scope,'evidence_sha256':r.local_evidence_digest,
+             'profile':oos_profile,'configuration':asdict(config),
+             'replay_scorecard_sha256':score.local_evidence_sha256,
+             'replay_checks':[{'id':x.check_id,'status':x.status} for x in score.checks],
+             'mandatory_release_blockers':list(score.mandatory_release_blockers),
+             'missing_evidence':list(score.missing_evidence),
+             'execution_or_options_pnl_reconciled':False,
+             'global_risk_veto_verified':False,
              'fold_count':len(r.folds),'candidate_labels':r.total_candidate_labels,
              'directional_predictions':r.total_directional_predictions,
              'correct_directions':r.total_correct_directions,
@@ -175,8 +207,15 @@ def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=3
              'sample_sufficient':r.evidence_sample_sufficient,'verdict':r.evidence_verdict,
              'options_pnl_verified':False,'actual_fills_verified':False,
              'strategy_promotion_authorized':False,'live_trading_authorized':False}
-    # Recheck manifest bytes after all downstream processing. Source files were
-    # verified by their existing importers. This is cooperative local QA only.
+    # Recheck every originally validated source file and manifest after downstream
+    # processing. Existing Stage59/44 budgets cap individual reads. This is
+    # cooperative local QA, not an adversarial filesystem guarantee.
+    if hashlib.sha256(read_bounded_regular_file(directories[0]/fdecl.filename,2_000_000)).hexdigest()!=future.file_sha256:
+        raise ValueError("futures bytes changed during intake")
+    for directory,part in zip(directories[1:],catalog.partitions):
+        for name,digest in part.preflight.source_file_sha256:
+            if hashlib.sha256(read_bounded_regular_file(directory/name,8*1024*1024)).hexdigest()!=digest:
+                raise ValueError("options bytes changed during intake")
     if _manifest(plan_path)[1]!=plan_hash or any(_manifest(p)[1]!=h for p,_,h in input_manifests):
         raise ValueError("manifest changed during intake")
     return {
@@ -210,10 +249,11 @@ def main(argv=None):
     p.add_argument("--plan",default="intake.json")
     p.add_argument("--max-futures-age-seconds",type=int,default=300)
     p.add_argument("--directional-oos",action="store_true",help="run fixed futures-only purged OOS diagnostic; not P&L")
+    p.add_argument("--oos-profile",choices=("diagnostic","session"),default="diagnostic")
     a=p.parse_args(argv)
     try:
         report=run_local_intake(a.root,plan_name=a.plan,max_futures_age_seconds=a.max_futures_age_seconds,
-                                directional_oos=a.directional_oos)
+                                directional_oos=a.directional_oos,oos_profile=a.oos_profile)
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RuntimeError,RecursionError) as exc:
         print(json.dumps({"status":"BLOCKED","failure_type":type(exc).__name__,
                           "live_trading_authorized":False,"broker_orders_transmitted":0}))
