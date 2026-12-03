@@ -119,3 +119,21 @@ def test_duplicate_entry_exit_signal_identity_rejected():
     assert not r.accepted_for_offline_paper_review
     assert "duplicate entry/exit signal identity" in r.blockers
     assert not r.live_trading_authorized
+
+
+@pytest.mark.parametrize("precision", [2, 8, 28, 50])
+def test_partial_fill_fee_and_capacity_share_precision_contract(depth_fixture, precision):
+    from nexus_titan.data.stage208_fee_sensitivity import audit_fee_sensitivity
+    from nexus_titan.data.stage209_capacity_stress import audit_capacity_stress
+    h=runpy.run_path(str(ROOT/"tests/test_stage206_210_batch.py"))
+    book, depth_fn=depth_fixture
+    d=depth_fn(book)
+    fill=audit_liquidity_fill(book,depth=d,side="BUY",quantity=400)
+    expected=audit_fee_sensitivity(fill,scenario=h["fee_scenario"]())
+    expected_stress=audit_capacity_stress(book,depth=d,side="BUY",cases=h["capacities"](),fees=h["fee_scenario"]())
+    assert expected.accepted and expected.monetary_notional==fill.execution_notional
+    assert expected_stress.accepted
+    with localcontext() as ctx:
+        ctx.prec=precision
+        assert audit_fee_sensitivity(fill,scenario=h["fee_scenario"]())==expected
+        assert audit_capacity_stress(book,depth=d,side="BUY",cases=h["capacities"](),fees=h["fee_scenario"]())==expected_stress
