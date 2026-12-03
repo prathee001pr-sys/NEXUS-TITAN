@@ -216,3 +216,29 @@ def test_mid_research_source_mutation_rejected(tmp_path,setup,monkeypatch,relati
     monkeypatch.setattr(intake,"inspect_stage61_fo_evidence",changed)
     with pytest.raises(ValueError,match="bytes changed"):
         intake.run_local_intake(root,directional_oos=True)
+
+
+def test_session_profile_can_reach_sample_floor_without_changing_threshold(tmp_path,setup):
+    root=setup(tmp_path,future_count=375)
+    path=root/"future/future.csv"
+    rows=path.read_text().splitlines()
+    # Bounded fabricated rising prices, no claim about actual market direction.
+    for i,row in enumerate(rows[1:]):
+        fields=row.split(",")
+        price=10000+5*i
+        fields[6:10]=[f"{price//100}.{price%100:02d}"]*4
+        rows[i+1]=",".join(fields)
+    path.write_text("\n".join(rows)+"\n")
+    manifest=root/"future.json"
+    obj=json.loads(manifest.read_text())
+    obj["declaration"]["expected_sha256"]=hashlib.sha256(path.read_bytes()).hexdigest()
+    _write(manifest,obj)
+    r=run_local_intake(root,directional_oos=True,oos_profile="session")
+    oos=r["directional_oos"]
+    assert oos["directional_predictions"]==232
+    assert oos["correct_directions"]==232
+    assert oos["sample_sufficient"] is True
+    assert oos["verdict"]=="EXPLORATORY_SAMPLE_ONLY"
+    assert oos["global_risk_veto_verified"] is False
+    assert r["real_market_backtest_verified"] is False
+    assert r["live_trading_authorized"] is False
