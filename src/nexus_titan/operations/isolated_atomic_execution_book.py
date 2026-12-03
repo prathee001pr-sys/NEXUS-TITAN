@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -381,7 +382,10 @@ class Stage55IsolatedSyntheticExecutionBook:
 
     def _check_fo_history(self, conn, orders):
         marker = conn.execute("SELECT scope_sha,boundary_sha FROM execution_fo_boundary WHERE singleton=1").fetchone()
-        proofs = dict(conn.execute("SELECT seq,permit_json FROM execution_fo_permits").fetchall())
+        proof_rows = conn.execute("SELECT seq,permit_json FROM execution_fo_permits LIMIT ?", (_MAX_EVENTS+1,)).fetchall()
+        if len(proof_rows) > _MAX_EVENTS:
+            raise Stage55SyntheticBookBlocked("Bounded synthetic risk journal capacity exceeded")
+        proofs = dict(proof_rows)
         boundary = self._fo_boundary
         if boundary is None:
             if marker is not None or proofs:
@@ -389,7 +393,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             return
         if marker != (self._scope, boundary.digest):
             raise Stage55SyntheticBookBlocked("Mandatory F&O boundary missing or changed")
-        rows = conn.execute("SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,fee_cents,fee_buffer_cents,previous_sha FROM execution_events WHERE kind!='CANCEL' ORDER BY seq").fetchall()
+        rows = conn.execute("SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,fee_cents,fee_buffer_cents,previous_sha FROM execution_events WHERE kind!='CANCEL' ORDER BY seq LIMIT ?", (_MAX_EVENTS+1,)).fetchall()
         if set(proofs) != {r[0] for r in rows}:
             raise Stage55SyntheticBookBlocked("Synthetic F&O risk journal coverage mismatch")
         try:
@@ -415,7 +419,7 @@ class Stage55IsolatedSyntheticExecutionBook:
         events = conn.execute(
             "SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,"
             "fee_cents,fee_buffer_cents,previous_sha,event_sha "
-            "FROM execution_events ORDER BY seq"
+            "FROM execution_events ORDER BY seq LIMIT ?", (_MAX_EVENTS+1,)
         ).fetchall()
         if len(events) > _MAX_EVENTS:
             raise Stage55SyntheticBookBlocked("Bounded synthetic journal capacity exceeded")
@@ -579,6 +583,17 @@ class Stage55IsolatedSyntheticExecutionBook:
                for debit in markets.values()):
             raise Stage55SyntheticBookBlocked("Selected F&O underlying committed-capital limit exceeded")
 
+    def _validated_clock_epoch(self) -> int:
+        """Accept ordinary numeric wall clocks, never coercible text or bool."""
+        try:
+            value = self._clock()
+            if (type(value) not in (int, float) or not 1 <= value <= 10**12
+                    or not math.isfinite(value)):
+                raise ValueError("Invalid clock value")
+            return int(value)
+        except Exception as exc:
+            raise Stage55SyntheticBookBlocked("Trusted synthetic clock unavailable") from exc
+
     def _write_event(self, conn, core: tuple, hashed: str) -> None:
         """Patchable test seam to simulate a crash before commit."""
         conn.execute("INSERT INTO execution_events VALUES (?,?,?,?,?,?,?,?,?,?,?)", (*core, hashed))
@@ -668,7 +683,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                 if rev >= _MAX_EVENTS:
                     raise Stage55SyntheticBookBlocked("Synthetic journal capacity reached")
                 if kind=='CLOSE':
-                    now=int(self._clock())
+                    now=self._validated_clock_epoch()
                     verify_close_authorization(self._fo_boundary,close_authorization,close_request,
                         scope=self._scope,revision=rev,tip=previous,risk_revision=risk_row[2],now_epoch=now)
                     position=validate_close_position(self._fo_boundary,close_request,
@@ -677,7 +692,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                         raise Stage55SyntheticBookBlocked('Close quote predates position fill')
                 elif self._fo_boundary is not None and kind != "CANCEL":
                     operation = SyntheticFOOperation(kind, op, oid, symbol, qty, price, fee, buffer)
-                    now = int(self._clock())
+                    now = self._validated_clock_epoch()
                     self._fo_boundary.verify(
                         risk_permit, operation, scope=self._scope, revision=rev,
                         tip=previous, risk_revision=risk_row[2], now_epoch=now,
@@ -843,7 +858,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked('Selected synthetic F&O account required for MTM')
         try:
             return value_positions(self._fo_boundary,self.snapshot_local_synthetic_portfolio(),quotes,
-                                   now_epoch=int(self._clock()))
+                                   now_epoch=self._validated_clock_epoch())
         except SyntheticFORiskBlocked as exc:
             raise Stage55SyntheticBookBlocked('Synthetic valuation denied: '+str(exc)) from exc
 
@@ -852,7 +867,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked('Selected F&O boundary required')
         snapshot=self.snapshot_local_synthetic_portfolio()
         try:
-            valuation=value_positions(self._fo_boundary,snapshot,quotes,now_epoch=int(self._clock()))
+            valuation=value_positions(self._fo_boundary,snapshot,quotes,now_epoch=self._validated_clock_epoch())
         except SyntheticFORiskBlocked as exc:
             raise Stage55SyntheticBookBlocked('Synthetic performance valuation denied: '+str(exc)) from exc
         return snapshot,valuation
