@@ -14,6 +14,8 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from nexus_titan.data.bounded_source import read_bounded_regular_file
+
 
 _KNOWN_DIRECT_SURFACES = {
     "src/nexus_titan/virtual/order_manager.py": {
@@ -69,7 +71,7 @@ def inspect_stage56_bypass_paths(repo_root: Path) -> Stage56BypassInventory:
     for name, classes in sorted(_KNOWN_DIRECT_SURFACES.items()):
         p = repo_root
         try:
-            if not repo_root.is_dir() or repo_root.is_symlink():
+            if not repo_root.is_dir() or any(p.is_symlink() for p in (repo_root,*repo_root.parents)):
                 raise ValueError("Candidate source root unverified")
             for part in Path(name).parts:
                 p = p / part
@@ -77,7 +79,7 @@ def inspect_stage56_bypass_paths(repo_root: Path) -> Stage56BypassInventory:
                     raise ValueError("Symlinked reviewed source path")
             if not p.is_file() or p.stat().st_size > 512_000:
                 raise ValueError("Missing or oversized reviewed source")
-            raw = p.read_bytes()
+            raw = read_bounded_regular_file(p,512_000)
             source = ast.parse(raw.decode("utf-8"), filename=name)
             checked += 1
             digest.update(name.encode("utf-8"))
@@ -90,16 +92,16 @@ def inspect_stage56_bypass_paths(repo_root: Path) -> Stage56BypassInventory:
                 if len(matching) != 1:
                     missing.append(name + ":" + cls + " unverified")
                     continue
-                found = {
+                found = [
                     node.name for node in matching[0].body
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                }
+                ]
                 for method in methods:
-                    if method not in found:
+                    if found.count(method) != 1:
                         missing.append(name + ":" + cls + "." + method + " unverified")
                     else:
                         paths.append(cls + "." + method)
-        except (OSError, ValueError, UnicodeError, SyntaxError):
+        except (OSError, ValueError, UnicodeError, SyntaxError, RecursionError):
             missing.append(name + ": unable to inspect")
     return Stage56BypassInventory(
         scope="STAGE56_SELECTED_SOURCE_AST_ONLY_NOT_GLOBAL_ENFORCEMENT",
