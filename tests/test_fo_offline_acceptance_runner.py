@@ -21,7 +21,7 @@ def fixture():
 
 def test_complete_fixed_case_set_required():
     tree,_=fixture()
-    assert runner.EXPECTED_CASES==31
+    assert runner.EXPECTED_CASES==68
     assert len(runner.validate_xml(ET.tostring(tree)))==64
 
 
