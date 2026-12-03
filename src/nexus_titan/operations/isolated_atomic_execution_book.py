@@ -903,7 +903,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                 ).fetchone()
                 if (risk is None or risk[0] != self._scope
                         or type(risk[1]) is not int or risk[1] not in (0, 1)
-                        or type(risk[2]) is not int or risk[2] < 0):
+                        or type(risk[2]) is not int or not 0 <= risk[2] <= 100000):
                     raise Stage55SyntheticBookBlocked("Snapshot local risk state invalid")
                 rows = []
                 total_held = 0
@@ -935,17 +935,19 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked("Local portfolio snapshot unavailable") from exc
 
     def inspect_local_synthetic_risk_state(self) -> Stage82LocalSyntheticRiskState:
-        """Read local same-DB stop flag; NOT authenticated owner/risk telemetry."""
+        """Read one coherent same-DB snapshot; NOT authenticated risk telemetry."""
         try:
             with self._conn() as conn:
+                conn.execute("BEGIN")
                 ledger = self._replay_checked(conn)
                 row = conn.execute(
                     "SELECT scope_sha, stopped, risk_revision FROM execution_local_risk WHERE singleton=1"
                 ).fetchone()
                 if (row is None or row[0] != self._scope
                         or type(row[1]) is not int or row[1] not in (0, 1)
-                        or type(row[2]) is not int or row[2] < 0):
+                        or type(row[2]) is not int or not 0 <= row[2] <= 100000):
                     raise Stage55SyntheticBookBlocked("Local synthetic risk state unavailable")
+                conn.commit()
                 return Stage82LocalSyntheticRiskState(
                     account_id=self.account_id, kill_switch_active=bool(row[1]),
                     risk_revision=row[2], book_revision=ledger[5],
@@ -1006,7 +1008,9 @@ class Stage55IsolatedSyntheticExecutionBook:
     def inspect(self) -> Stage55SyntheticStatus:
         try:
             with self._conn() as conn:
+                conn.execute("BEGIN")
                 orders, cash, held, notional, fees, rev, tip = self._replay_checked(conn)
+                conn.commit()
             counts = {state: sum(x["state"] == state for x in orders.values())
                       for state in ("PENDING_SYNTHETIC", "PARTIAL_SYNTHETIC",
                                     "FILLED_SYNTHETIC", "CANCELLED_SYNTHETIC")}
