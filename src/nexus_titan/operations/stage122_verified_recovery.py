@@ -52,9 +52,12 @@ def _validate_path(path: str | Path, *, source: bool) -> Path:
     return p
 
 
-def _open_readonly(p: Path) -> sqlite3.Connection:
+def _open_readonly(p: Path, *, sealed_snapshot: bool = False) -> sqlite3.Connection:
     # Explicit read-only mode: a bad path can never create a fresh empty DB.
     uri = 'file:' + quote(str(p.resolve()), safe='/') + '?mode=ro'
+    # Immutable mode is ONLY for sealed standalone snapshots, never the active WAL ledger.
+    if sealed_snapshot:
+        uri += '&immutable=1'
     return sqlite3.connect(uri, uri=True, timeout=5)
 
 
@@ -92,7 +95,11 @@ def snapshot_guardian_ledger(db_path: str | Path, backup_path: str | Path) -> Ve
             rows_before = _check_db(original)
             with closing(sqlite3.connect(tmp)) as target:
                 original.backup(target)
-        with closing(_open_readonly(tmp)) as test:
+                # SQLite backup can copy the WAL-mode header. Normalize the private
+                # destination before hashing/publication; do not alter the active source.
+                if target.execute('PRAGMA journal_mode=DELETE').fetchone() != ('delete',):
+                    raise sqlite3.DatabaseError('standalone snapshot journal normalization failed')
+        with closing(_open_readonly(tmp, sealed_snapshot=True)) as test:
             rows_after = _check_db(test)
         if rows_before != rows_after:
             raise sqlite3.DatabaseError('row count changed during backup')
@@ -117,10 +124,14 @@ def verify_guardian_backup(path: str | Path, expected_sha256: str) -> VerifiedRe
             raise PermissionError("backup checksum cannot be trusted with SQLite sidecars")
     if _sha256(p) != expected_sha256:
         raise PermissionError('backup checksum mismatch')
-    with closing(_open_readonly(p)) as db:
+    with closing(_open_readonly(p, sealed_snapshot=True)) as db:
         rows = _check_db(db)
     if _sha256(p) != expected_sha256:
         raise PermissionError('backup checksum changed during verification')
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar = Path(str(p) + suffix)
+        if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size):
+            raise PermissionError('backup checksum cannot be trusted with SQLite sidecars')
     return VerifiedResearchSnapshot(str(p), expected_sha256, rows)
 
 
@@ -140,7 +151,7 @@ def stage_guardian_restore(backup_path: str | Path, destination: str | Path,
             os.fsync(reader.fileno())
         if _sha256(tmp) != expected_sha256:
             raise PermissionError('staged recovery checksum mismatch')
-        with closing(_open_readonly(tmp)) as db:
+        with closing(_open_readonly(tmp, sealed_snapshot=True)) as db:
             rows = _check_db(db)
         _link_atomic(tmp,target)
         return VerifiedResearchSnapshot(str(target),expected_sha256,rows,
