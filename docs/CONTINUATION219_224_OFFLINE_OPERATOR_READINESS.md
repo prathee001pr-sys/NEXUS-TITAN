@@ -209,3 +209,16 @@ no global risk cutover, no deployed or trained-agent certification, no
 market performance or owner authentication. The selected F&O journal
 remains separate from ACE and legacy accounts. A stale 177-case receipt
 cannot pass. Exact-head CI required.
+
+## Combined candidate: 217-case data discovery and cooperative recovery acceptance
+
+Previous 203-case head dff3b52b1f8444fdb42473d8f42cb856edb2399c passed
+PR CI 47190062849 and Secret Scan. 14 additional mandatory cases cover
+structural CE/PE window discovery, absent depth/legs, exact time labels,
+bounded portable discovery, stopped-task callback gating, malformed
+returned output and persisted inbox integrity. The NSE official sample
+was located but download failed; no authentic new market rows verified.
+The runtime stop is cooperative, not a process kill or cross-process
+lease. No global execution cutover, licensed market evidence, strategy
+promotion, deployed agent verification or trading permission is claimed.
+Exact-head CI required; stale 203-case receipt rejected.

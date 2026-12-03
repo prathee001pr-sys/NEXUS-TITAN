@@ -164,3 +164,21 @@ def test_notebook_result_preserves_valid_sequence_stop(app,tmp_path):
             namespace["titan"]("verify","--root",str(output),"--evidence-sha256","0"*64)
     finally:
         namespace["titan_session"].cleanup()
+
+
+def test_portable_discovers_replay_windows(app,tmp_path):
+    args,_=raw_command(tmp_path)
+    def value(flag):
+        return args[args.index(flag)+1]
+    flags=[item for flag in ("--futures","--options","--master","--futures-map",
+                           "--options-map","--date","--underlying")
+           for item in (flag,value(flag))]
+    result=json.loads(invoke(app,"audit-pair",*flags,"--discover-windows","--window-limit","1"))
+    assert result["status"]=="DECLARED_WINDOW_INVENTORY_ONLY"
+    assert result["matching_two_minute_pair_windows"]==1
+    assert result["windows_returned"]==1
+    assert result["directional_cases_with_one_lot_displayed_depth"]==2
+    assert result["live_trading_authorized"] is False
+    assert result["broker_orders_transmitted"]==0
+    blocked=json.loads(invoke(app,"audit-pair",*flags,"--discover-windows","--window-limit","0",code=2))
+    assert blocked["status"]=="BLOCKED"

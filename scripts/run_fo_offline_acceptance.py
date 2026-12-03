@@ -146,6 +146,17 @@ GROUPS = (
     ("tests/test_agent_runtime_read_model.py", "test_missing_runtime_db_not_created", ()),
     ("tests/test_agent_runtime_read_model.py", "test_dashboard_opt_in_keeps_agent_and_trading_reports_separate", ()),
     ("tests/test_agent_runtime_read_model.py", "test_corrupt_task_metrics_fail_closed", ("status", "attempts", "duration")),
+    ("tests/test_fo_replay_window_inventory.py", "test_discovered_window_matches_existing_preparation", ()),
+    ("tests/test_fo_replay_window_inventory.py", "test_missing_companion_never_fabricated", ()),
+    ("tests/test_fo_replay_window_inventory.py", "test_zero_depth_not_reported_as_one_lot", ()),
+    ("tests/test_fo_replay_window_inventory.py", "test_nonminute_rows_are_not_rounded_to_minute", ()),
+    ("tests/test_fo_replay_window_inventory.py", "test_bounded_output_keeps_exact_window_count", ()),
+    ("tests/test_fo_replay_window_inventory.py", "test_invalid_output_limit_denied", ("bool", "zero", "oversize")),
+    ("tests/test_agent_runtime_recovery_boundary.py", "test_recovery_during_callback_prevents_next_adapter", ()),
+    ("tests/test_agent_runtime_recovery_boundary.py", "test_invalid_return_value_never_reinvokes_callback", ()),
+    ("tests/test_agent_runtime_recovery_boundary.py", "test_retry_safe_exception_can_still_retry", ()),
+    ("tests/test_agent_runtime_recovery_boundary.py", "test_corrupted_inbox_not_consumed", ("duplicate", "nonfinite")),
+    ("tests/test_fo_portable_runner.py", "test_portable_discovers_replay_windows", ()),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)

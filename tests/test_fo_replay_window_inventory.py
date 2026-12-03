@@ -67,7 +67,7 @@ def test_bounded_output_keeps_exact_window_count():
     assert result["windows"][0]["entry_at"]==a["plan"]["entry_at"]
 
 
-@pytest.mark.parametrize("limit",[True,0,501])
+@pytest.mark.parametrize("limit",[True,0,501],ids=("bool","zero","oversize"))
 def test_invalid_output_limit_denied(limit):
     with pytest.raises(VendorSampleBlocked):
         discover(inputs(),limit=limit)
