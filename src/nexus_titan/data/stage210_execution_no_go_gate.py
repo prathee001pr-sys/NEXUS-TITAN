@@ -7,6 +7,7 @@ execution, liquidity, safety for production, or live-trading authorization.
 from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
+from decimal import Decimal
 import json
 import re
 
@@ -67,7 +68,9 @@ def evaluate_execution_no_go_gate(*, snapshot: DepthSnapshot, depth: DepthSnapsh
         recalculated_depth = audit_depth_snapshot(snapshot, decision_at=depth.decision_at,
                                                   tick_size=tick_size, max_age_ms=max_age_ms,
                                                   max_spread_bps=max_spread_bps)
-        checks['Stage206 reproduces from input levels'] = depth == recalculated_depth
+        checks['Stage206 reproduces from input levels'] = (
+            depth == recalculated_depth and type(depth.bid_quantity) is int and type(depth.ask_quantity) is int
+            and all(type(v) is Decimal for v in (depth.best_bid, depth.best_ask, depth.spread_bps)))
     else:
         checks['Stage206 reproduces from input levels'] = False
     if checks['Stage206 reproduces from input levels']:
@@ -79,7 +82,9 @@ def evaluate_execution_no_go_gate(*, snapshot: DepthSnapshot, depth: DepthSnapsh
         checks['Stage207 fully filled causal simulation'] = (
             type(fill) is LiquidityFillReceipt and fill == recalculated_fill
             and fill.accepted is True and fill.fully_filled is True and not fill.blockers
-            and fill.live_trading_authorized is False)
+            and fill.live_trading_authorized is False
+            and all(type(v) is int for v in (fill.requested_quantity, fill.filled_quantity, fill.unfilled_quantity))
+            and all(type(v) is Decimal for v in (fill.average_price, fill.execution_notional, fill.adverse_slippage_bps)))
     else:
         checks['Stage207 fully filled causal simulation'] = False
     if checks['Stage207 fully filled causal simulation']:
@@ -89,7 +94,9 @@ def evaluate_execution_no_go_gate(*, snapshot: DepthSnapshot, depth: DepthSnapsh
             type(fees) is FeeSensitivityReceipt and fees == recalculated_fees
             and fees.accepted is True and not fees.blockers
             and fees.schedule_independently_verified is False
-            and fees.live_trading_authorized is False)
+            and fees.live_trading_authorized is False
+            and all(type(v) is Decimal for v in (fees.monetary_notional, fees.brokerage, fees.stt,
+                fees.exchange, fees.sebi, fees.gst, fees.stamp, fees.additional_price_friction, fees.total_assumed_cost)))
     else:
         checks['Stage208 explicit assumed fee schedule'] = False
     if checks['Stage208 explicit assumed fee schedule']:
@@ -99,7 +106,7 @@ def evaluate_execution_no_go_gate(*, snapshot: DepthSnapshot, depth: DepthSnapsh
                                                        tick_size=tick_size, max_age_ms=max_age_ms,
                                                        max_spread_bps=max_spread_bps)
         checks['Stage209 includes baseline scenario'] = (
-            isinstance(cases, tuple) and any(
+            type(cases) is tuple and 1 <= len(cases) <= 12 and any(
                 type(c) is CapacityCase and c.order_quantity == quantity
                 and c.participation_bps == participation_bps
                 and c.simulated_latency_ms == latency_ms
@@ -108,6 +115,7 @@ def evaluate_execution_no_go_gate(*, snapshot: DepthSnapshot, depth: DepthSnapsh
         checks['Stage209 all scenarios pass'] = (
             type(capacity) is CapacityStressReceipt and capacity == recalculated_capacity
             and capacity.accepted is True and not capacity.blockers
+            and type(capacity.scenario_count) is int and type(capacity.passed_count) is int
             and capacity.scenario_count >= 1 and capacity.scenario_count == capacity.passed_count
             and capacity.real_market_capacity_verified is False
             and capacity.live_trading_authorized is False)
