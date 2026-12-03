@@ -108,3 +108,40 @@ def test_recovery_never_activates_trade(tmp_path):
     staged=stage_guardian_restore(rec.path,tmp_path/'s.sqlite',rec.sha256)
     assert staged.live_trading_enabled is False
     assert staged.auto_restored is False
+
+
+def test_sealed_backup_repeated_verification_never_creates_sqlite_sidecars(tmp_path):
+    source=ledger(tmp_path)
+    with GuardianJobLedger(source) as active:
+        active.submit(job_id='second',kind='advisor_refresh',fingerprint=H)
+        snap=snapshot_guardian_ledger(source,tmp_path/'sealed.sqlite')
+        assert snap.rows==2
+    p=Path(snap.path)
+    before=p.read_bytes()
+    for _ in range(3):
+        assert verify_guardian_backup(p,snap.sha256)==snap
+        assert p.read_bytes()==before
+        assert not any(Path(str(p)+suffix).exists() for suffix in ('-wal','-shm','-journal'))
+    staged=stage_guardian_restore(p,tmp_path/'staged.sqlite',snap.sha256)
+    assert staged.rows==2 and staged.sha256==snap.sha256
+    assert Path(staged.path).read_bytes()==before
+    assert not any(Path(staged.path+suffix).exists() for suffix in ('-wal','-shm','-journal'))
+
+
+@pytest.mark.parametrize('suffix',['-wal','-shm','-journal'])
+def test_sealed_snapshot_rejects_nonempty_sidecars_without_deleting_them(tmp_path,suffix):
+    snap=snapshot_guardian_ledger(ledger(tmp_path),tmp_path/'sealed.sqlite')
+    sidecar=Path(snap.path+suffix)
+    sidecar.write_bytes(b'untrusted external state')
+    with pytest.raises(PermissionError,match='sidecars'):
+        verify_guardian_backup(snap.path,snap.sha256)
+    assert sidecar.read_bytes()==b'untrusted external state'
+
+
+def test_sealed_snapshot_rejects_dangling_sidecar_symlink(tmp_path):
+    snap=snapshot_guardian_ledger(ledger(tmp_path),tmp_path/'sealed.sqlite')
+    sidecar=Path(snap.path+'-wal')
+    sidecar.symlink_to(tmp_path/'missing')
+    with pytest.raises(PermissionError,match='sidecars'):
+        verify_guardian_backup(snap.path,snap.sha256)
+    assert sidecar.is_symlink()
