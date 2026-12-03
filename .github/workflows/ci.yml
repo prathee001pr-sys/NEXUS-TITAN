@@ -75,6 +75,13 @@ jobs:
         run: python scripts/run_stage84_batch_smoke.py
       - name: Stage85 whole-package dependency and calibration candidate audit
         run: python scripts/run_stage85_candidate_audit.py
+      - name: Clean wheel installation and bundled asset check
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/titan-wheel" .
+          python -m venv "$RUNNER_TEMP/titan-clean"
+          "$RUNNER_TEMP/titan-clean/bin/python" -m pip install --no-deps "$RUNNER_TEMP"/titan-wheel/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/titan-clean/bin/python" -c "from importlib.resources import files; from nexus_titan.core.master_integration import MasterTradingOrchestrator; from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine; root=files('nexus_titan.dashboard'); assert all(root.joinpath('static', name).is_file() for name in ('stage51.html','stage51.css','stage51.js','stage63.html','stage63.css','stage63.js')); print('Clean wheel imports and six local dashboard assets verified')"
       - name: Single-command offline operator acceptance smoke
         run: python scripts/run_titan_offline_readiness.py
       - name: Upload validation report
