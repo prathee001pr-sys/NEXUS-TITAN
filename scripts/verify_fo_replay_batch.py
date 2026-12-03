@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import timedelta, timezone
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 import hashlib
 import hmac
 import json
@@ -170,20 +171,49 @@ def _case_report(result,day,underlying,digest):
     }
 
 
-def _summary(cases):
-    closed=[c["closed_trade_net_pnl_paise"] for c in cases if c["status"]=="POSITION_CLOSED"]
+def _ratio(numerator, denominator):
+    if denominator == 0:
+        return None
+    with localcontext(Context(prec=40, rounding=ROUND_HALF_UP)):
+        return format(Decimal(numerator) / denominator, ".4f")
+
+
+def selected_case_statistics(cases):
+    """Descriptive results of the processed cases, using reconciled replay amounts."""
+    closed = [c["closed_trade_net_pnl_paise"] for c in cases if c["status"] == "POSITION_CLOSED"]
+    gains = sum(value for value in closed if value > 0)
+    losses = -sum(value for value in closed if value < 0)
+    requested = sum(c["entry_requested_units"] for c in cases)
+    filled = sum(c["entry_filled_units"] for c in cases)
     return {
-        "cases":len(cases),"closed_cases":len(closed),
-        "open_cases":sum(c["status"]=="OPEN_POSITION" for c in cases),
-        "no_entry_fill_cases":sum(c["status"]=="NO_ENTRY_FILL" for c in cases),
-        "positive_closed_cases":sum(x>0 for x in closed),
-        "negative_closed_cases":sum(x<0 for x in closed),
-        "breakeven_closed_cases":sum(x==0 for x in closed),
-        # Arithmetic sum of independent case economics only, never a balance.
-        "independent_closed_case_net_pnl_sum_paise":sum(closed) if closed else None,
-        "independent_case_estimated_fees_sum_paise":sum(c["estimated_fees_paise"] for c in cases),
-        "combined_capital_or_equity_paise":None,
-        "portfolio_return_pct":None,"portfolio_drawdown_pct":None,
+        "cases": len(cases),
+        "closed_cases": len(closed),
+        "open_cases": sum(c["status"] == "OPEN_POSITION" for c in cases),
+        "no_entry_fill_cases": sum(c["status"] == "NO_ENTRY_FILL" for c in cases),
+        "positive_closed_cases": sum(value > 0 for value in closed),
+        "negative_closed_cases": sum(value < 0 for value in closed),
+        "breakeven_closed_cases": sum(value == 0 for value in closed),
+        "winning_closed_net_pnl_paise": gains,
+        "losing_closed_net_pnl_abs_paise": losses,
+        "closed_case_net_pnl_sum_paise": sum(closed) if closed else None,
+        "closed_case_profit_factor": _ratio(gains, losses),
+        "mean_closed_case_net_pnl_paise": _ratio(sum(closed), len(closed)),
+        "estimated_fees_all_processed_cases_paise": sum(c["estimated_fees_paise"] for c in cases),
+        "entry_requested_units": requested,
+        "entry_filled_units": filled,
+        "entry_fill_pct": _ratio(filled * 100, requested),
+    }
+
+
+def _summary(cases):
+    stats = selected_case_statistics(cases)
+    return {
+        **stats,
+        "independent_closed_case_net_pnl_sum_paise": stats["closed_case_net_pnl_sum_paise"],
+        "independent_case_estimated_fees_sum_paise": stats["estimated_fees_all_processed_cases_paise"],
+        "combined_capital_or_equity_paise": None,
+        "portfolio_return_pct": None,
+        "portfolio_drawdown_pct": None,
     }
 
 

@@ -111,3 +111,24 @@ def test_unresolved_inventory_blocks_cash_carry(tmp_path):
     digest=policy(tmp_path,rows)
     with pytest.raises(ValueError,match="Unresolved inventory"):
         seq.verify_sequence(tmp_path,expected_policy_sha256=digest)
+
+
+def test_selected_scorecard_scores_processed_cases_only(tmp_path):
+    rows = cases(tmp_path)
+    result = seq.verify_sequence(tmp_path, expected_policy_sha256=policy(tmp_path, rows, consecutive_loss_stop=1))
+    stats = result["selected_case_statistics"]
+    assert stats["cases"] == stats["closed_cases"] == 1
+    assert stats["estimated_fees_all_processed_cases_paise"] == result["estimated_fees_paise"]
+    assert stats["closed_case_profit_factor"] == "0.0000"
+    assert stats["mean_closed_case_net_pnl_paise"] == f"{result['net_closed_pnl_paise']}.0000"
+    assert result["by_underlying"]["BANKNIFTY"]["cases"] == 0
+
+
+def test_no_fill_has_zero_fill_rate_and_undefined_closed_metrics(tmp_path):
+    rows = [case(tmp_path, "zero", "NIFTY", "2026-11-02", depth=0)]
+    result = seq.verify_sequence(tmp_path, expected_policy_sha256=policy(tmp_path, rows))
+    stats = result["by_underlying"]["NIFTY"]
+    assert stats["entry_fill_pct"] == "0.0000"
+    assert stats["no_entry_fill_cases"] == 1
+    assert stats["closed_case_profit_factor"] is stats["mean_closed_case_net_pnl_paise"] is None
+    assert result["by_underlying"]["BANKNIFTY"]["entry_fill_pct"] is None

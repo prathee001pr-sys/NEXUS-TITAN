@@ -8,6 +8,19 @@ backtest modules while integrating selected capabilities from the V6 Phase 6 ZIP
 
 For the latest continuation candidate, use the [offline operator readiness guide](docs/CONTINUATION219_224_OFFLINE_OPERATOR_READINESS.md). Run `python scripts/run_titan_offline_readiness.py` from the installed source checkout (add `--full` for the local full regression). This is synthetic/offline only; no broker or production permission is granted. Exact-head CI and operational acceptance remain required.
 
+A single file can run Indian F&O research on Python 3.11+ with the system time-zone database.
+Build the portable runner and a self-contained Kaggle/Jupyter notebook from this candidate:
+
+```sh
+python scripts/build_fo_runner.py --notebook dist/NEXUS_TITAN_FO.ipynb
+python dist/nexus_titan_fo.pyz demo
+```
+
+On Kaggle, import `NEXUS_TITAN_FO.ipynb` and choose **Run All**. The bundled fabricated
+NIFTY call starts with INR 10,000 and ends at INR 9,969.61 after INR 5.39 estimated fees.
+The notebook can run offline. The [F&O operator guide](docs/READY_V1_FO_LOCAL_INTAKE.md#portable-runner)
+covers private inputs, multi-session scorecards and command exit codes.
+
 Run one fabricated NIFTY options trade from local quotes and view the quantities, fees, net P&L and ending cash.
 
 ```sh

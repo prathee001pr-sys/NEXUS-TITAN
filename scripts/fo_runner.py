@@ -1,0 +1,83 @@
+"""Run NEXUS TITAN offline Indian F&O research from a checkout or zipapp."""
+from __future__ import annotations
+
+import argparse
+from decimal import Decimal
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+# The bundled scripts are the same entry points used from a source checkout.
+sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "scripts")]
+
+from scripts import prepare_fo_intake, run_fo_local_intake, verify_fo_cash_sequence
+from scripts import verify_fo_replay_batch, verify_prepared_fo_replay
+
+
+def _demo_report():
+    sample = Path("examples/fo_quote_replay")
+    if ROOT.is_dir():
+        return run_fo_local_intake.run_local_intake(ROOT / sample, quote_replay="replay.json")
+    with TemporaryDirectory(prefix="titan-fo-demo-") as tmp, ZipFile(ROOT) as archive:
+        directory = Path(tmp)
+        for name in verify_prepared_fo_replay.FILES:
+            target = directory / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read((sample / name).as_posix()))
+        return run_fo_local_intake.run_local_intake(directory, quote_replay="replay.json")
+
+
+def _rupees(paise):
+    return f"INR {Decimal(paise).scaleb(-2):,.2f}"
+
+
+def demo(argv):
+    parser = argparse.ArgumentParser(description="Replay the bundled fabricated NIFTY call.")
+    parser.add_argument("--json", action="store_true", help="print the full machine-readable evidence")
+    args = parser.parse_args(argv)
+    try:
+        report = _demo_report()
+    except (OSError, ValueError, KeyError, BadZipFile):
+        print(json.dumps({"status": "BLOCKED", "input_kind": "FABRICATED_DEMO",
+                          "broker_orders_transmitted": 0, "live_trading_authorized": False}))
+        return 2
+    if args.json:
+        print(json.dumps({"input_kind": "FABRICATED_DEMO", **report}, indent=2, allow_nan=False))
+    else:
+        quote = report["quote_replay"]
+        print(f"Fabricated NIFTY call | {quote['status']}")
+        print(f"Units bought / sold: {quote['entry']['filled_units']} / {quote['exit']['filled_units']}")
+        print(f"Starting cash: {_rupees(quote['starting_cash_paise'])}")
+        print(f"Estimated fees: {_rupees(quote['estimated_fees_paise'])}")
+        print(f"Closed P&L after fees: {_rupees(quote['closed_trade_net_pnl_paise'])}")
+        print(f"Ending cash: {_rupees(quote['ending_cash_paise'])}")
+        print(f"Broker orders transmitted: {report['broker_orders_transmitted']}")
+    return 0
+
+
+COMMANDS = {
+    "demo": (demo, "run the bundled fabricated NIFTY trade"),
+    "prepare": (prepare_fo_intake.main, "normalize a private futures/options CSV pair"),
+    "intake": (run_fo_local_intake.main, "inspect local futures and options or replay their quotes"),
+    "verify": (verify_prepared_fo_replay.main, "verify and replay one pinned prepared bundle"),
+    "batch": (verify_fo_replay_batch.main, "replay independent cases with separate starting balances"),
+    "sequence": (verify_fo_cash_sequence.main, "carry cash between flat cases and report results"),
+}
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        return demo([])
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use COMMAND --help for its inputs.")
+    parser.add_argument("command", choices=COMMANDS,
+                        help="; ".join(f"{name}: {info[1]}" for name, info in COMMANDS.items()))
+    args = parser.parse_args(argv[:1])
+    return COMMANDS[args.command][0](argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

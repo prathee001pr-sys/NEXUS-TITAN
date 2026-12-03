@@ -16,7 +16,9 @@ sys.path.insert(0,str(ROOT))
 sys.path.insert(0,str(ROOT/"src"))
 
 from nexus_titan.data.fo_manifest import read_manifest,require_fields
-from scripts.verify_fo_replay_batch import _checked_root,_digest,_load_plan,_case_report,_int
+from scripts.verify_fo_replay_batch import (
+    _checked_root, _digest, _load_plan, _case_report, _int, selected_case_statistics,
+)
 from scripts.verify_prepared_fo_replay import run_prepared_replay
 
 
@@ -114,6 +116,11 @@ def verify_sequence(root,*,expected_policy_sha256):
         "initial_cash_paise":initial,"ending_cash_paise":cash,
         "net_closed_pnl_paise":sum(closed),"estimated_fees_paise":sum(c["estimated_fees_paise"] for c in cases),
         "maximum_closed_cash_drawdown_bps":max_dd,
+        "selected_case_statistics": selected_case_statistics(cases),
+        "by_underlying": {
+            market: selected_case_statistics([case for case in cases if case["underlying"] == market])
+            for market in ("NIFTY", "BANKNIFTY")
+        },
         "intratrade_drawdown_pct":None,"profit_factor":None,
         "capital_carried_between_flat_cases":True,
         "inventory_carried_between_cases":False,

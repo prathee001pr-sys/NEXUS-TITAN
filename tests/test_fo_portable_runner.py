@@ -1,0 +1,104 @@
+"""Invoke the delivered zipapp with site packages disabled and outside the checkout."""
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+from zipfile import ZipFile
+
+import pytest
+
+from scripts.build_fo_runner import build
+from scripts.run_fo_local_intake import run_local_intake
+
+ROOT = Path(__file__).resolve().parents[1]
+raw_command = runpy.run_path(str(ROOT / "tests/test_private_fo_replay_cli.py"))["command"]
+policy = runpy.run_path(str(ROOT / "tests/test_fo_flat_cash_sequence.py"))["policy"]
+
+
+@pytest.fixture
+def app(tmp_path):
+    archive = tmp_path / "TITAN portable.pyz"
+    build(archive)
+    return archive
+
+
+def invoke(app, *args, code=0):
+    result = subprocess.run([sys.executable, "-I", "-S", str(app), *map(str, args)],
+                            cwd=app.parent, capture_output=True, text=True, timeout=30)
+    assert result.returncode == code, (result.stdout, result.stderr)
+    return result.stdout
+
+
+def test_reproducible_artifact_and_demo_parity(app, tmp_path):
+    other = tmp_path / "rebuilt.pyz"
+    assert build(other) == hashlib.sha256(app.read_bytes()).hexdigest()
+    assert app.read_bytes() == other.read_bytes()
+    with ZipFile(app) as archive:
+        samples = {name for name in archive.namelist() if not name.endswith(".py")}
+        assert samples == {
+            "examples/fo_quote_replay/" + name for name in
+            ("intake.json", "future.json", "options.json", "replay.json", "depth.json",
+             "future/future.csv", "options/chain_0.csv", "options/chain_1.csv")
+        }
+    direct = run_local_intake(ROOT / "examples/fo_quote_replay", quote_replay="replay.json")
+    assert json.loads(invoke(app, "demo", "--json")) == {"input_kind": "FABRICATED_DEMO", **direct}
+    assert "INR -30.39" in invoke(app, "demo")
+
+
+def test_private_workflow_from_raw_csv_to_reconciled_sequence(app, tmp_path):
+    args, output = raw_command(tmp_path)
+    prepared = json.loads(invoke(app, "prepare", *args[2:], "--verify-replay"))
+    evidence_sha = prepared["preparation_evidence_sha256"]
+    verified = json.loads(invoke(app, "verify", "--root", output, "--evidence-sha256", evidence_sha))
+    assert prepared["verified_replay"] == verified
+    intake = json.loads(invoke(app, "intake", "--root", output, "--quote-replay", "replay.json"))
+    assert intake["quote_replay"] == verified["quote_replay"]
+    rows = [dict(folder=output.name, evidence_sha256=evidence_sha, underlying="NIFTY", session_date="2026-11-02")]
+    policy_sha = policy(tmp_path, rows, consecutive_loss_stop=1)
+    manifest_sha = hashlib.sha256((tmp_path / "batch.json").read_bytes()).hexdigest()
+    batch = json.loads(invoke(app, "batch", "--root", tmp_path, "--manifest-sha256", manifest_sha))
+    sequence = json.loads(invoke(app, "sequence", "--root", tmp_path, "--policy-sha256", policy_sha, code=3))
+    assert sequence["status"] == "STOPPED_RESEARCH_LIMIT"
+    assert sequence["selected_case_statistics"]["closed_case_net_pnl_sum_paise"] == sequence["net_closed_pnl_paise"]
+    assert batch["by_underlying"]["NIFTY"]["mean_closed_case_net_pnl_paise"] == sequence["by_underlying"]["NIFTY"]["mean_closed_case_net_pnl_paise"]
+    assert sequence["by_underlying"]["BANKNIFTY"]["entry_fill_pct"] is None
+    assert sequence["broker_orders_transmitted"] == 0
+    bad = json.loads(invoke(app, "verify", "--root", output, "--evidence-sha256", "0" * 64, code=2))
+    assert bad["status"] == "BLOCKED"
+
+
+def test_private_input_failure_is_sanitized(app, tmp_path):
+    result = invoke(app, "intake", "--root", tmp_path / "private-file", code=2)
+    assert str(tmp_path) not in result
+    assert json.loads(result)["status"] == "BLOCKED"
+
+
+def test_embedded_notebook_executes_the_delivered_binary(app, tmp_path):
+    from scripts.build_fo_runner import write_notebook
+
+    notebook = tmp_path / "NEXUS_TITAN_FO.ipynb"
+    write_notebook(app, notebook)
+    document = json.loads(notebook.read_text(encoding="utf-8"))
+    assert document["nbformat"] == 4
+    statements = ["".join(cell["source"]) for cell in document["cells"] if cell["cell_type"] == "code"]
+    script = tmp_path / "run_notebook_cells.py"
+    script.write_text("\n\n".join(statements) + "\nprint(hashlib.sha256(runner.read_bytes()).hexdigest())\n")
+    result = subprocess.run([sys.executable, "-I", "-S", str(script)], cwd=tmp_path,
+                            text=True, capture_output=True, timeout=30, check=True)
+    assert "INR -30.39" in result.stdout
+    assert hashlib.sha256(app.read_bytes()).hexdigest() in result.stdout
+    assert invoke(app) == invoke(app, "demo")
+
+
+def test_portable_prepare_preserves_private_output_boundary(app, tmp_path):
+    args, output = raw_command(tmp_path)
+    checkout = tmp_path / "source"
+    (checkout / "scripts").mkdir(parents=True)
+    (checkout / "scripts/prepare_fo_intake.py").touch()
+    (checkout / "src/nexus_titan").mkdir(parents=True)
+    output = checkout / output.name
+    args[args.index("--output") + 1] = str(output)
+    reply = json.loads(invoke(app, "prepare", *args[2:], code=2))
+    assert reply["status"] == "BLOCKED" and not output.exists()
