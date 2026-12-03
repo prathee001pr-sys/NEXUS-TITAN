@@ -161,9 +161,10 @@ def inspect_stage76_fo_portfolio_risk(
     Maximum sum of *individual* stressed losses is deliberately conservative,
     but is NOT a measured joint-tail VaR or independently verified worst case.
     """
-    if not isinstance(policy, Stage76FOResearchPolicy) or not isinstance(telemetry, Stage76UntrustedRiskTelemetry):
+    if type(policy) is not Stage76FOResearchPolicy or type(telemetry) is not Stage76UntrustedRiskTelemetry:
         raise Stage76RiskBlocked("Typed research policy and risk telemetry required")
-    if not isinstance(packets, tuple) or not packets or len(packets) > policy.max_research_ideas:
+    policy.__post_init__()
+    if type(packets) is not tuple or not packets or len(packets) > policy.max_research_ideas:
         raise Stage76RiskBlocked("Nonempty bounded research packet tuple required")
     account = _id(telemetry.account_id, "Risk telemetry account")
     limits = (telemetry.daily_realized_loss_bps, telemetry.drawdown_bps,
@@ -178,14 +179,16 @@ def inspect_stage76_fo_portfolio_risk(
     rows: list[tuple[str, int, int]] = []
     local_stage75_pass = True
     for packet in packets:
-        if not isinstance(packet, Stage75FOShadowReadinessPacket):
+        if type(packet) is not Stage75FOShadowReadinessPacket:
             raise Stage76RiskBlocked("Stage75 readiness packet type required")
         if _id(packet.account_id, "Stage75 account") != account:
             raise Stage76RiskBlocked("Cross-account funding cannot be aggregated")
-        if packet.underlying not in _MARKETS or packet.selected_option_type not in ("CE", "PE"):
+        if (type(packet.underlying) is not str or type(packet.selected_option_type) is not str
+                or packet.underlying not in _MARKETS or packet.selected_option_type not in ("CE", "PE")):
             raise Stage76RiskBlocked("Only NIFTY/BANKNIFTY long CE/PE research supported")
         if (not isinstance(packet.option_symbol, str) or not packet.option_symbol
-                or len(packet.option_symbol) > 64
+                or len(packet.option_symbol) > 64 or not packet.option_symbol.isprintable()
+                or packet.option_symbol.strip() != packet.option_symbol
                 or type(packet.selected_strike) not in (float, int)
                 or not 0 < packet.selected_strike <= 10**9):
             raise Stage76RiskBlocked("Invalid contract symbol or strike")
@@ -201,6 +204,8 @@ def inspect_stage76_fo_portfolio_risk(
         debit = _amount(packet.long_option_entry_debit_cents, "Stage75 debit", positive=True)
         loss = _amount(packet.maximum_hypothetical_scenario_loss_cents, "Stage75 stress loss")
         if (debit > cap or loss > debit
+                or type(packet.option_debit_allocation_bps_rounded_up) is not int
+                or type(packet.maximum_scenario_loss_bps_rounded_up) is not int
                 or packet.option_debit_allocation_bps_rounded_up != _bps(debit, cap)
                 or packet.maximum_scenario_loss_bps_rounded_up != _bps(loss, cap)):
             raise Stage76RiskBlocked("Stage75 virtual capital and loss arithmetic mismatch")
@@ -222,10 +227,15 @@ def inspect_stage76_fo_portfolio_risk(
                       "stage73_review_sha256", "stage74_scenarios_sha256"):
             _sha(getattr(packet, field), field)
         digest = _sha(packet.research_packet_sha256, "Stage75 packet digest")
-        if (not isinstance(packet.checks, tuple)
-                or not isinstance(packet.blockers, tuple)
+        if digest in digests:
+            raise Stage76RiskBlocked("Duplicate Stage75 packet digest")
+        if (type(packet.checks) is not tuple
+                or type(packet.blockers) is not tuple or len(packet.blockers) > 64
+                or any(type(b) is not str or not 1 <= len(b) <= 512 for b in packet.blockers)
                 or not set(_REQUIRED_STAGE75_BLOCKERS).issubset(packet.blockers)
-                or set(c.name for c in packet.checks if isinstance(c, Stage75ReadinessCheck))
+                or any(type(c) is not Stage75ReadinessCheck or type(c.name) is not str
+                       or type(c.status) is not str for c in packet.checks)
+                or set(c.name for c in packet.checks)
                    != set(_REQUIRED_STAGE75_CHECKS)
                 or len(packet.checks) != len(_REQUIRED_STAGE75_CHECKS)):
             raise Stage76RiskBlocked("Stage75 mandatory external blockers missing")
