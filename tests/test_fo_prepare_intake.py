@@ -119,3 +119,51 @@ def test_wide_spread_rejected_by_existing_intake(tmp_path):
         target.write_bytes(payload)
     with pytest.raises(OptionChainIngestionError,match="spread"):
         run_local_intake(tmp_path)
+
+
+@pytest.mark.parametrize("market,kind",[
+    ("NIFTY","CE"),("NIFTY","PE"),("BANKNIFTY","CE"),("BANKNIFTY","PE"),
+])
+def test_prepared_source_to_replay_reconciliation(tmp_path,market,kind):
+    from scripts.run_fo_local_intake import run_local_intake
+    a=inputs()
+    a["underlying"]=market
+    a["master"]=a["master"].replace(b"NIFTY",market.encode())
+    a["options"]=a["options"].replace(b"NIFTY",market.encode()).replace(b",100,200\n",b",500,500\n")
+    if kind=="PE":
+        a["plan"]["option_symbol"]="PUT"
+    files=prepare_fo_intake(**a)
+    for name,payload in files.items():
+        target=tmp_path/name
+        target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_bytes(payload)
+    report=run_local_intake(tmp_path,quote_replay="replay.json")["quote_replay"]
+    assert (report["underlying"],report["option_type"])==(market,kind)
+    assert report["status"]=="POSITION_CLOSED"
+    assert report["entry"]["filled_units"]==report["exit"]["filled_units"]==50
+    assert report["remaining_units"]==report["remaining_cost_basis_paise"]==0
+    assert report["ending_cash_paise"]-report["starting_cash_paise"]==report["closed_trade_net_pnl_paise"]
+    assert report["realized_net_pnl_paise"]==report["exit"]["notional_paise"]-report["entry"]["notional_paise"]-report["estimated_fees_paise"]
+    assert report["market_depth_authenticated"] is report["actual_fills_verified"] is False
+    assert report["live_trading_authorized"] is report["paper_order_authorized"] is False
+    assert report["broker_orders_transmitted"]==0
+    assert all((tmp_path/name).read_bytes()==payload for name,payload in files.items())
+
+
+@pytest.mark.parametrize("entry_depth,exit_depth,status,remaining",[
+    (0,500,"NO_ENTRY_FILL",0),(500,0,"OPEN_POSITION",50),
+])
+def test_prepared_replay_respects_source_depth(tmp_path,entry_depth,exit_depth,status,remaining):
+    from scripts.run_fo_local_intake import run_local_intake
+    a=inputs()
+    a["options"]=b"".join(
+        line.replace(b",100,200\n",f",{500 if b'09:16' in line else exit_depth},{entry_depth if b'09:16' in line else 500}\n".encode())
+        for line in a["options"].splitlines(keepends=True))
+    for name,payload in prepare_fo_intake(**a).items():
+        target=tmp_path/name
+        target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_bytes(payload)
+    report=run_local_intake(tmp_path,quote_replay="replay.json")["quote_replay"]
+    assert report["status"]==status and report["remaining_units"]==remaining
+    assert report["ending_cash_paise"]+report["remaining_cost_basis_paise"]==report["starting_cash_paise"]+(report["realized_net_pnl_paise"] or 0)
+    assert report["broker_orders_transmitted"]==0
