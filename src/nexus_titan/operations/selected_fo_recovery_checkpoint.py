@@ -86,57 +86,67 @@ def _report(state,digest,size,*,status):
     }
 
 
-def export_checkpoint(book,output:Path):
-    """Create one exclusive private directory and return its retained digest.
+def _capture_checkpoint(book):
+    """Return verified SQLite bytes and the original coherent state."""
+    with tempfile.TemporaryDirectory(prefix="titan-fo-recovery-") as tmp:
+        path=Path(tmp)/"checkpoint.sqlite"
+        deadline=time.monotonic()+15
+        def progress(status,remaining,total):
+            if time.monotonic()>deadline or total<0 or total*page>MAX_BACKUP_BYTES:
+                raise Stage55SyntheticBookBlocked("Recovery checkpoint budget exceeded")
+        with book._conn() as source:
+            source.execute("BEGIN")
+            original=_state(book,source)
+            page=source.execute("PRAGMA page_size").fetchone()[0]
+            with closing(sqlite3.connect(path,timeout=5,isolation_level=None)) as dest:
+                source.backup(dest,pages=64,progress=progress,sleep=0.01)
+                dest.execute("PRAGMA journal_mode=DELETE")
+            source.commit()
+        copied=_read_copy(book,path)
+        if copied!=original:
+            raise Stage55SyntheticBookBlocked("Recovery checkpoint state mismatch")
+        return read_bounded_regular_file(path,MAX_BACKUP_BYTES),copied
 
-    SQLite backup includes committed WAL state; copy is verified against the
-    same read transaction before publication. No automatic restoration.
-    """
-    _book(book)
+
+def _output_path(output):
     if (not isinstance(output,Path) or output.exists() or output.is_symlink()
             or any(p.is_symlink() for p in output.parents)
             or not output.parent.is_dir()):
         raise Stage55SyntheticBookBlocked("New nonlinked private checkpoint directory required")
+
+
+def _publish_checkpoint(output,name,raw):
+    _output_path(output)
+    output.mkdir(mode=0o700)
+    target=output/name
+    created=False
     try:
-        with tempfile.TemporaryDirectory(prefix="titan-fo-recovery-") as tmp:
-            path=Path(tmp)/"checkpoint.sqlite"
-            deadline=time.monotonic()+15
-            def progress(status,remaining,total):
-                if time.monotonic()>deadline or total<0 or total*page>MAX_BACKUP_BYTES:
-                    raise Stage55SyntheticBookBlocked("Recovery checkpoint budget exceeded")
-            with book._conn() as source:
-                source.execute("BEGIN")
-                original=_state(book,source)
-                page=source.execute("PRAGMA page_size").fetchone()[0]
-                with closing(sqlite3.connect(path,timeout=5,isolation_level=None)) as dest:
-                    source.backup(dest,pages=64,progress=progress,sleep=0.01)
-                    dest.execute("PRAGMA journal_mode=DELETE")
-                source.commit()
-            copied=_read_copy(book,path)
-            if copied!=original:
-                raise Stage55SyntheticBookBlocked("Recovery checkpoint state mismatch")
-            raw=read_bounded_regular_file(path,MAX_BACKUP_BYTES)
-            digest=hashlib.sha256(raw).hexdigest()
-            output.mkdir(mode=0o700)
-            target=output/"checkpoint.sqlite"
-            created=False
-            try:
-                fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-                created=True
-                with os.fdopen(fd,"wb") as out:
-                    if out.write(raw)!=len(raw):
-                        raise OSError("Short checkpoint write")
-                    out.flush()
-                    os.fsync(out.fileno())
-            except (OSError,ValueError):
-                if created:
-                    target.unlink(missing_ok=True)
-                try:
-                    output.rmdir()
-                except OSError:
-                    pass
-                raise
-            return _report(copied,digest,len(raw),status="PRIVATE_CHECKPOINT_CREATED")
+        fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        created=True
+        with os.fdopen(fd,"wb") as out:
+            if out.write(raw)!=len(raw):
+                raise OSError("Short checkpoint write")
+            out.flush()
+            os.fsync(out.fileno())
+    except (OSError,ValueError):
+        if created:
+            target.unlink(missing_ok=True)
+        try:
+            output.rmdir()
+        except OSError:
+            pass
+        raise
+
+
+def export_checkpoint(book,output:Path):
+    """Create one exclusive private directory and return its retained digest."""
+    _book(book)
+    _output_path(output)
+    try:
+        raw,copied=_capture_checkpoint(book)
+        digest=hashlib.sha256(raw).hexdigest()
+        _publish_checkpoint(output,"checkpoint.sqlite",raw)
+        return _report(copied,digest,len(raw),status="PRIVATE_CHECKPOINT_CREATED")
     except (OSError,sqlite3.Error,ValueError,TypeError,OverflowError) as exc:
         if isinstance(exc,Stage55SyntheticBookBlocked):
             raise
