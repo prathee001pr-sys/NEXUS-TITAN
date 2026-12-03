@@ -14,7 +14,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
     "scripts": ("fo_runner", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
-                "screen_fo_vendor_rows",
+                "screen_fo_vendor_rows", "compare_fo_reference",
                 "run_fo_local_intake", "run_stage26_fo_bundle_preflight", "run_stage44_historical_fo_catalog",
                 "verify_prepared_fo_replay", "verify_fo_replay_batch", "verify_fo_cash_sequence"),
     "src/nexus_titan": ("__init__",),
@@ -105,7 +105,7 @@ def write_notebook(app: Path, output: Path):
              "\n",
              "def titan(*args):\n",
              "    code, output = titan_result(*args)\n",
-             "    if code != 0 and not (args and args[0] == 'sequence' and code == 3):\n",
+             "    if code != 0 and not (args and args[0] in ('sequence', 'compare-reference') and code == 3):\n",
              "        raise RuntimeError('Offline command blocked; use titan_result for its status')\n",
              "    return output\n",
              "\n",
