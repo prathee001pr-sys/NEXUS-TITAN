@@ -36,7 +36,7 @@ def _sha256(path: Path) -> str:
 
 def _validate_path(path: str | Path, *, source: bool) -> Path:
     p = Path(path)
-    if p.is_symlink():
+    if any(part.is_symlink() for part in (p, *p.parents)):
         raise PermissionError('symlink source or target not accepted')
     if source and not p.is_file():
         raise FileNotFoundError('research ledger missing')
@@ -44,6 +44,11 @@ def _validate_path(path: str | Path, *, source: bool) -> Path:
         raise FileExistsError('restore/backup never overwrites an existing file')
     if not p.parent.is_dir() or p.parent.is_symlink():
         raise FileNotFoundError('destination parent not accessible')
+    if not source:
+        for suffix in ('-wal', '-shm', '-journal'):
+            sidecar = Path(str(p) + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                raise PermissionError('destination SQLite sidecar already exists')
     return p
 
 
@@ -64,6 +69,7 @@ def _check_db(con: sqlite3.Connection) -> int:
 
 
 def _link_atomic(temp: Path, target: Path) -> None:
+    _validate_path(target, source=False)
     os.link(temp, target)  # atomic and fails if destination already exists
     dirfd = os.open(target.parent, os.O_RDONLY)
     try:
@@ -101,14 +107,20 @@ def snapshot_guardian_ledger(db_path: str | Path, backup_path: str | Path) -> Ve
 
 def verify_guardian_backup(path: str | Path, expected_sha256: str) -> VerifiedResearchSnapshot:
     p = _validate_path(path, source=True)
-    if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in '0123456789abcdef' for c in expected_sha256):
+    if type(expected_sha256) is not str or len(expected_sha256) != 64 or any(c not in '0123456789abcdef' for c in expected_sha256):
         raise ValueError('expected lowercase SHA256 required')
-    if Path(str(p) + "-wal").exists() and Path(str(p) + "-wal").stat().st_size:
-        raise PermissionError("backup checksum cannot be trusted with uncheckpointed WAL")
+    if p.stat().st_nlink != 1:
+        raise PermissionError("backup must have a single filesystem link")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(p) + suffix)
+        if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size):
+            raise PermissionError("backup checksum cannot be trusted with SQLite sidecars")
     if _sha256(p) != expected_sha256:
         raise PermissionError('backup checksum mismatch')
     with closing(_open_readonly(p)) as db:
         rows = _check_db(db)
+    if _sha256(p) != expected_sha256:
+        raise PermissionError('backup checksum changed during verification')
     return VerifiedResearchSnapshot(str(p), expected_sha256, rows)
 
 
