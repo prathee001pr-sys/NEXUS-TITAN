@@ -44,12 +44,15 @@ def _safe(root,name):
     return path
 
 
-def run_prepared_replay(root,*,expected_evidence_sha256):
+def run_prepared_replay(root,*,expected_evidence_sha256,research_cash_paise=None):
     """Pin the evidence and all eight inputs; execute only the private copy.
 
     Expected evidence digest must come from a separately retained preparation
     record. Local matching hashes do not authenticate exchange or vendor.
     """
+    if research_cash_paise is not None and (type(research_cash_paise) is not int
+            or not 1<=research_cash_paise<=10**15):
+        raise ValueError("Bounded research cash override required")
     if not _digest(expected_evidence_sha256):
         raise ValueError("Explicit evidence SHA-256 required")
     root=Path(root)
@@ -81,6 +84,21 @@ def run_prepared_replay(root,*,expected_evidence_sha256):
             target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
             with target.open("xb") as f:
                 f.write(payload)
+        derived=None
+        if research_cash_paise is not None:
+            # Original pinned bytes verified above; derive only a local research
+            # cash input. Never replace the source plan or its evidence digest.
+            plan,original_sha=read_manifest(isolated/"replay.json")
+            original=plan.get("starting_cash_paise")
+            if type(original) is not int or not 1<=original<=10**15:
+                raise ValueError("Invalid original research cash")
+            plan["starting_cash_paise"]=research_cash_paise
+            payload=(json.dumps(plan,sort_keys=True,indent=2,allow_nan=False)+"\n").encode()
+            (isolated/"replay.json").write_bytes(payload)
+            derived={"original_plan_sha256":original_sha,
+                     "derived_plan_sha256":hashlib.sha256(payload).hexdigest(),
+                     "original_starting_cash_paise":original,
+                     "derived_starting_cash_paise":research_cash_paise}
         report=run_local_intake(isolated,quote_replay="replay.json")
         replay=report.get("quote_replay")
         if (report.get("status")!="STRUCTURAL_QA_PASSED_ONLY" or type(replay) is not dict
@@ -91,7 +109,11 @@ def run_prepared_replay(root,*,expected_evidence_sha256):
                 or type(replay.get("broker_orders_transmitted")) is not int
                 or replay["broker_orders_transmitted"]!=0):
             raise ValueError("Replay scope mismatch")
+        if derived is not None and (replay.get("plan_sha256")!=derived["derived_plan_sha256"]
+                or replay.get("starting_cash_paise")!=research_cash_paise):
+            raise ValueError("Derived research plan mismatch")
         return {
+            **({"derived_research_cash":derived} if derived is not None else {}),
             "schema":"titan.fo.prepared-replay-verification.v1",
             "status":"OFFLINE_RESEARCH_REPLAY_ONLY",
             "preparation_evidence_sha256":digest,
