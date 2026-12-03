@@ -1,0 +1,87 @@
+"""Read-only selected F&O account projection for the existing dashboard.
+
+No new accounts, marks, orders, risk permits or network interfaces are created.
+The selected synthetic journal is deliberately separate from the legacy account.
+"""
+from __future__ import annotations
+
+from nexus_titan.operations.isolated_atomic_execution_book import (
+    Stage55IsolatedSyntheticExecutionBook, Stage83LocalSyntheticLedgerSnapshot,
+)
+from nexus_titan.operations.stage96_accounting_review import reconcile_fo_snapshot
+
+
+def _base(status):
+    return {
+        "schema":"titan.dashboard.selected-fo.v1",
+        "status":status,"market":"INDIAN_FO","currency":"INR",
+        "source":"SELECTED_SYNTHETIC_SQLITE_ONLY",
+        "journal_revision":None,"account":None,"risk":None,
+        "combined_legacy_account_cash_cents":None,
+        "global_capital_authority_verified":False,
+        "global_risk_veto_verified":False,
+        "real_market_data_verified":False,
+        "paper_order_actions_enabled":False,
+        "live_trading_enabled":False,
+        "broker_connected":False,"broker_orders_transmitted":0,
+        "production_ready":False,
+    }
+
+
+class SelectedFOReadModel:
+    """Expose only whitelisted aggregates from one replay-checked snapshot."""
+
+    def __init__(self,book):
+        if (type(book) is not Stage55IsolatedSyntheticExecutionBook
+                or book.selected_fo_boundary_sha256 is None):
+            raise ValueError("Explicit selected signed synthetic F&O account required")
+        self._book=book
+
+    def snapshot(self):
+        try:
+            s=self._book.snapshot_local_synthetic_portfolio()
+            if (type(s) is not Stage83LocalSyntheticLedgerSnapshot
+                    or s.local_integrity_verified is not True
+                    or any(getattr(s,k) is not False for k in (
+                        "cross_ledger_authority_verified","real_market_data_authenticated",
+                        "paper_order_authorized","live_trading_enabled"))
+                    or type(s.broker_orders_transmitted) is not int
+                    or s.broker_orders_transmitted!=0
+                    or type(s.kill_switch_active) is not bool
+                    or any(type(v) is not int or not 0<=v<=10**18 for v in (
+                        s.cash_cents,s.reserved_cents,s.available_cents,
+                        s.gross_entry_commitment_cents,s.risk_revision))
+                    or s.available_cents+s.reserved_cents!=s.cash_cents
+                    or sum(o.open_hold_cents for o in s.orders)!=s.reserved_cents
+                    or s.gross_entry_commitment_cents!=(
+                        s.paid_notional_cents+s.entry_fees_cents+s.reserved_cents)):
+                raise ValueError("Selected account scope or reservation mismatch")
+            review=reconcile_fo_snapshot(s)
+            result=_base("LOCAL_SYNTHETIC_STOPPED" if s.kill_switch_active else
+                         "LOCAL_SYNTHETIC_REVIEW_ONLY")
+            result["journal_revision"]=review.journal_revision
+            result["account"]={
+                "initial_cents":review.initial_cents,
+                "cash_cents":review.cash_cents,
+                "reserved_cents":s.reserved_cents,
+                "available_cents":s.available_cents,
+                "gross_entry_commitment_cents":s.gross_entry_commitment_cents,
+                "remaining_cost_basis_cents":review.remaining_cost_basis_cents,
+                "realized_net_pnl_cents":review.realized_net_pnl_cents,
+                "paid_fees_cents":review.total_paid_execution_fees_cents,
+                "open_positions":review.position_count,
+                "closed_positions":review.closed_position_count,
+                "synthetic_equity_cents":review.synthetic_equity_cents,
+                "unrealized_net_pnl_cents":review.unrealized_net_pnl_cents,
+            }
+            result["risk"]={"kill_switch_active":s.kill_switch_active,
+                            "risk_revision":s.risk_revision,
+                            "local_journal_integrity_verified":True}
+            return result
+        except Exception:
+            # Do not return stale balances, raw exception, paths or order IDs.
+            return _base("BLOCKED_LOCAL_EVIDENCE")
+
+
+def unattached_selected_fo():
+    return _base("NOT_ATTACHED")
