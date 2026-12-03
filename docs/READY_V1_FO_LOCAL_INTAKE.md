@@ -124,3 +124,47 @@ scorecard; missing option-execution linkage remains explicit. The original
 CSV files and manifests are rehashed after the downstream checks. This
 does not authenticate the provider or protect against every concurrent
 filesystem attack. No execution permit is issued.
+
+
+## Replay one long option against quoted depth
+
+Run the bundled, fabricated NIFTY call example from the repository root.
+
+```sh
+python scripts/run_fo_local_intake.py --root examples/fo_quote_replay --quote-replay replay.json
+```
+
+The example buys 50 units at ₹5.50 and sells 50 at ₹5.00. Its deliberately fabricated rates produce ₹5.39 in fees and a ₹30.39 simulated loss. Starting cash of ₹10,000 ends at ₹9,969.61. The example is also an editable template for a private input folder. Both CE and PE on NIFTY and BANKNIFTY follow the same command. The starting cash, lot size, fees and expiry in the example apply only to the fixture.
+
+Keep the regular intake manifest and add two files. Their names in the example are `replay.json` and `depth.json`.
+
+| File | Inputs used by the replay |
+| --- | --- |
+| Replay plan | Option dataset ID, strike, CE or PE, lots, initial cash in integer paise, and two distinct snapshot times in the same trading session. Set the depth filename and the SHA-256 digest of its exact bytes. |
+| Cost schedule inside the plan | Version, source reference, inclusive validity dates, brokerage rate and cap, GST, SEBI per crore, sell-side options STT, exchange rate and buy-side stamp duty. Percentage fields use percentage points. Supply the rates for the session. |
+| Depth file | Identify the same dataset, underlying, symbol, expiry, strike and option type. Supply an explicit source declaration and two ordered rows, entry then exit. Each row binds the source snapshot digest, exact quote timestamp, bid and ask prices and both displayed quantities in units. |
+
+The replay joins each row to the inspected option CSV and completed futures bar. Entry uses a single buy attempt. The exit can sell up to the quantity acquired. The simulator applies its participation limit, tick rounding, impact and latency model. A partial exit retains unallocated entry cost, including fees, with the open inventory. Both attempts use the supplied effective-dated fees. Source files and manifests are rechecked before the command returns.
+
+Read `quote_replay.status` along with the cash and inventory fields.
+
+| Status | Interpretation |
+| --- | --- |
+| `NO_ENTRY_FILL` | Entry filled zero units. The exit and net P&L are null. |
+| `OPEN_POSITION` | Units remain. Realized P&L covers units actually sold. Remaining cost basis accompanies the open units. |
+| `POSITION_CLOSED` | The exit closed every purchased unit. Closed-trade net P&L equals ending cash minus starting cash. |
+
+All monetary receipt fields ending in `_paise` use integer paise. Prices already include simulated spread and impact. Execution shortfall is reported separately for inspection. The fee schedule and depth source are operator declarations. A preselected pair measures one scenario. Licensed data acceptance, account risk controls, broker-note reconciliation and strategy evaluation each require separate evidence.
+
+An invalid replay exits with status 2. The JSON includes a reason code when the failure occurs in the replay. `REPLAY_INPUT_FILES` and `REPLAY_DEPTH_DIGEST` identify file or checksum failures. `REPLAY_QUOTE_TIME_OR_HASH` and `REPLAY_DEPTH_PRICE_LEVEL` identify a mismatch with an inspected quote. `REPLAY_COST_SCHEDULE` covers invalid rates or dates, and `REPLAY_ACCOUNT_RECONCILIATION` includes insufficient simulated cash.
+
+### Public workbook checked on 3 December 2026
+
+The published Bhav workbook at commit `562dc214` had SHA-256 `0598e0d5555be999af8b91ce9a4b117be4522c686355a0c492113712778b0b90`. A read-only scan constructed a TITAN `OHLCVCandle` for every nonempty data row, using Asia/Kolkata for the spot date and time. The duplicate key was instrument plus timestamp, including expiry, strike and CE/PE for options. [Source workbook](https://github.com/rajmaurya0904/bhav/blob/562dc214416fd974eb41082b05e131c523e49023/sample_data/nifty_1y_1min.xlsx)
+
+| Sheet | First and last observed date | Observed dates | Rows passing OHLCV checks | Duplicate keys |
+| --- | --- | ---: | ---: | ---: |
+| NIFTY spot | 2025-07-03 to 2026-07-02 | 244 | 91,185 / 91,185 | 0 |
+| NIFTY option candles | 2025-07-03 to 2026-06-30 | 242 | 243,495 / 243,495 | 0 |
+
+These checks cover row shape, prices, volume and duplicate keys. The workbook contains two sheets. Its options columns include volume and open interest. The replay additionally needs contract-specific futures and timestamped bid/ask prices and displayed sizes, which this workbook lacks. Minute-grid coverage, official source identity, historical fees and usage rights remain unverified.

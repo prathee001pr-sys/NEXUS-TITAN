@@ -14,15 +14,14 @@ spec.loader.exec_module(runner)
 def fixture():
     tree=ET.Element("testsuites")
     suite=ET.SubElement(tree,"testsuite",tests=str(runner.EXPECTED_CASES),errors="0",failures="0",skipped="0")
-    for path,name,n in runner.GROUPS:
-        for i in range(n):
-            ET.SubElement(suite,"testcase",classname=Path(path).stem,name=f"{name}[{i}]" if n>1 else name)
+    for classname, name in sorted(runner.EXPECTED_IDENTITIES):
+        ET.SubElement(suite, "testcase", classname=classname, name=name)
     return tree,suite
 
 
 def test_complete_fixed_case_set_required():
     tree,_=fixture()
-    assert runner.EXPECTED_CASES==20
+    assert runner.EXPECTED_CASES==31
     assert len(runner.validate_xml(ET.tostring(tree)))==64
 
 
@@ -34,7 +33,7 @@ def test_suite_failures_or_incomplete_count_block(field):
         runner.validate_xml(ET.tostring(tree))
 
 
-@pytest.mark.parametrize("mutation",["duplicate","missing","wrong-group","failure"])
+@pytest.mark.parametrize("mutation",["duplicate","missing","wrong-group","wrong-parameter","substitute-module","failure"])
 def test_case_level_mismatch_blocks(mutation):
     tree,suite=fixture()
     cases=list(suite)
@@ -44,6 +43,11 @@ def test_case_level_mismatch_blocks(mutation):
         suite.remove(cases[0])
     elif mutation=="wrong-group":
         cases[0].set("classname","unknown")
+    elif mutation=="wrong-parameter":
+        case=next(c for c in cases if "[" in c.get("name"))
+        case.set("name",case.get("name").split("[")[0]+"[another-scenario]")
+    elif mutation=="substitute-module":
+        cases[0].set("classname","different."+cases[0].get("classname").split(".")[-1])
     else:
         ET.SubElement(cases[0],"failure")
     with pytest.raises(ValueError):

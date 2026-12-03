@@ -1,0 +1,13 @@
+{
+  "schema": "titan.fo.local-intake.v1",
+  "futures": {
+    "directory": "future",
+    "manifest": "future.json"
+  },
+  "options": [
+    {
+      "directory": "options",
+      "manifest": "options.json"
+    }
+  ]
+}

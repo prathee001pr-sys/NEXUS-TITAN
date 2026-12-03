@@ -75,7 +75,7 @@ descriptions may predate later fixes; close only after current acceptance eviden
 ## Ready v1.0: selected F&O lifecycle acceptance
 
 The default operator smoke now has five checks. It includes the fixed
-20-case F&O synthetic acceptance suite. Run it separately if desired:
+31-case F&O synthetic acceptance suite. Run it directly from the checkout.
 
 ```sh
 python scripts/run_fo_offline_acceptance.py
@@ -90,3 +90,5 @@ and pass, not merely collect or skip. The report retains a local JUnit
 digest; it does not assert external CI, global enforcement, licensed market
 data, broker reconciliation, real-data paper results or deployment.
 No operator capital, provider credentials or real historical data is used.
+
+The fixed cases include local quote replay, partial entry and exit, and zero-cash exits. The receipt checks every selected case and parameter identity. See the [local F&O intake guide](READY_V1_FO_LOCAL_INTAKE.md#replay-one-long-option-against-quoted-depth).

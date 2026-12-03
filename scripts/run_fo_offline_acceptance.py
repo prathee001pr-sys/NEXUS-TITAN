@@ -16,22 +16,34 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-# Explicit test groups and expected parametrized case counts.
+# Pin each scenario, including its pytest parameter ID, in the offline receipt.
 GROUPS = (
-    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_closed_trade_complete_pipeline_partial_fills_charges_dashboard_and_restart", 4),
-    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_denied_permission_never_reserves_capital", 5),
-    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_duplicate_fill_and_close_cannot_double_debit_or_credit", 1),
-    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_kill_stop_recovery_and_protective_reduce_only_exit", 1),
-    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_missing_fee_or_wrong_execution_price_is_rejected", 1),
-    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_tampered_durable_ledger_is_not_reported_as_valid_dashboard", 1),
-    ("tests/test_stage86_mandatory_fo_risk.py", "test_raw_reserve_and_fill_cannot_skip_risk_boundary", 1),
-    ("tests/test_stage86_mandatory_fo_risk.py", "test_legacy_stage77_gateway_cannot_bypass_selected_account_boundary", 1),
-    ("tests/test_stage83_fo_capital_reconciliation.py", "test_per_underlying_gross_commitment_not_just_pending_hold", 1),
-    ("tests/test_stage96_real_stage95_integration.py", "test_actual_stage95_closed_trade_pipeline_and_accounting", 1),
-    ("tests/test_stage96_real_stage95_integration.py", "test_actual_stage95_open_without_market_evidence_has_no_equity", 1),
-    ("tests/test_fo_local_intake.py", "test_full_session_predeclared_oos_profile", 2),
+    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_closed_trade_complete_pipeline_partial_fills_charges_dashboard_and_restart",
+     ("CE-NIFTY", "CE-BANKNIFTY", "PE-NIFTY", "PE-BANKNIFTY")),
+    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_denied_permission_never_reserves_capital",
+     ("access0-True-False", "access1-False-False", "access2-1-False", "access3-True-True", "access4-False-True")),
+    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_duplicate_fill_and_close_cannot_double_debit_or_credit", ()),
+    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_kill_stop_recovery_and_protective_reduce_only_exit", ()),
+    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_missing_fee_or_wrong_execution_price_is_rejected", ()),
+    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_tampered_durable_ledger_is_not_reported_as_valid_dashboard", ()),
+    ("tests/test_stage86_mandatory_fo_risk.py", "test_raw_reserve_and_fill_cannot_skip_risk_boundary", ()),
+    ("tests/test_stage86_mandatory_fo_risk.py", "test_legacy_stage77_gateway_cannot_bypass_selected_account_boundary", ()),
+    ("tests/test_stage83_fo_capital_reconciliation.py", "test_per_underlying_gross_commitment_not_just_pending_hold", ()),
+    ("tests/test_stage96_real_stage95_integration.py", "test_actual_stage95_closed_trade_pipeline_and_accounting", ()),
+    ("tests/test_stage96_real_stage95_integration.py", "test_actual_stage95_open_without_market_evidence_has_no_equity", ()),
+    ("tests/test_fo_local_intake.py", "test_full_session_predeclared_oos_profile", ("NIFTY", "BANKNIFTY")),
+    ("tests/test_fo_quote_replay.py", "test_quote_replay_from_files_with_fees",
+     ("nifty-call", "nifty-put", "banknifty-call", "banknifty-put")),
+    ("tests/test_fo_quote_replay.py", "test_displayed_depth_controls_inventory_and_realized_cost_basis",
+     ("zero-entry", "below-one-lot", "partial-buy", "zero-exit", "partial-exit")),
+    ("tests/test_fo_quote_replay.py", "test_example_cli_and_missing_depth_are_actionable", ()),
+    ("tests/test_options_order_reconciliation.py", "test_roundtrip_cash_cannot_go_one_paisa_negative_but_can_sell_from_zero", ()),
 )
-EXPECTED_CASES = sum(g[2] for g in GROUPS)
+EXPECTED_IDENTITIES = frozenset(
+    (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)
+    for path, name, params in GROUPS for param in (params or (None,))
+)
+EXPECTED_CASES = len(EXPECTED_IDENTITIES)
 MAX_XML_BYTES = 256_000
 
 
@@ -51,21 +63,14 @@ def validate_xml(raw):
     cases = suite.findall("testcase")
     if len(cases) != EXPECTED_CASES:
         raise ValueError("missing acceptance cases")
-    expected = {(Path(path).stem, name): n for path, name, n in GROUPS}
-    observed = {key: 0 for key in expected}
     identities = set()
     for case in cases:
-        name = case.get("name", "")
-        cls = case.get("classname", "").split(".")[-1]
-        identity = (cls, name)
-        key = (cls, name.split("[", 1)[0])
-        if (identity in identities or key not in expected or
-                any(case.find(tag) is not None for tag in ("error", "failure", "skipped"))):
-            raise ValueError("unexpected, duplicate or unsuccessful acceptance case")
+        identity = (case.get("classname"), case.get("name"))
+        if identity in identities or any(case.find(tag) is not None for tag in ("error", "failure", "skipped")):
+            raise ValueError("duplicate or unsuccessful acceptance case")
         identities.add(identity)
-        observed[key] += 1
-    if observed != expected:
-        raise ValueError("acceptance group coverage mismatch")
+    if identities != EXPECTED_IDENTITIES:
+        raise ValueError("acceptance scenario coverage mismatch")
     return hashlib.sha256(raw).hexdigest()
 
 

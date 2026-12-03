@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
-from datetime import date, datetime
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +19,9 @@ sys.path.insert(0,str(ROOT/"src"))
 
 from scripts.run_stage26_fo_bundle_preflight import _parsed
 from scripts.run_stage44_historical_fo_catalog import _safe_child
+from nexus_titan.data.fo_manifest import (
+    aware_time as _time, iso_date as _date, read_manifest as _manifest, require_fields as _keys,
+)
 from nexus_titan.data.bounded_source import read_bounded_regular_file
 from nexus_titan.data.historical_fo_catalog import HistoricalContractPartition,preflight_historical_fo_catalog
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
@@ -28,49 +30,11 @@ from nexus_titan.data.stage59_futures_history import Stage59FuturesCSVDeclaratio
 from nexus_titan.data.stage201_fo_catalog_inventory import audit_fo_catalog_inventory
 from nexus_titan.data.stage202_fo_contract_master_review import audit_fo_contract_master
 from nexus_titan.data.stage71_fo_asof_alignment import align_stage71_fo_research_inputs
+from nexus_titan.research.fo_quote_replay import QuoteReplayError, replay_local_option_quotes
+from nexus_titan.simulation.options_order_reconciliation import OptionsReconciliationError
+from nexus_titan.simulation.options_research_execution import OptionResearchExecutionError
 from nexus_titan.research.stage60_purged_oos import Stage60ResearchConfig,inspect_stage60_purged_oos
 from nexus_titan.research.stage61_evidence_scorecard import inspect_stage61_fo_evidence
-
-
-def _object(pairs):
-    result={}
-    for k,v in pairs:
-        if k in result:
-            raise ValueError("duplicate manifest key")
-        result[k]=v
-    return result
-
-
-def _invalid_constant(_):
-    raise ValueError("nonfinite manifest constant")
-
-
-def _manifest(path):
-    raw=read_bounded_regular_file(path,128*1024)
-    obj=json.loads(raw.decode("utf-8"),object_pairs_hook=_object,parse_constant=_invalid_constant)
-    if type(obj) is not dict:
-        raise ValueError("manifest must be a JSON object")
-    return obj,hashlib.sha256(raw).hexdigest()
-
-
-def _keys(obj,required,optional=()):
-    if type(obj) is not dict or not set(required)<=set(obj) or set(obj)-set(required)-set(optional):
-        raise ValueError("missing or unknown manifest fields")
-
-
-def _date(raw):
-    if type(raw) is not str or len(raw)!=10:
-        raise ValueError("explicit ISO date required")
-    return date.fromisoformat(raw)
-
-
-def _time(raw):
-    if type(raw) is not str or not 1<=len(raw)<=48:
-        raise ValueError("bounded timezone-aware ISO time required")
-    t=datetime.fromisoformat(raw)
-    if t.utcoffset() is None:
-        raise ValueError("timezone-aware ISO time required")
-    return t
 
 
 def _contract(raw):
@@ -101,8 +65,23 @@ def _futures(raw):
     return declaration,spec,nse_equity_derivatives_baseline(holidays=frozenset(_date(x) for x in holidays))
 
 
+def _load_quote_replay(root, replay_name, used):
+    try:
+        replay_path = _safe_child(root, replay_name)
+        plan, plan_digest = _manifest(replay_path)
+        depth_path = _safe_child(root, plan["depth_file"])
+        if replay_path in used or depth_path in used or replay_path == depth_path:
+            raise ValueError("distinct replay inputs required")
+        depth, depth_digest = _manifest(depth_path)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise QuoteReplayError("REPLAY_INPUT_FILES") from exc
+    if plan.get("depth_sha256") != depth_digest:
+        raise QuoteReplayError("REPLAY_DEPTH_DIGEST")
+    return plan, depth, ((replay_path, plan_digest), (depth_path, depth_digest))
+
+
 def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=300,
-                     directional_oos=False, oos_profile="diagnostic"):
+                     directional_oos=False, oos_profile="diagnostic", quote_replay=None):
     if type(directional_oos) is not bool:
         raise ValueError("explicit boolean directional research selection required")
     if type(oos_profile) is not str or oos_profile not in ("diagnostic","session"):
@@ -135,6 +114,7 @@ def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=3
         raw,sha=_manifest(manifest)
         directories.append(directory)
         input_manifests.append((manifest,raw,sha))
+    replay_files = _load_quote_replay(root, quote_replay, used) if quote_replay is not None else None
     fdecl,fc,fcal=_futures(input_manifests[0][1])
     future=preflight_stage59_futures_csv(directories[0],declaration=fdecl,contract=fc,calendar=fcal)
     fmaster=audit_fo_contract_master((fc,),asof=future.first_observed_at.astimezone(fcal.zone).date())
@@ -207,6 +187,22 @@ def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=3
              'sample_sufficient':r.evidence_sample_sufficient,'verdict':r.evidence_verdict,
              'options_pnl_verified':False,'actual_fills_verified':False,
              'strategy_promotion_authorized':False,'live_trading_authorized':False}
+    replay = None
+    if replay_files is not None:
+        replay_plan, depth, sources = replay_files
+        try:
+            replay = replay_local_option_quotes(replay_plan, depth, partitions=parts, catalog=catalog, aligned=aligned)
+        except QuoteReplayError:
+            raise
+        except OptionsReconciliationError as exc:
+            raise QuoteReplayError("REPLAY_ACCOUNT_RECONCILIATION") from exc
+        except OptionResearchExecutionError as exc:
+            raise QuoteReplayError("REPLAY_FILL_INPUT") from exc
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            raise QuoteReplayError("REPLAY_MANIFEST") from exc
+        replay["plan_sha256"] = sources[0][1]
+        replay["depth_sha256"] = sources[1][1]
+
     # Recheck every originally validated source file and manifest after downstream
     # processing. Existing Stage59/44 budgets cap individual reads. This is
     # cooperative local QA, not an adversarial filesystem guarantee.
@@ -218,7 +214,16 @@ def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=3
                 raise ValueError("options bytes changed during intake")
     if _manifest(plan_path)[1]!=plan_hash or any(_manifest(p)[1]!=h for p,_,h in input_manifests):
         raise ValueError("manifest changed during intake")
+    if replay_files is not None:
+        for path, digest in sources:
+            try:
+                current = _manifest(path)[1]
+            except (OSError, ValueError, RecursionError) as exc:
+                raise QuoteReplayError("REPLAY_SOURCE_CHANGED") from exc
+            if current != digest:
+                raise QuoteReplayError("REPLAY_SOURCE_CHANGED")
     return {
+        **({"quote_replay": replay} if replay is not None else {}),
         "schema":"titan.fo.local-intake-report.v1",
         "status":"STRUCTURAL_QA_PASSED_ONLY",
         "underlying":aligned.underlying,
@@ -250,12 +255,14 @@ def main(argv=None):
     p.add_argument("--max-futures-age-seconds",type=int,default=300)
     p.add_argument("--directional-oos",action="store_true",help="run fixed futures-only purged OOS diagnostic; not P&L")
     p.add_argument("--oos-profile",choices=("diagnostic","session"),default="diagnostic")
+    p.add_argument("--quote-replay", metavar="PLAN.json", help="replay one long option using a local plan and observed top-of-book depth")
     a=p.parse_args(argv)
     try:
         report=run_local_intake(a.root,plan_name=a.plan,max_futures_age_seconds=a.max_futures_age_seconds,
-                                directional_oos=a.directional_oos,oos_profile=a.oos_profile)
+                                directional_oos=a.directional_oos,oos_profile=a.oos_profile,quote_replay=a.quote_replay)
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RuntimeError,RecursionError) as exc:
-        print(json.dumps({"status":"BLOCKED","failure_type":type(exc).__name__,
+        reason = {"block_reason": str(exc)} if isinstance(exc, QuoteReplayError) else {}
+        print(json.dumps({"status":"BLOCKED","failure_type":type(exc).__name__, **reason,
                           "live_trading_authorized":False,"broker_orders_transmitted":0}))
         return 2
     print(json.dumps(report,sort_keys=True,indent=2,allow_nan=False))
