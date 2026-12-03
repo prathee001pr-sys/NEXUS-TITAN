@@ -10,6 +10,7 @@ from nexus_titan.dashboard.paper_read_model import (
     Stage50ReadOnlyPaperDashboard, unattached_stage50_dashboard,
 )
 from nexus_titan.dashboard.selected_fo_read_model import SelectedFOReadModel, unattached_selected_fo
+from nexus_titan.dashboard.agent_runtime_read_model import AgentRuntimeReadModel, unattached_agent_runtime
 from nexus_titan.derivatives.options_engine import calculate_option_greeks
 from nexus_titan.research.backtest import compute_file_sha256, load_candles, run_backtest
 from nexus_titan.research.post_mortem import generate_post_mortem
@@ -31,6 +32,7 @@ class DashboardBackendService:
         master_orchestrator: Any | None = None,
         stage50_paper_dashboard: Stage50ReadOnlyPaperDashboard | None = None,
         selected_fo_dashboard: SelectedFOReadModel | None = None,
+        agent_runtime_dashboard: AgentRuntimeReadModel | None = None,
     ) -> None:
         if account is None:
             if starting_capital is None:
@@ -60,6 +62,14 @@ class DashboardBackendService:
         if selected_fo_dashboard is not None and type(selected_fo_dashboard) is not SelectedFOReadModel:
             raise ValueError("Explicit selected F&O read model required")
         self.selected_fo_dashboard = selected_fo_dashboard
+        if agent_runtime_dashboard is not None and type(agent_runtime_dashboard) is not AgentRuntimeReadModel:
+            raise ValueError("Explicit agent runtime read model required")
+        self.agent_runtime_dashboard = agent_runtime_dashboard
+
+    def get_agent_runtime_status(self) -> dict[str, Any]:
+        if self.agent_runtime_dashboard is None:
+            return unattached_agent_runtime()
+        return self.agent_runtime_dashboard.snapshot()
 
     def get_selected_fo_status(self) -> dict[str, Any]:
         """Separate research journal projection; never aggregate with legacy cash."""
@@ -130,6 +140,7 @@ class DashboardBackendService:
             "master_integration": self.get_master_integration_status(),
             "paper_safety": self.get_stage50_paper_safety(),
             "selected_fo": self.get_selected_fo_status(),
+            "agent_runtime": self.get_agent_runtime_status(),
             "market_data": {"status": "NO_PROVIDER_CONNECTED", "live_prices": False},
             "safety": {"broker_connected": False, "live_trading_enabled": False,
                        "generated_code_execution_enabled": False},

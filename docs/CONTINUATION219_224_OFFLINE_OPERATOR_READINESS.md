@@ -169,3 +169,56 @@ an uncommitted-transaction process-exit rehearsal, not power-loss or host
 disaster recovery. Development extra required for the expanded acceptance.
 No active restore, global capital/risk authority, or live trading.
 Exact-head CI required.
+
+## Portable combined candidate: 154-case acceptance
+
+Work PR #187 exact head 3aa1fb450411d422ed230bd859b1127ff012bae3
+passed all six hosted matrix jobs and full-history credential scans.
+This continuation preserves that head and expands mandatory operator
+acceptance by nine portable application scenarios, including deterministic
+build, isolated executable demo, private end-to-end workflow, notebook
+execution and risk-stop handling, private output boundaries, vendor QA,
+and linked/nonregular input rejection. The existing full regression and
+all five operator checks remain required. A stale 145-case receipt fails.
+No live Kaggle deployment, authenticated market data, global capital/risk
+control or actual forward paper performance is certified. Exact-head CI
+required. No main merge or permission changes.
+
+## Combined candidate: 177-case offline acceptance including agents
+
+The previous portable checkpoint 7278cab288d75f144fc959e26e1ab946ebff0857
+passed hosted regression and Secret Scan (PR CI 47096178828). The next
+candidate includes 23 additional mandatory test scenarios for approved
+ACE workflow integrity, duplicate messages, strict JSON, bounded outputs,
+fixed twelve-specialist EVOLVE execution, explicit offline provider mode
+and QA claim handling. The complete fixed suite remains required; a
+154-case receipt no longer satisfies it. This tests deterministic local
+research specialists and fabricated approved runtime tasks, not all
+possible or deployed agents, genuine market training, autonomous promotion,
+independent owner identity or all-path trading risk. Exact-head CI
+required. No main merge or trading permissions changed.
+
+## Combined candidate: 203-case intelligence and ACE scorecard acceptance
+
+Previous 177-case head 6136c73770e97fc5cdaeacb003eb3a724ac2bde1 passed
+PR CI 47100224066 and Secret Scan. 26 additional mandatory scenarios
+cover symbol alignment, whole-lot and quantity validation, repeated
+source labels, contradictory market quality, OHLC and overflow rejection,
+and measured local ACE dashboard task accounting. No new order authority,
+no global risk cutover, no deployed or trained-agent certification, no
+market performance or owner authentication. The selected F&O journal
+remains separate from ACE and legacy accounts. A stale 177-case receipt
+cannot pass. Exact-head CI required.
+
+## Combined candidate: 217-case data discovery and cooperative recovery acceptance
+
+Previous 203-case head dff3b52b1f8444fdb42473d8f42cb856edb2399c passed
+PR CI 47190062849 and Secret Scan. 14 additional mandatory cases cover
+structural CE/PE window discovery, absent depth/legs, exact time labels,
+bounded portable discovery, stopped-task callback gating, malformed
+returned output and persisted inbox integrity. The NSE official sample
+was located but download failed; no authentic new market rows verified.
+The runtime stop is cooperative, not a process kill or cross-process
+lease. No global execution cutover, licensed market evidence, strategy
+promotion, deployed agent verification or trading permission is claimed.
+Exact-head CI required; stale 203-case receipt rejected.

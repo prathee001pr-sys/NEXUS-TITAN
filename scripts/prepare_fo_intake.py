@@ -27,7 +27,14 @@ def main(argv=None):
         return json.loads(bounded(path,131072),object_pairs_hook=unique_pairs)
     digest=None
     try:
-        if a.output.resolve().is_relative_to(ROOT):
+        destination = a.output.resolve()
+        # A portable zipapp can also be invoked from inside a TITAN checkout.
+        in_titan_checkout = any(
+            (parent / "scripts/prepare_fo_intake.py").is_file()
+            and (parent / "src/nexus_titan").is_dir()
+            for parent in (destination, *destination.parents)
+        )
+        if destination.is_relative_to(ROOT) or in_titan_checkout:
             raise ValueError("Private output must be outside repository")
         if a.output.exists() or a.output.is_symlink() or any(x.is_symlink() for x in a.output.parents):
             raise ValueError("New private output directory required")

@@ -1,11 +1,13 @@
 """Screen a private CSV header using an explicit local mapping; no network."""
 import argparse
+import io
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from nexus_titan.data.fo_vendor_sample_screen import inspect_vendor_header, VendorSampleBlocked
+from nexus_titan.data.bounded_source import read_bounded_regular_file
 
 
 def unique_pairs(pairs):
@@ -24,13 +26,11 @@ def main(argv=None):
     p.add_argument("--mapping", type=Path, required=True)
     a = p.parse_args(argv)
     try:
-        with a.mapping.open("rb") as f:
-            raw = f.read(16385)
-        if len(raw)>16384:
-            raise VendorSampleBlocked("Oversized mapping")
-        mapping = json.loads(raw, object_pairs_hook=unique_pairs)
-        with a.csv.open("rb") as f:
-            result = inspect_vendor_header(f, role=a.role, mapping=mapping)
+        if any(p.is_symlink() for source in (a.mapping,a.csv) for p in (source,*source.parents)):
+            raise VendorSampleBlocked("Linked private source blocked")
+        mapping = json.loads(read_bounded_regular_file(a.mapping,16384),object_pairs_hook=unique_pairs)
+        raw=read_bounded_regular_file(a.csv,8*1024*1024)
+        result=inspect_vendor_header(io.BytesIO(raw),role=a.role,mapping=mapping)
     except (OSError, ValueError, RecursionError):
         print(json.dumps({"status":"BLOCKED","live_trading_authorized":False,
                           "broker_orders_transmitted":0}))

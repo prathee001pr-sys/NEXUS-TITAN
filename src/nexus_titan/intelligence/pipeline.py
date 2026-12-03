@@ -78,6 +78,10 @@ class TradingIntelligencePipeline:
                 or risk_request.side.upper() != consensus.action):
             return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0,
                                   "Risk side must match the consensus direction.")
+        if (type(risk_request.symbol) is not str or risk_request.symbol.upper()!=state.symbol
+                or type(risk_request.lot_size) is not int or not 1<=risk_request.lot_size<=10**9):
+            return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0,
+                                  "Risk symbol and whole-lot contract must match market state.")
         try:
             risk = self.risk_engine.size_and_validate(
                 capital=risk_request.capital,
@@ -102,7 +106,7 @@ class TradingIntelligencePipeline:
                 or type(reason) is not str or not reason.strip()):
             return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0,
                                   "Independent risk result malformed.")
-        if approved is not True or quantity <= 0:
+        if approved is not True or not 0 < quantity <= 10**12 or quantity % risk_request.lot_size:
             return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0, reason)
         return PipelineResult(PipelineStatus.SHADOW_CANDIDATE, consensus, True, quantity,
                               reason + " No order was submitted.")

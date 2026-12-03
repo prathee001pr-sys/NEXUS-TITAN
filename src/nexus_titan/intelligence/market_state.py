@@ -37,6 +37,13 @@ def _aware_utc(value: datetime, name: str) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _finite_number(value):
+    try:
+        return type(value) in (int,float) and isfinite(value)
+    except (OverflowError,TypeError,ValueError):
+        return False
+
+
 def _freeze_block(block: Mapping[str, Any] | None) -> Mapping[str, Any]:
     if block is None:
         return MappingProxyType({})
@@ -94,10 +101,15 @@ class MarketStateBuilder:
         else:
             for key in ("open", "high", "low", "close"):
                 value = blocks["price_volume"].get(key)
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+                if not _finite_number(value) or value <= 0:
                     warnings.append(f"price_volume.{key} must be finite and positive.")
+            prices=[blocks["price_volume"].get(k) for k in ("open","high","low","close")]
+            if all(_finite_number(v) and v>0 for v in prices):
+                op,hi,lo,cl=prices
+                if not lo<=min(op,cl)<=max(op,cl)<=hi:
+                    warnings.append("price_volume OHLC range is inconsistent.")
             volume = blocks["price_volume"].get("volume")
-            if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not isfinite(volume) or volume < 0:
+            if not _finite_number(volume) or volume < 0:
                 warnings.append("price_volume.volume must be finite and non-negative.")
         valid = not missing and not stale and not warnings
         quality = StateQuality(valid, stale, missing, tuple(warnings))

@@ -374,16 +374,17 @@ class QualityAssuranceAgent(SpecialistAgent):
                 except (SyntaxError, UnicodeDecodeError) as exc:
                     syntax_errors.append(f"{path.relative_to(root)}: {exc}")
         test_summary = context.get("test_summary", {})
-        tests_passed = bool(test_summary.get("passed")) if isinstance(test_summary, Mapping) else False
+        tests_passed = test_summary.get("passed") is True if isinstance(test_summary, Mapping) else False
         syntax_ok = not syntax_errors
-        complete = syntax_ok and tests_passed
+        complete = checked > 0 and syntax_ok and tests_passed
         summary = (f"Checked {checked} Python source file(s); automated tests "
                    f"{'passed' if tests_passed else 'not confirmed'}.")
         status = "PASS" if complete else "INCOMPLETE_OR_FAILED"
-        evidence = tuple(syntax_errors[:10]) or ("Python AST syntax checks passed.",)
+        evidence = tuple(syntax_errors[:10]) or (("Python AST syntax checks passed.",) if checked else ("No Python source files inspected.",))
         return self.outcome(status, summary, evidence,
                             {"source_files_checked": checked, "syntax_ok": syntax_ok,
-                             "test_summary": dict(test_summary) if isinstance(test_summary, Mapping) else {}})
+                             "test_summary": dict(test_summary) if isinstance(test_summary, Mapping) else {},
+                             "independent_test_execution_verified": False})
 
 
 class AdversarialRedTeamAgent(SpecialistAgent):
@@ -489,9 +490,11 @@ DEFAULT_SPECIALIST_AGENTS: tuple[SpecialistAgent, ...] = (
 class EvolutionAgentCoordinator:
     """Runs the 12 allow-listed EVOLVE specialists with per-agent audit records."""
 
-    def __init__(self, engine: TitanEvolveEngine, llm_provider: Any | None = None) -> None:
+    def __init__(self, engine: TitanEvolveEngine, llm_provider: Any | None = None, *, llm_enabled: bool = True) -> None:
+        if type(llm_enabled) is not bool or (not llm_enabled and llm_provider is not None):
+            raise ValueError("Explicit compatible LLM mode required.")
         self.engine = engine
-        self.llm_provider = llm_provider if llm_provider is not None else OpenAICompatibleProvider.from_environment()
+        self.llm_provider = (llm_provider if llm_provider is not None else OpenAICompatibleProvider.from_environment()) if llm_enabled else None
         self.agents: tuple[SpecialistAgent, ...] = DEFAULT_SPECIALIST_AGENTS
 
     @property

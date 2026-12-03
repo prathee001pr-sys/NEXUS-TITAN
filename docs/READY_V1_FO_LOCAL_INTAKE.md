@@ -168,3 +168,56 @@ The published Bhav workbook at commit `562dc214` had SHA-256 `0598e0d5555be999af
 | NIFTY option candles | 2025-07-03 to 2026-06-30 | 242 | 243,495 / 243,495 | 0 |
 
 These checks cover row shape, prices, volume and duplicate keys. The workbook contains two sheets. Its options columns include volume and open interest. The replay additionally needs contract-specific futures and timestamped bid/ask prices and displayed sizes, which this workbook lacks. Minute-grid coverage, official source identity, historical fees and usage rights remain unverified.
+
+## Portable runner
+
+Build both files with `python scripts/build_fo_runner.py --notebook dist/NEXUS_TITAN_FO.ipynb`.
+The builder prints the runner's SHA-256. The notebook contains those exact bytes
+and checks the digest before use. Import the notebook into Kaggle or Jupyter
+and choose **Run All**. It creates a temporary runner for the current kernel.
+Alternatively, copy just `dist/nexus_titan_fo.pyz` to a Python 3.11+ environment with
+the Asia/Kolkata time zone available. The demo uses only bundled fabricated data.
+
+| Command | Inputs and result |
+| --- | --- |
+| `python nexus_titan_fo.pyz demo` | Bundled trade, estimated fees and closing cash in INR. Add `--json` for the full evidence. |
+| `python nexus_titan_fo.pyz prepare --help` | Existing vendor CSV pair, contract master, mappings and plan. Use a new private output directory. Add `--verify-replay` to check the prepared result. |
+| `python nexus_titan_fo.pyz intake --root /private/session --quote-replay replay.json` | A local session in the intake format. Existing directional OOS arguments also work. |
+| `python nexus_titan_fo.pyz verify --root /private/session --evidence-sha256 DIGEST` | Recheck the eight prepared inputs against retained preparation evidence. |
+| `python nexus_titan_fo.pyz batch --root /private/batch --manifest-sha256 DIGEST` | Independent starting balance per selected case. |
+| `python nexus_titan_fo.pyz sequence --root /private/batch --policy-sha256 DIGEST` | Carry closing cash between flat cases and apply the research stop policy. |
+
+Exit 0 indicates command success. A blocked input returns 2. The sequence
+returns 3 when a research limit is reached and reports how many cases were
+processed. A scored case is a preselected historical scenario. Real market
+acceptance still needs independently verified historical data and costs.
+
+### Read a multi-session scorecard
+
+The sequence returns statistics overall and by underlying. The independent
+batch returns statistics by underlying. Counts include only processed cases.
+`closed_case_profit_factor` divides total winning net P&L by the absolute sum
+of losing net P&L. It is null when there are no losses.
+`mean_closed_case_net_pnl_paise` is the after-fee arithmetic mean per closed
+case, including break-even closes. Open and unfilled cases are excluded.
+`entry_fill_pct` uses total filled entry units over all requested entry units.
+An unfilled request counts in its denominator. With no requests the value is null.
+Ratios are decimal strings rounded to four places. Money totals and unit
+counts retain integer precision. Fees across all processed cases include any
+open positions. Sequence drawdown is measured on flat closing cash only.
+
+See the [batch manifest](READY_V1_INDEPENDENT_REPLAY_BATCH.md) and
+[sequence policy](READY_V1_FLAT_CASH_SEQUENCE.md) formats.
+
+### Portable private-data screening
+
+The portable runner exposes `screen-header`, `screen-rows`, and
+`audit-pair` before preparation. Use COMMAND --help for exact arguments.
+The screen commands reject linked/nonregular inputs and bound reads
+(8 MiB header-screen file cap; row screen uses the declared bounded budget).
+Header coverage alone is not row validation or source authenticity.
+Notebook helper `titan_result(*args)` returns (exit code, stdout),
+with a 120-second per-command timeout. `titan(*args)` returns a valid
+sequence stop report (exit 3) without treating it as successful acceptance;
+other nonzero exit codes raise a generic error. Neither helper authorizes
+paper/live orders. No market network or private data upload is added.

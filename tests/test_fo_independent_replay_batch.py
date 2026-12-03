@@ -127,3 +127,21 @@ def test_leg_accounting_mismatch_denied(tmp_path,monkeypatch,field):
     monkeypatch.setattr(runner,"run_prepared_replay",lambda *a,**k:result)
     with pytest.raises(ValueError,match="leg conservation"):
         runner.verify_batch(tmp_path,expected_manifest_sha256=digest)
+
+
+def test_selected_case_ratios_use_closed_net_results_and_requested_units():
+    def row(status, pnl, filled):
+        return dict(status=status, closed_trade_net_pnl_paise=pnl, estimated_fees_paise=10 if filled else 0,
+                    entry_requested_units=50, entry_filled_units=filled)
+
+    cases = [row("POSITION_CLOSED", 101, 25), row("POSITION_CLOSED", -30, 50),
+             row("POSITION_CLOSED", 0, 50), row("OPEN_POSITION", None, 25),
+             row("NO_ENTRY_FILL", None, 0)]
+    stats = runner.selected_case_statistics(cases)
+    assert stats["closed_case_profit_factor"] == "3.3667"
+    assert stats["mean_closed_case_net_pnl_paise"] == "23.6667"
+    assert stats["entry_fill_pct"] == "60.0000"
+    assert stats["estimated_fees_all_processed_cases_paise"] == 40
+    assert stats["winning_closed_net_pnl_paise"] - stats["losing_closed_net_pnl_abs_paise"] == 71
+    assert stats["breakeven_closed_cases"] == 1
+    assert runner.selected_case_statistics(cases[:1])["closed_case_profit_factor"] is None

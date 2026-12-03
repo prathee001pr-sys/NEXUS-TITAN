@@ -144,3 +144,72 @@ def audit_fo_session_pair(futures, options, master_bytes, *, futures_mapping,
         "paper_order_authorized": False, "live_trading_authorized": False,
         "broker_orders_transmitted": 0,
     }
+
+
+def discover_replay_windows(futures,options,master_bytes,*,futures_mapping,
+                            options_mapping,session_date,underlying,limit=100):
+    """Inventory exact minute CE/PE pairs; never rank strategies or select a trade.
+
+    Only declared structurally consistent data is considered. Depth flags
+    are indicative of one displayed lot, not authenticated executable size.
+    """
+    if type(limit) is not int or not 1<=limit<=500:
+        raise VendorSampleBlocked("Window output limit must be 1 through 500")
+    audit=audit_fo_session_pair(futures,options,master_bytes,
+        futures_mapping=futures_mapping,options_mapping=options_mapping,
+        session_date=session_date,underlying=underlying)
+    master=_parse_master(master_bytes,session_date,underlying)
+    future_symbols={s for _,s in _checked_rows(futures,"futures",futures_mapping,master)}
+    quotes={}
+    nonminute=0
+    for row in csv.DictReader(io.StringIO(options.decode("utf-8-sig")),strict=True):
+        v={k:row[col] for k,col in options_mapping.items()}
+        t=datetime.fromisoformat(v["timestamp"])
+        if t.second or t.microsecond:
+            nonminute+=1
+            continue
+        c,expiry,tick=master[v["symbol"]]
+        key=(expiry,Decimal(c["strike"]),c["lot_size"],c["effective_from"],c["effective_to"],tick)
+        by_time=quotes.setdefault(key,{})
+        by_time.setdefault(t,{})[c["option_type"]]=(
+            v["symbol"],int(v["bid_quantity"]),int(v["ask_quantity"]))
+    rows=[]
+    full=usable=depth_limited=0
+    incomplete=0
+    for key,by_time in sorted(quotes.items()):
+        expiry,strike,lot,_,_,_=key
+        for t,first in sorted(by_time.items()):
+            if set(first)!={"CE","PE"}:
+                incomplete+=1
+                continue
+            end=t+timedelta(minutes=1)
+            second=by_time.get(end,{})
+            if set(second)!={"CE","PE"} or any(first[k][0]!=second[k][0] for k in ("CE","PE")):
+                continue
+            full+=1
+            sufficient={k:first[k][2]>=lot and second[k][1]>=lot for k in ("CE","PE")}
+            usable+=sum(sufficient.values())
+            depth_limited+=2-sum(sufficient.values())
+            if len(rows)<limit:
+                rows.append({"expiry_date":expiry.isoformat(),"strike":str(strike),
+                    "lot_size":lot,"entry_at":t.isoformat(),"exit_at":end.isoformat(),
+                    "ce_symbol":first["CE"][0],"pe_symbol":first["PE"][0],
+                    "ce_one_lot_displayed_depth":sufficient["CE"],
+                    "pe_one_lot_displayed_depth":sufficient["PE"]})
+    contiguous=audit["futures"]["within_window_missing_minutes"]==0
+    return {"schema":"titan.fo.replay-window-inventory.v1",
+        "status":"DECLARED_WINDOW_INVENTORY_ONLY",
+        "underlying":underlying,"session_date":session_date.isoformat(),
+        "source_audit":audit,"future_symbol":next(iter(future_symbols)),
+        "futures_window_contiguous":contiguous,
+        "nonminute_option_rows_excluded":nonminute,
+        "incomplete_pair_timestamps":incomplete,
+        "matching_two_minute_pair_windows":full,
+        "directional_cases_with_one_lot_displayed_depth":usable,
+        "directional_cases_with_insufficient_displayed_depth":depth_limited,
+        "windows":rows,"windows_returned":len(rows),"windows_omitted":full-len(rows),
+        "ordering":"CONTRACT_IDENTITY_THEN_TIME_NOT_PERFORMANCE",
+        "preparation_prerequisites_complete":False,
+        "actual_market_data_verified":False,"license_verified":False,
+        "strategy_performance_verified":False,"paper_order_authorized":False,
+        "live_trading_authorized":False,"broker_orders_transmitted":0}
