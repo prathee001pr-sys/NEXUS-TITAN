@@ -107,6 +107,8 @@ class SyntheticFOExecutionGateway:
                 or assessment.pipeline.status != PipelineStatus.SHADOW_CANDIDATE
                 or assessment.pipeline.consensus.action != 'BUY'
                 or assessment.pipeline.risk_approved is not True
+                or type(assessment.pipeline.risk_quantity) is not int
+                or assessment.pipeline.order_submitted is not False
                 or assessment.pipeline.risk_quantity < operation.quantity
                 or 'UNKNOWN' in (assessment.regime.trend,assessment.regime.volatility)):
             raise Stage55SyntheticBookBlocked('Combined synthetic market/signal/risk assessment denied')

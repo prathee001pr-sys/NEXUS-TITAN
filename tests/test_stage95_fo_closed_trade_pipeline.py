@@ -232,3 +232,18 @@ def test_partial_fill_liquidity_is_explicit_and_bounded(tmp_path,available):
         p.fill(fill,risk_permit=helper['issue'](env,fill),bid_cents=535,ask_cents=540,
                available_quantity=available,human_approved=True)
     assert p.gateway.snapshot().paid_notional_cents==0
+
+
+@pytest.mark.parametrize("changes",[
+    {"risk_quantity":50.0}, {"risk_quantity":True},
+    {"order_submitted":True}, {"order_submitted":0},
+])
+def test_selected_assessed_entry_rejects_malformed_pipeline_evidence(tmp_path,changes):
+    env,p=setup(tmp_path)
+    op=helper['opening'](env)
+    assessed=assess(env,'NIFTY')
+    assessed=replace(assessed,pipeline=replace(assessed.pipeline,**changes))
+    with pytest.raises(Stage55SyntheticBookBlocked):
+        p.open(op,assessment=assessed,risk_permit=helper['issue'](env,op),
+               human_approved=True)
+    assert p.gateway.snapshot().journal_revision==0

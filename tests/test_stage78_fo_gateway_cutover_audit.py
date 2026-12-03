@@ -260,3 +260,43 @@ def test_stage78_cutover_smoke_explicitly_never_approves_trading():
     assert report["independent_global_risk_gateway_verified"] is False
     assert report["broker_orders_transmitted"] == 0
     assert report["verdict"].endswith("NO_GO")
+
+
+def test_duplicate_legacy_method_not_counted_as_verified(tmp_path):
+    from nexus_titan.operations.risk_boundary_inventory import inspect_stage56_bypass_paths
+    root=source_tree(tmp_path)
+    target=root/"src/nexus_titan/virtual/order_manager.py"
+    data=target.read_text(encoding="utf-8")
+    # Insert a second definition beside the original inside the same class.
+    import ast
+    tree=ast.parse(data)
+    cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="VirtualAccount")
+    method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="execute_fill")
+    lines=data.splitlines(keepends=True)
+    lines.insert(method.end_lineno,"\n    def execute_fill(self):\n        return None\n")
+    target.write_text("".join(lines),encoding="utf-8")
+    audit=inspect_stage56_bypass_paths(root)
+    assert not audit.local_static_scan_complete
+    assert any("VirtualAccount.execute_fill unverified" in s for s in audit.unverifiable_sources)
+    assert audit.reviewed_sources_sha256 is None
+    with pytest.raises(Stage78CutoverBlocked):
+        inspect_stage78_fo_cutover(root)
+
+
+def test_symlinked_repository_ancestor_blocks_cutover_inventory(tmp_path):
+    actual=source_tree(tmp_path/"actual"/"repo")
+    link=tmp_path/"alias"
+    link.symlink_to(actual.parent,target_is_directory=True)
+    with pytest.raises(Stage78CutoverBlocked):
+        inspect_stage78_fo_cutover(link/"repo")
+
+
+def test_oversized_legacy_source_never_certified(tmp_path):
+    from nexus_titan.operations.risk_boundary_inventory import inspect_stage56_bypass_paths
+    root=source_tree(tmp_path)
+    target=root/"src/nexus_titan/virtual/order_manager.py"
+    target.write_bytes(b"#"+b"x"*512000)
+    audit=inspect_stage56_bypass_paths(root)
+    assert not audit.local_static_scan_complete
+    assert not audit.all_execution_paths_proven_fenced
+    assert audit.reviewed_sources_sha256 is None

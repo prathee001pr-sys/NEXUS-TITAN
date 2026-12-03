@@ -74,26 +74,35 @@ class TradingIntelligencePipeline:
         if risk_request is None:
             return PipelineResult(PipelineStatus.RISK_CHECK_REQUIRED, consensus, None, 0,
                                   "A candidate cannot proceed without explicit independent risk inputs.")
-        if (consensus.action not in {"BUY", "SELL"} or not isinstance(risk_request.side, str)
+        if (type(risk_request) is not RiskRequest or consensus.action not in {"BUY", "SELL"} or not isinstance(risk_request.side, str)
                 or risk_request.side.upper() != consensus.action):
             return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0,
                                   "Risk side must match the consensus direction.")
-        risk = self.risk_engine.size_and_validate(
-            capital=risk_request.capital,
-            entry_price=risk_request.entry_price,
-            stop_price=risk_request.stop_price,
-            symbol=risk_request.symbol,
-            lot_size=risk_request.lot_size,
-            tick_size=risk_request.tick_size,
-            current_exposure=risk_request.current_exposure,
-            current_open_positions=risk_request.current_open_positions,
-            realized_daily_loss_pct=risk_request.realized_daily_loss_pct,
-            consecutive_losses=risk_request.consecutive_losses,
-            slippage_buffer=risk_request.slippage_buffer,
-            current_drawdown_pct=risk_request.current_drawdown_pct,
-            side=risk_request.side.upper(),
-        )
-        if not risk.approved or risk.quantity <= 0:
-            return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0, risk.reason)
-        return PipelineResult(PipelineStatus.SHADOW_CANDIDATE, consensus, True, risk.quantity,
-                              risk.reason + " No order was submitted.")
+        try:
+            risk = self.risk_engine.size_and_validate(
+                capital=risk_request.capital,
+                entry_price=risk_request.entry_price,
+                stop_price=risk_request.stop_price,
+                symbol=risk_request.symbol,
+                lot_size=risk_request.lot_size,
+                tick_size=risk_request.tick_size,
+                current_exposure=risk_request.current_exposure,
+                current_open_positions=risk_request.current_open_positions,
+                realized_daily_loss_pct=risk_request.realized_daily_loss_pct,
+                consecutive_losses=risk_request.consecutive_losses,
+                slippage_buffer=risk_request.slippage_buffer,
+                current_drawdown_pct=risk_request.current_drawdown_pct,
+                side=risk_request.side.upper(),
+            )
+            approved, quantity, reason = risk.approved, risk.quantity, risk.reason
+        except (AttributeError, TypeError, ValueError, ArithmeticError, RuntimeError):
+            return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0,
+                                  "Independent risk evaluation unavailable or malformed.")
+        if (type(approved) is not bool or type(quantity) is not int
+                or type(reason) is not str or not reason.strip()):
+            return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0,
+                                  "Independent risk result malformed.")
+        if approved is not True or quantity <= 0:
+            return PipelineResult(PipelineStatus.RISK_REJECTED, consensus, False, 0, reason)
+        return PipelineResult(PipelineStatus.SHADOW_CANDIDATE, consensus, True, quantity,
+                              reason + " No order was submitted.")
