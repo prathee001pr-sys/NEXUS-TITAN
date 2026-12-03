@@ -14,6 +14,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
     "scripts": ("fo_runner", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
+                "screen_fo_vendor_rows",
                 "run_fo_local_intake", "run_stage26_fo_bundle_preflight", "run_stage44_historical_fo_catalog",
                 "verify_prepared_fo_replay", "verify_fo_replay_batch", "verify_fo_cash_sequence"),
     "src/nexus_titan": ("__init__",),
@@ -96,16 +97,24 @@ def write_notebook(app: Path, output: Path):
         {"id": "replay", "cell_type": "code", "execution_count": None, "outputs": [],
          "metadata": {}, "source": [
              "import json\n",
+             "def titan_result(*args):\n",
+             "    result = subprocess.run([sys.executable, '-I', '-S', str(runner), *args],\n",
+             "                            stdin=subprocess.DEVNULL, capture_output=True,\n",
+             "                            text=True, timeout=120, check=False)\n",
+             "    return result.returncode, result.stdout\n",
+             "\n",
              "def titan(*args):\n",
-             "    return subprocess.run([sys.executable, '-I', '-S', str(runner), *args],\n",
-             "                          check=True, capture_output=True, text=True).stdout\n",
+             "    code, output = titan_result(*args)\n",
+             "    if code != 0 and not (args and args[0] == 'sequence' and code == 3):\n",
+             "        raise RuntimeError('Offline command blocked; use titan_result for its status')\n",
+             "    return output\n",
              "\n",
              "print(titan('demo'), end='')\n",
              "evidence = json.loads(titan('demo', '--json'))"
          ]},
         {"id": "evidence", "cell_type": "markdown", "metadata": {}, "source": [
             "Poora replay dekhne ke liye nayi cell mein `evidence['quote_replay']` run karein. ",
-            "Apne prepared data ke inputs ke liye `print(titan('intake', '--help'))` run karein. ",
+            "Private data aur prepared inputs ke liye `print(titan('intake', '--help'))` run karein. ",
             "Demo ka P&L sirf is fabricated trade ka result hai."
         ]},
     ]

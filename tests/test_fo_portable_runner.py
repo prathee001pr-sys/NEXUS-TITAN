@@ -102,3 +102,65 @@ def test_portable_prepare_preserves_private_output_boundary(app, tmp_path):
     args[args.index("--output") + 1] = str(output)
     reply = json.loads(invoke(app, "prepare", *args[2:], code=2))
     assert reply["status"] == "BLOCKED" and not output.exists()
+
+
+def test_portable_vendor_screen_and_pair_audit(app,tmp_path):
+    args,_=raw_command(tmp_path)
+    def value(flag):
+        return args[args.index(flag)+1]
+    for role in ("futures","options"):
+        flags=("--role",role,"--csv",value("--"+role),
+               "--mapping",value("--"+role+"-map"))
+        header=json.loads(invoke(app,"screen-header",*flags))
+        assert header["status"]=="HEADER_COVERAGE_ONLY"
+        assert header["live_trading_authorized"] is False
+        rows=json.loads(invoke(app,"screen-rows",*flags,"--date",value("--date")))
+        assert rows["live_trading_authorized"] is False
+        assert rows["broker_orders_transmitted"]==0
+    pair=json.loads(invoke(app,"audit-pair",*[
+        item for flag in ("--futures","--options","--master","--futures-map",
+                          "--options-map","--date","--underlying")
+        for item in (flag,value(flag))]))
+    assert pair["live_trading_authorized"] is False
+    assert pair["broker_orders_transmitted"]==0
+
+
+@pytest.mark.parametrize("command",["screen-header","screen-rows"])
+def test_portable_screen_denies_nonregular_or_linked_files(app,tmp_path,command):
+    args,_=raw_command(tmp_path)
+    mapping=args[args.index("--futures-map")+1]
+    actual=Path(args[args.index("--futures")+1])
+    link=tmp_path/"linked.csv"
+    link.symlink_to(actual)
+    for source in (link,tmp_path):
+        flags=["--role","futures","--csv",source,"--mapping",mapping]
+        if command=="screen-rows":
+            flags+=["--date","2026-11-02"]
+        result=invoke(app,command,*flags,code=2)
+        assert str(tmp_path) not in result
+        assert json.loads(result)["status"]=="BLOCKED"
+
+
+def test_notebook_result_preserves_valid_sequence_stop(app,tmp_path):
+    from scripts.build_fo_runner import write_notebook
+    notebook=tmp_path/"runner.ipynb"
+    write_notebook(app,notebook)
+    doc=json.loads(notebook.read_text())
+    cells=["".join(c["source"]) for c in doc["cells"] if c["cell_type"]=="code"]
+    namespace={}
+    exec(cells[0],namespace)
+    try:
+        exec(cells[1],namespace)
+        args,output=raw_command(tmp_path)
+        prep=json.loads(namespace["titan"]("prepare",*args[2:]))
+        rows=[dict(folder=output.name,evidence_sha256=prep["preparation_evidence_sha256"],
+                   underlying="NIFTY",session_date="2026-11-02")]
+        digest=policy(tmp_path,rows,consecutive_loss_stop=1)
+        flags=("sequence","--root",str(tmp_path),"--policy-sha256",digest)
+        code,report=namespace["titan_result"](*flags)
+        assert code==3 and json.loads(report)["status"]=="STOPPED_RESEARCH_LIMIT"
+        assert json.loads(namespace["titan"](*flags))==json.loads(report)
+        with pytest.raises(RuntimeError,match="blocked"):
+            namespace["titan"]("verify","--root",str(output),"--evidence-sha256","0"*64)
+    finally:
+        namespace["titan_session"].cleanup()

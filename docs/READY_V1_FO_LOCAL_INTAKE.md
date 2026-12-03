@@ -208,3 +208,16 @@ open positions. Sequence drawdown is measured on flat closing cash only.
 
 See the [batch manifest](READY_V1_INDEPENDENT_REPLAY_BATCH.md) and
 [sequence policy](READY_V1_FLAT_CASH_SEQUENCE.md) formats.
+
+### Portable private-data screening
+
+The portable runner exposes `screen-header`, `screen-rows`, and
+`audit-pair` before preparation. Use COMMAND --help for exact arguments.
+The screen commands reject linked/nonregular inputs and bound reads
+(8 MiB header-screen file cap; row screen uses the declared bounded budget).
+Header coverage alone is not row validation or source authenticity.
+Notebook helper `titan_result(*args)` returns (exit code, stdout),
+with a 120-second per-command timeout. `titan(*args)` returns a valid
+sequence stop report (exit 3) without treating it as successful acceptance;
+other nonzero exit codes raise a generic error. Neither helper authorizes
+paper/live orders. No market network or private data upload is added.

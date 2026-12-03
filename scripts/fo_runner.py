@@ -15,6 +15,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "scripts")]
 
 from scripts import prepare_fo_intake, run_fo_local_intake, verify_fo_cash_sequence
 from scripts import verify_fo_replay_batch, verify_prepared_fo_replay
+from scripts import screen_fo_vendor_sample, screen_fo_vendor_rows, audit_fo_session_pair
 
 
 def _demo_report():
@@ -60,6 +61,9 @@ def demo(argv):
 
 COMMANDS = {
     "demo": (demo, "run the bundled fabricated NIFTY trade"),
+    "screen-header": (screen_fo_vendor_sample.main, "screen private vendor header coverage"),
+    "screen-rows": (screen_fo_vendor_rows.main, "validate bounded private vendor rows"),
+    "audit-pair": (audit_fo_session_pair.main, "audit private futures/options and declared contract master"),
     "prepare": (prepare_fo_intake.main, "normalize a private futures/options CSV pair"),
     "intake": (run_fo_local_intake.main, "inspect local futures and options or replay their quotes"),
     "verify": (verify_prepared_fo_replay.main, "verify and replay one pinned prepared bundle"),
