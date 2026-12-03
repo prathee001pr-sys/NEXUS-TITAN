@@ -9,6 +9,7 @@ from typing import Any
 from nexus_titan.dashboard.paper_read_model import (
     Stage50ReadOnlyPaperDashboard, unattached_stage50_dashboard,
 )
+from nexus_titan.dashboard.selected_fo_read_model import SelectedFOReadModel, unattached_selected_fo
 from nexus_titan.derivatives.options_engine import calculate_option_greeks
 from nexus_titan.research.backtest import compute_file_sha256, load_candles, run_backtest
 from nexus_titan.research.post_mortem import generate_post_mortem
@@ -29,6 +30,7 @@ class DashboardBackendService:
         options_spot_price: float | None = None,
         master_orchestrator: Any | None = None,
         stage50_paper_dashboard: Stage50ReadOnlyPaperDashboard | None = None,
+        selected_fo_dashboard: SelectedFOReadModel | None = None,
     ) -> None:
         if account is None:
             if starting_capital is None:
@@ -55,6 +57,15 @@ class DashboardBackendService:
                 "Stage50 paper read model must use the same explicit VirtualAccount instance"
             )
         self.stage50_paper_dashboard = stage50_paper_dashboard
+        if selected_fo_dashboard is not None and type(selected_fo_dashboard) is not SelectedFOReadModel:
+            raise ValueError("Explicit selected F&O read model required")
+        self.selected_fo_dashboard = selected_fo_dashboard
+
+    def get_selected_fo_status(self) -> dict[str, Any]:
+        """Separate research journal projection; never aggregate with legacy cash."""
+        if self.selected_fo_dashboard is None:
+            return unattached_selected_fo()
+        return self.selected_fo_dashboard.snapshot()
 
     def get_stage50_paper_safety(self) -> dict[str, Any]:
         """Read-only optional Stage50 data contract, never a command endpoint."""
@@ -118,6 +129,7 @@ class DashboardBackendService:
             "options_analytics": options,
             "master_integration": self.get_master_integration_status(),
             "paper_safety": self.get_stage50_paper_safety(),
+            "selected_fo": self.get_selected_fo_status(),
             "market_data": {"status": "NO_PROVIDER_CONNECTED", "live_prices": False},
             "safety": {"broker_connected": False, "live_trading_enabled": False,
                        "generated_code_execution_enabled": False},

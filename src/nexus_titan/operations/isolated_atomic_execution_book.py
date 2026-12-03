@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -245,6 +246,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             ):
                 raise Stage55SyntheticBookBlocked("Synthetic execution SQLite path is unsafe")
             canonical = db_path.resolve()
+            self._path = canonical
             for other in excluded_ledger_paths:
                 if not isinstance(other, Path):
                     raise TypeError("Excluded ledger paths must be Paths")
@@ -258,7 +260,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                 separators=(",", ":"), ensure_ascii=False,
             ).encode("utf-8")).hexdigest()
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._conn() as conn:
+            with self._conn(create=True) as conn:
                 conn.execute("""CREATE TABLE IF NOT EXISTS execution_head(
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     account_id TEXT NOT NULL, starting_cents INTEGER NOT NULL,
@@ -303,6 +305,12 @@ class Stage55IsolatedSyntheticExecutionBook:
                     "SELECT scope_sha, stopped, risk_revision FROM execution_local_risk WHERE singleton=1"
                 ).fetchone()
                 if risk is None:
+                    # A previously initialized signed scope must never silently
+                    # reset a missing stop record, even before its first order.
+                    if fo_boundary is not None and head is not None:
+                        raise Stage55SyntheticBookBlocked(
+                            "Existing signed book lacks local risk state; manual recovery required"
+                        )
                     previous = conn.execute("SELECT revision FROM execution_head WHERE singleton=1").fetchone()
                     if previous is None or previous[0] != 0:
                         raise Stage55SyntheticBookBlocked(
@@ -348,10 +356,16 @@ class Stage55IsolatedSyntheticExecutionBook:
         self._replay_checked(conn)
 
     @contextmanager
-    def _conn(self):
-        if self._path.is_symlink() or not self._path.parent.is_dir():
-            raise Stage55SyntheticBookBlocked("Synthetic DB path changed")
-        conn = sqlite3.connect(self._path, timeout=5, isolation_level=None)
+    def _conn(self, *, create=False):
+        if (any(p.is_symlink() for p in (self._path,*self._path.parents))
+                or not self._path.parent.is_dir()
+                or (not create and not self._path.is_file())):
+            raise Stage55SyntheticBookBlocked("Synthetic DB path changed or missing")
+        # Only explicit initialization may create a file. A lost active DB
+        # must not be replaced by an empty file during a read or mutation.
+        mode="rwc" if create else "rw"
+        conn = sqlite3.connect(self._path.as_uri()+"?mode="+mode, uri=True,
+                               timeout=5, isolation_level=None)
         try:
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
@@ -379,9 +393,33 @@ class Stage55IsolatedSyntheticExecutionBook:
         self._check_fo_history(conn, derived[0])
         return derived
 
+    @staticmethod
+    def _read_risk_proof(conn, seq):
+        # Check byte length inside SQLite before returning the proof to Python.
+        row = conn.execute(
+            "SELECT CASE WHEN typeof(permit_json)='text' "
+            "AND length(CAST(permit_json AS BLOB)) BETWEEN 1 AND 16384 "
+            "THEN permit_json ELSE NULL END FROM execution_fo_permits WHERE seq=?",
+            (seq,),
+        ).fetchone()
+        if row is None:
+            raise Stage55SyntheticBookBlocked("Missing persisted synthetic risk proof")
+        if row[0] is None:
+            raise Stage55SyntheticBookBlocked("Invalid persisted synthetic risk proof size or type")
+        return row[0]
+
     def _check_fo_history(self, conn, orders):
         marker = conn.execute("SELECT scope_sha,boundary_sha FROM execution_fo_boundary WHERE singleton=1").fetchone()
-        proofs = dict(conn.execute("SELECT seq,permit_json FROM execution_fo_permits").fetchall())
+        # Do not materialize an oversized or non-text proof from a damaged DB.
+        proof_rows = conn.execute(
+            "SELECT seq, CASE WHEN typeof(permit_json)='text' AND length(CAST(permit_json AS BLOB)) BETWEEN 1 AND 16384 "
+            "THEN permit_json ELSE NULL END FROM execution_fo_permits LIMIT ?", (_MAX_EVENTS+1,)
+        ).fetchall()
+        if len(proof_rows) > _MAX_EVENTS:
+            raise Stage55SyntheticBookBlocked("Bounded synthetic risk journal capacity exceeded")
+        if any(raw is None for _, raw in proof_rows):
+            raise Stage55SyntheticBookBlocked("Invalid persisted synthetic risk proof size or type")
+        proofs = dict(proof_rows)
         boundary = self._fo_boundary
         if boundary is None:
             if marker is not None or proofs:
@@ -389,7 +427,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             return
         if marker != (self._scope, boundary.digest):
             raise Stage55SyntheticBookBlocked("Mandatory F&O boundary missing or changed")
-        rows = conn.execute("SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,fee_cents,fee_buffer_cents,previous_sha FROM execution_events WHERE kind!='CANCEL' ORDER BY seq").fetchall()
+        rows = conn.execute("SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,fee_cents,fee_buffer_cents,previous_sha FROM execution_events WHERE kind!='CANCEL' ORDER BY seq LIMIT ?", (_MAX_EVENTS+1,)).fetchall()
         if set(proofs) != {r[0] for r in rows}:
             raise Stage55SyntheticBookBlocked("Synthetic F&O risk journal coverage mismatch")
         try:
@@ -415,7 +453,7 @@ class Stage55IsolatedSyntheticExecutionBook:
         events = conn.execute(
             "SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,"
             "fee_cents,fee_buffer_cents,previous_sha,event_sha "
-            "FROM execution_events ORDER BY seq"
+            "FROM execution_events ORDER BY seq LIMIT ?", (_MAX_EVENTS+1,)
         ).fetchall()
         if len(events) > _MAX_EVENTS:
             raise Stage55SyntheticBookBlocked("Bounded synthetic journal capacity exceeded")
@@ -473,10 +511,8 @@ class Stage55IsolatedSyntheticExecutionBook:
                 order['open_premium'] += qty*price
                 order['open_fees'] += fee
                 if self._fo_boundary is not None:
-                    proof=conn.execute('SELECT permit_json FROM execution_fo_permits WHERE seq=?',(seq,)).fetchone()
-                    if proof is None:
-                        raise Stage55SyntheticBookBlocked('Missing fill risk proof')
-                    order['last_fill_epoch']=SyntheticFORiskPermit.decode(proof[0]).issued_epoch
+                    proof=self._read_risk_proof(conn,seq)
+                    order['last_fill_epoch']=SyntheticFORiskPermit.decode(proof).issued_epoch
                 if order["filled"] == order["qty"]:
                     reserved -= order["fee_budget"] - order["fee_spent"]
                     order["state"] = "FILLED_SYNTHETIC"
@@ -505,10 +541,8 @@ class Stage55IsolatedSyntheticExecutionBook:
                 request=SyntheticCloseRequest(op,oid,sym,contract['contract_sha256'],qty,price,fee)
                 positions=[self._order_snapshot(k,o) for k,o in orders.items()]
                 validate_close_position(self._fo_boundary,request,positions)
-                proof=conn.execute('SELECT permit_json FROM execution_fo_permits WHERE seq=?',(seq,)).fetchone()
-                if proof is None:
-                    raise Stage55SyntheticBookBlocked('Missing close risk proof')
-                authorization=SyntheticCloseAuthorization.decode(proof[0])
+                proof=self._read_risk_proof(conn,seq)
+                authorization=SyntheticCloseAuthorization.decode(proof)
                 if authorization.quote.observed_epoch<order['last_fill_epoch']:
                     raise Stage55SyntheticBookBlocked('Close quote predates position fill')
                 held_qty=order['filled']-order['closed']
@@ -579,6 +613,17 @@ class Stage55IsolatedSyntheticExecutionBook:
                for debit in markets.values()):
             raise Stage55SyntheticBookBlocked("Selected F&O underlying committed-capital limit exceeded")
 
+    def _validated_clock_epoch(self) -> int:
+        """Accept ordinary numeric wall clocks, never coercible text or bool."""
+        try:
+            value = self._clock()
+            if (type(value) not in (int, float) or not 1 <= value <= 10**12
+                    or not math.isfinite(value)):
+                raise ValueError("Invalid clock value")
+            return int(value)
+        except Exception as exc:
+            raise Stage55SyntheticBookBlocked("Trusted synthetic clock unavailable") from exc
+
     def _write_event(self, conn, core: tuple, hashed: str) -> None:
         """Patchable test seam to simulate a crash before commit."""
         conn.execute("INSERT INTO execution_events VALUES (?,?,?,?,?,?,?,?,?,?,?)", (*core, hashed))
@@ -645,8 +690,8 @@ class Stage55IsolatedSyntheticExecutionBook:
                         raise Stage55SyntheticBookBlocked("Idempotency ID conflicts with committed operation")
                     if kind=='CLOSE':
                         seq,old_tip=conn.execute('SELECT seq,previous_sha FROM execution_events WHERE operation_id=?',(op,)).fetchone()
-                        stored=conn.execute('SELECT permit_json FROM execution_fo_permits WHERE seq=?',(seq,)).fetchone()
-                        if stored is None or close_authorization.encode()!=stored[0]:
+                        stored=self._read_risk_proof(conn,seq)
+                        if close_authorization.encode()!=stored:
                             raise Stage55SyntheticBookBlocked('Exact authenticated committed close retry required')
                         verify_close_authorization(self._fo_boundary,close_authorization,close_request,
                             scope=self._scope,revision=seq-1,tip=old_tip,
@@ -668,7 +713,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                 if rev >= _MAX_EVENTS:
                     raise Stage55SyntheticBookBlocked("Synthetic journal capacity reached")
                 if kind=='CLOSE':
-                    now=int(self._clock())
+                    now=self._validated_clock_epoch()
                     verify_close_authorization(self._fo_boundary,close_authorization,close_request,
                         scope=self._scope,revision=rev,tip=previous,risk_revision=risk_row[2],now_epoch=now)
                     position=validate_close_position(self._fo_boundary,close_request,
@@ -677,7 +722,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                         raise Stage55SyntheticBookBlocked('Close quote predates position fill')
                 elif self._fo_boundary is not None and kind != "CANCEL":
                     operation = SyntheticFOOperation(kind, op, oid, symbol, qty, price, fee, buffer)
-                    now = int(self._clock())
+                    now = self._validated_clock_epoch()
                     self._fo_boundary.verify(
                         risk_permit, operation, scope=self._scope, revision=rev,
                         tip=previous, risk_revision=risk_row[2], now_epoch=now,
@@ -843,7 +888,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked('Selected synthetic F&O account required for MTM')
         try:
             return value_positions(self._fo_boundary,self.snapshot_local_synthetic_portfolio(),quotes,
-                                   now_epoch=int(self._clock()))
+                                   now_epoch=self._validated_clock_epoch())
         except SyntheticFORiskBlocked as exc:
             raise Stage55SyntheticBookBlocked('Synthetic valuation denied: '+str(exc)) from exc
 
@@ -852,7 +897,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked('Selected F&O boundary required')
         snapshot=self.snapshot_local_synthetic_portfolio()
         try:
-            valuation=value_positions(self._fo_boundary,snapshot,quotes,now_epoch=int(self._clock()))
+            valuation=value_positions(self._fo_boundary,snapshot,quotes,now_epoch=self._validated_clock_epoch())
         except SyntheticFORiskBlocked as exc:
             raise Stage55SyntheticBookBlocked('Synthetic performance valuation denied: '+str(exc)) from exc
         return snapshot,valuation
@@ -871,7 +916,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                 ).fetchone()
                 if (risk is None or risk[0] != self._scope
                         or type(risk[1]) is not int or risk[1] not in (0, 1)
-                        or type(risk[2]) is not int or risk[2] < 0):
+                        or type(risk[2]) is not int or not 0 <= risk[2] <= 100000):
                     raise Stage55SyntheticBookBlocked("Snapshot local risk state invalid")
                 rows = []
                 total_held = 0
@@ -903,17 +948,19 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked("Local portfolio snapshot unavailable") from exc
 
     def inspect_local_synthetic_risk_state(self) -> Stage82LocalSyntheticRiskState:
-        """Read local same-DB stop flag; NOT authenticated owner/risk telemetry."""
+        """Read one coherent same-DB snapshot; NOT authenticated risk telemetry."""
         try:
             with self._conn() as conn:
+                conn.execute("BEGIN")
                 ledger = self._replay_checked(conn)
                 row = conn.execute(
                     "SELECT scope_sha, stopped, risk_revision FROM execution_local_risk WHERE singleton=1"
                 ).fetchone()
                 if (row is None or row[0] != self._scope
                         or type(row[1]) is not int or row[1] not in (0, 1)
-                        or type(row[2]) is not int or row[2] < 0):
+                        or type(row[2]) is not int or not 0 <= row[2] <= 100000):
                     raise Stage55SyntheticBookBlocked("Local synthetic risk state unavailable")
+                conn.commit()
                 return Stage82LocalSyntheticRiskState(
                     account_id=self.account_id, kill_switch_active=bool(row[1]),
                     risk_revision=row[2], book_revision=ledger[5],
@@ -974,7 +1021,14 @@ class Stage55IsolatedSyntheticExecutionBook:
     def inspect(self) -> Stage55SyntheticStatus:
         try:
             with self._conn() as conn:
+                conn.execute("BEGIN")
                 orders, cash, held, notional, fees, rev, tip = self._replay_checked(conn)
+                risk=conn.execute("SELECT scope_sha,stopped,risk_revision FROM execution_local_risk WHERE singleton=1").fetchone()
+                if (risk is None or risk[0]!=self._scope or type(risk[1]) is not int
+                        or risk[1] not in (0,1) or type(risk[2]) is not int
+                        or not 0<=risk[2]<=100000):
+                    raise Stage55SyntheticBookBlocked("Local risk state invalid")
+                conn.commit()
             counts = {state: sum(x["state"] == state for x in orders.values())
                       for state in ("PENDING_SYNTHETIC", "PARTIAL_SYNTHETIC",
                                     "FILLED_SYNTHETIC", "CANCELLED_SYNTHETIC")}

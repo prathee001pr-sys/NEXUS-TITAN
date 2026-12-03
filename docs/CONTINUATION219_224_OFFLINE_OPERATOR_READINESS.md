@@ -75,7 +75,7 @@ descriptions may predate later fixes; close only after current acceptance eviden
 ## Ready v1.0: selected F&O lifecycle acceptance
 
 The default operator smoke now has five checks. It includes the fixed
-31-case F&O synthetic acceptance suite. Run it directly from the checkout.
+68-case F&O synthetic acceptance suite. Run it directly from the checkout.
 
 ```sh
 python scripts/run_fo_offline_acceptance.py
@@ -92,3 +92,80 @@ data, broker reconciliation, real-data paper results or deployment.
 No operator capital, provider credentials or real historical data is used.
 
 The fixed cases include local quote replay, partial entry and exit, and zero-cash exits. The receipt checks every selected case and parameter identity. See the [local F&O intake guide](READY_V1_FO_LOCAL_INTAKE.md#replay-one-long-option-against-quoted-depth).
+
+
+## Combined candidate: expanded 68-case F&O acceptance
+
+The previous 31 fixed cases are retained. The combined branch adds 37
+existing regression scenario identities to the same fixed runner:
+14 prepared-source/replay and integrity checks, 2 cross-market restart
+checks, 11 portfolio quantity/configuration checks, 4 clock/transaction
+recovery checks, and 6 read-only selected-account dashboard checks.
+The single-command readiness runner requires all 68 identities to pass;
+a stale 31-case receipt, skipped case, substitute identity or malformed
+receipt is not acceptable. Receipt XML is bounded and UTF-8 only, with
+DTD/entity declarations rejected.
+
+These are selected synthetic regression scenarios, not the complete
+test suite, an externally authenticated receipt, or real-data trading
+acceptance. The exact combined commit must pass hosted regression and
+Secret Scan. The existing PWA host attachment, real licensed data,
+global risk/capital authority and forward paper-trading trial remain
+unverified. No change to risk thresholds, main, or live permission.
+
+## Combined candidate: 103-case acceptance expansion
+
+The previous 68-case combined checkpoint, including the private intake
+CLI and monthly descriptive research, passed hosted CI and Secret Scan
+at 4cc889310931cf635c591b340d63d215b10e2072 (PR run 47057990325).
+The runner now pins 35 additional scenario identities: 8 fixed directional
+label diagnostics, 10 independent replay batch cases, 3 private CLI cases,
+5 monthly source-profile cases, and 9 numeric/transaction/write hardening
+cases. All 103 must pass without missing, substituted or skipped cases.
+A stale 31- or 68-case receipt cannot satisfy the current acceptance gate.
+The workflow still runs the existing full regression and operator smoke.
+No market network request in the added selected tests; all use fabricated
+fixtures. No private data, credentials, global risk/capital authority,
+real backtest, deployed PWA, strategy promotion or live permission is
+certified by this suite. Exact-head CI is required.
+
+## Combined candidate: 127-case acceptance
+
+The previous exact head 275c94479f06b1322606e384c734495a6dceb05a passed
+PR regression and Secret Scan (CI 47060140766). The expanded fixed suite
+adds 24 scenario identities for serial flat-only cash carry, limits,
+open-position rejection, concurrent selected-ledger readers/writers, and
+reconciliation of individual modeled fills and fees. Older 103-case
+receipts are insufficient. No real trading or portfolio performance is
+certified; a successful local smoke remains research-only. Exact-head CI
+required. Global multi-ledger risk and deployed owner PWA remain open.
+
+## Combined candidate: 138-case acceptance and private recovery
+
+Previous exact head 9ae113244a75282a5755f3634c83b6f278d9002b passed
+push regression on Python 3.11/3.12/3.13 (run 47088267098). This adds
+11 mandatory recovery/path safety scenarios. Existing selected book
+runtime connections use explicit read-write existing-file mode; only
+constructor initialization can create a new DB. Original canonical path
+is retained across working-directory changes. Legacy inspect rejects
+malformed risk state. A bounded private SQLite backup is verified using
+the original book scope and retained digest. Backup is not encrypted;
+no overwrite, active restore, new account authorization, cross-ledger
+risk or actual host disaster recovery is certified. Exact-head CI required.
+
+## Combined candidate: 145-case recovery acceptance
+
+The 138-case head failed regression on the older Stage82 test expecting a
+healthy revision display despite deliberately corrupted risk scope. The
+corrected test now asserts blocked public status and independently checks
+zero journal mutation; the fail-closed implementation is retained.
+Optional AES-256-GCM checkpoint support uses cryptography through the
+recovery/dev extra. The 145-case runner adds five encrypted recovery
+scenarios and two selected-account restart scenarios. A missing risk row
+in an existing signed book (even revision zero) is not reinitialized.
+An actual child process exits without commit after modifying local SQLite
+rows; reopening must preserve the signed journal and stop state. This is
+an uncommitted-transaction process-exit rehearsal, not power-loss or host
+disaster recovery. Development extra required for the expanded acceptance.
+No active restore, global capital/risk authority, or live trading.
+Exact-head CI required.

@@ -38,6 +38,84 @@ GROUPS = (
      ("zero-entry", "below-one-lot", "partial-buy", "zero-exit", "partial-exit")),
     ("tests/test_fo_quote_replay.py", "test_example_cli_and_missing_depth_are_actionable", ()),
     ("tests/test_options_order_reconciliation.py", "test_roundtrip_cash_cannot_go_one_paisa_negative_but_can_sell_from_zero", ()),
+    ("tests/test_fo_prepare_intake.py", "test_prepared_source_to_replay_reconciliation", ("NIFTY-CE", "NIFTY-PE", "BANKNIFTY-CE", "BANKNIFTY-PE")),
+    ("tests/test_fo_prepare_intake.py", "test_prepared_replay_respects_source_depth", ("0-500-NO_ENTRY_FILL-0", "500-0-OPEN_POSITION-50")),
+    ("tests/test_fo_prepare_intake.py", "test_pinned_prepared_runner_uses_isolated_copy", ()),
+    ("tests/test_fo_prepare_intake.py", "test_pinned_runner_rejects_changed_bytes_before_replay", ("depth.json", "replay.json", "future/future.csv", "options/chain_0.csv", "preparation-evidence.json")),
+    ("tests/test_fo_prepare_intake.py", "test_pinned_runner_rejects_missing_file_and_wrong_digest", ()),
+    ("tests/test_fo_prepare_intake.py", "test_pinned_runner_rejects_rehashed_promotion_claim", ()),
+    ("tests/test_fo_cross_market_restart_acceptance.py", "test_restart_preserves_cross_market_capital_and_veto", ("NIFTY-BANKNIFTY", "BANKNIFTY-NIFTY")),
+    ("tests/test_portfolio_risk_freeze_hardening.py", "test_freeze_never_allows_odd_lot", ("24-0", "25-25", "26-25", "49-25", "50-50", "62-50", "249-200", "250-200")),
+    ("tests/test_portfolio_risk_freeze_hardening.py", "test_whole_lots_both_directions", ("BUY-95", "SELL-105")),
+    ("tests/test_portfolio_risk_freeze_hardening.py", "test_wrong_configuration_and_false_spec_deny", ()),
+    ("tests/test_fo_clock_transaction_hardening.py", "test_wall_clock_failure_blocks_reservation", ()),
+    ("tests/test_fo_clock_transaction_hardening.py", "test_bad_clock_blocks_valuation_but_not_protective_cancel", ()),
+    ("tests/test_fo_clock_transaction_hardening.py", "test_event_insert_fault_rolls_back_signed_transaction", ()),
+    ("tests/test_fo_clock_transaction_hardening.py", "test_journal_limit_applies_before_reopening", ()),
+    ("tests/test_selected_fo_dashboard_read_model.py", "test_default_dashboard_is_unattached", ()),
+    ("tests/test_selected_fo_dashboard_read_model.py", "test_selected_account_separate_from_legacy", ()),
+    ("tests/test_selected_fo_dashboard_read_model.py", "test_open_position_without_marks_has_no_equity", ()),
+    ("tests/test_selected_fo_dashboard_read_model.py", "test_kill_switch_persists_in_display_after_restart", ()),
+    ("tests/test_selected_fo_dashboard_read_model.py", "test_tampered_source_removes_balances", ()),
+    ("tests/test_selected_fo_dashboard_read_model.py", "test_unprotected_legacy_book_cannot_attach", ()),
+    ("tests/test_remote_history_directional.py", "test_fixed_rule_known_direction_and_neutral", ("up", "down", "flat")),
+    ("tests/test_remote_history_directional.py", "test_daily_reset_incomplete_profile_and_no_overnight_target", ()),
+    ("tests/test_remote_history_directional.py", "test_future_target_changes_only_outcome_not_origin_prediction", ()),
+    ("tests/test_remote_history_directional.py", "test_exact_tie_and_decimal_context", ()),
+    ("tests/test_remote_history_directional.py", "test_flat_target_is_a_miss", ()),
+    ("tests/test_remote_history_directional.py", "test_network_denied_before_fetch", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_multiple_cases_separate_market_capital_and_no_fill", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_tampered_second_bundle_blocks_complete_batch", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_wrong_manifest_digest_blocks_before_replay", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_false_authority_and_bad_economics_block", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_no_case_path_or_market_data_in_cli_failure", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_bad_plan_blocked_before_first_replay", ("duplicate", "unordered", "identity", "digest", "path")),
+    ("tests/test_private_fo_replay_cli.py", "test_single_command_replays_verified_private_bundle", ()),
+    ("tests/test_private_fo_replay_cli.py", "test_prepare_only_still_supported_and_no_overwrite", ()),
+    ("tests/test_private_fo_replay_cli.py", "test_replay_failure_does_not_claim_success", ()),
+    ("tests/test_remote_history_monthly.py", "test_monthly_profile_excludes_incomplete_dates_and_no_overnight_returns", ()),
+    ("tests/test_remote_history_monthly.py", "test_two_complete_dates_exclude_overnight_changes", ()),
+    ("tests/test_remote_history_monthly.py", "test_no_complete_dates_does_not_fabricate_correlation", ()),
+    ("tests/test_remote_history_monthly.py", "test_spot_seven_columns_missing_volume_not_zero", ()),
+    ("tests/test_remote_history_monthly.py", "test_futures_missing_volume_remains_blocked", ()),
+    ("tests/test_ready_v1_consolidated_hardening.py", "test_decimal_context_cannot_change_tick_rounding", ()),
+    ("tests/test_ready_v1_consolidated_hardening.py", "test_deep_close_proof_denied", ()),
+    ("tests/test_ready_v1_consolidated_hardening.py", "test_overlong_reference_denied", ()),
+    ("tests/test_ready_v1_consolidated_hardening.py", "test_bundle_writer_returns_independent_digest_and_no_overwrite", ()),
+    ("tests/test_ready_v1_consolidated_hardening.py", "test_wrong_bundle_inventory_never_creates_directory", ()),
+    ("tests/test_ready_v1_consolidated_hardening.py", "test_failed_bundle_write_leaves_no_valid_entrypoint", ("future.json", "intake.json")),
+    ("tests/test_ready_v1_consolidated_hardening.py", "test_nonnegative_slippage_buffer_does_not_increase_size", ("BUY-95", "SELL-105")),
+    ("tests/test_fo_flat_cash_sequence.py", "test_actual_replay_carries_cash_not_reset_balances", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_loss_stop_prevents_next_replay", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_drawdown_stop_prevents_next_replay", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_filled_entry_debit_cap_rejects_projection", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_no_fill_keeps_cash_unchanged", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_same_date_cross_market_cases_blocked", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_tampered_later_source_rejects_batch", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_unresolved_inventory_blocks_cash_carry", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_invalid_policy_denied_before_replay", ("initial_cash_paise-True", "initial_cash_paise-0", "max_filled_entry_debit_bps-10001", "closed_drawdown_stop_bps-0", "consecutive_loss_stop-1.5")),
+    ("tests/test_fo_concurrent_selected_ledger.py", "test_reader_retains_one_revision_during_concurrent_commit", ("inspect", "inspect_local_synthetic_risk_state")),
+    ("tests/test_fo_concurrent_selected_ledger.py", "test_concurrent_signed_writers_only_one_capital_reservation", ("distinct", "duplicate")),
+    ("tests/test_fo_concurrent_selected_ledger.py", "test_overlimit_risk_revision_cannot_be_displayed_or_used", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_leg_accounting_mismatch_denied", ("entry-cash", "entry-inventory", "exit-cash", "exit-inventory", "fee-total", "entry-notional")),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_checkpoint_preserves_signed_hold_and_stop", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_old_checkpoint_never_claims_current_balance", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_existing_directory_never_overwritten", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_changed_checkpoint_digest_denied", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_rehashed_damaged_journal_denied", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_other_original_scope_cannot_verify_checkpoint", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_invalid_source_risk_state_blocks_export", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_page_budget_blocks_before_output", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_missing_active_db_never_recreated_by_reads", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_corrupted_risk_state_blocks_legacy_integrity_view", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_relative_path_does_not_follow_changed_working_directory", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_missing_stop_record_on_empty_signed_book_blocks_reopen", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_process_exit_before_commit_preserves_signed_journal", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_encrypted_roundtrip_preserves_hold_and_stop", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_wrong_key_and_rehashed_ciphertext_rejected", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_nonce_changes_for_same_snapshot", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_other_scope_rejected_with_same_backup_key", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_existing_output_not_overwritten", ()),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)
@@ -50,9 +128,12 @@ MAX_XML_BYTES = 256_000
 def validate_xml(raw):
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_XML_BYTES:
         raise ValueError("bounded acceptance receipt required")
-    if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
-        raise ValueError("unsupported XML declaration")
-    tree = ET.fromstring(raw)
+    # Require the UTF-8 pytest receipt profile before screening declarations.
+    # Otherwise UTF-16 can hide a DTD from a byte-level ASCII search.
+    decoded = raw.decode("utf-8")
+    if "\x00" in decoded or "<!DOCTYPE" in decoded.upper() or "<!ENTITY" in decoded.upper():
+        raise ValueError("unsupported XML declaration or encoding")
+    tree = ET.fromstring(decoded)
     suites = [tree] if tree.tag == "testsuite" else list(tree) if tree.tag == "testsuites" else []
     if len(suites) != 1 or suites[0].tag != "testsuite":
         raise ValueError("expected one acceptance suite")

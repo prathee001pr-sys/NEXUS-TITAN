@@ -32,7 +32,7 @@ CHECKS = (
       "live_orders_transmitted": 0}, 60),
     ("fo_lifecycle_acceptance", ("scripts/run_fo_offline_acceptance.py",),
      {"schema": "titan.fo.operator.synthetic-acceptance.v1",
-      "status": "SYNTHETIC_ACCEPTANCE_PASSED", "expected_cases": 31, "passed_cases": 31,
+      "status": "SYNTHETIC_ACCEPTANCE_PASSED", "expected_cases": 145, "passed_cases": 145,
       "actual_market_data_verified": False, "realistic_fo_backtest_verified": False,
       "global_risk_veto_verified": False, "global_capital_authority_verified": False,
       "paper_order_authorized": False, "production_ready": False,

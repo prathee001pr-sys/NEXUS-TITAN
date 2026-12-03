@@ -107,7 +107,14 @@ def test_bad_scope_or_missing_risk_table_block_direct_writes(tmp_path):
         conn.execute("UPDATE execution_local_risk SET scope_sha=?", ("0"*64,))
     with pytest.raises(Stage55SyntheticBookBlocked, match="kill-switch state|risk state"):
         reserve(a)
-    assert a.inspect().revision == 0
+    status=a.inspect()
+    assert not status.local_integrity_verified
+    assert status.revision is None and status.cash_cents is None
+    # Verify no mutation directly, without treating corrupted risk as healthy.
+    from contextlib import closing
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT revision FROM execution_head WHERE singleton=1").fetchone()==(0,)
+        assert conn.execute("SELECT COUNT(*) FROM execution_events").fetchone()==(0,)
 
 
 def test_local_kill_race_serialization_on_same_sqlite(tmp_path):

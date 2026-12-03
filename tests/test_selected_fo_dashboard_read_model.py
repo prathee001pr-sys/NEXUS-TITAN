@@ -1,0 +1,106 @@
+"""Read-only dashboard projection of the actual selected synthetic account."""
+from contextlib import closing
+from dataclasses import replace
+import json
+from pathlib import Path
+import runpy
+import sqlite3
+
+import pytest
+
+from nexus_titan.dashboard.api_service import DashboardBackendService
+from nexus_titan.dashboard.selected_fo_read_model import SelectedFOReadModel
+from nexus_titan.operations.fo_risk_boundary import SyntheticFOOperation
+from nexus_titan.operations.isolated_atomic_execution_book import Stage55IsolatedSyntheticExecutionBook
+from nexus_titan.virtual.order_manager import VirtualAccount
+
+helper=runpy.run_path(str(Path(__file__).parent/"helpers/fo_synthetic_fixture.py"))
+environment,opening,issue,execute,reopen=(
+    helper[k] for k in ("environment","opening","issue","execute","reopen"))
+
+
+def test_default_dashboard_is_unattached(tmp_path):
+    service=DashboardBackendService(VirtualAccount("LEGACY",1000),tmp_path/"missing.csv")
+    status=service.get_selected_fo_status()
+    assert status["status"]=="NOT_ATTACHED" and status["account"] is None
+    assert status["live_trading_enabled"] is False
+    assert service.get_system_telemetry()["selected_fo"]==status
+
+
+def test_selected_account_separate_from_legacy(tmp_path):
+    env=environment(tmp_path)
+    legacy=VirtualAccount("LEGACY",1000)
+    service=DashboardBackendService(legacy,tmp_path/"missing.csv",
+                                    selected_fo_dashboard=SelectedFOReadModel(env["book"]))
+    before=env["book"].snapshot_local_synthetic_portfolio()
+    op=opening(env)
+    execute(env,op,issue(env,op))
+    after=env["book"].snapshot_local_synthetic_portfolio()
+    status=service.get_system_telemetry()["selected_fo"]
+    assert status["account"]["initial_cents"]==before.initial_cents
+    assert status["account"]["reserved_cents"]==after.reserved_cents>0
+    assert status["account"]["available_cents"]==after.available_cents
+    assert status["combined_legacy_account_cash_cents"] is None
+    assert legacy.current_capital==1000
+    assert status["journal_revision"]==after.journal_revision
+    assert env["book"].snapshot_local_synthetic_portfolio()==after
+    assert status["paper_order_actions_enabled"] is status["live_trading_enabled"] is False
+    assert "order_id" not in json.dumps(status) and env["key"].hex() not in json.dumps(status)
+
+
+def test_open_position_without_marks_has_no_equity(tmp_path):
+    env=environment(tmp_path)
+    op=opening(env)
+    execute(env,op,issue(env,op))
+    fill=SyntheticFOOperation("FILL","fill",op.order_id,quantity=op.quantity,price_cents=op.price_cents)
+    execute(env,fill,issue(env,fill))
+    status=SelectedFOReadModel(env["book"]).snapshot()
+    assert status["status"]=="LOCAL_SYNTHETIC_REVIEW_ONLY"
+    assert status["account"]["open_positions"]==1
+    assert status["account"]["synthetic_equity_cents"] is None
+    assert status["account"]["unrealized_net_pnl_cents"] is None
+
+
+def test_kill_switch_persists_in_display_after_restart(tmp_path):
+    env=environment(tmp_path)
+    env["book"].set_local_synthetic_kill_switch(active=True,operation_id="stop")
+    status=SelectedFOReadModel(reopen(env)).snapshot()
+    assert status["status"]=="LOCAL_SYNTHETIC_STOPPED"
+    assert status["risk"]["kill_switch_active"] is True
+    assert status["global_risk_veto_verified"] is False
+
+
+def test_tampered_source_removes_balances(tmp_path):
+    env=environment(tmp_path)
+    op=opening(env)
+    execute(env,op,issue(env,op))
+    view=SelectedFOReadModel(env["book"])
+    assert view.snapshot()["account"] is not None
+    with closing(sqlite3.connect(env["path"])) as db,db:
+        db.execute("DELETE FROM execution_fo_permits")
+    result=view.snapshot()
+    assert result["status"]=="BLOCKED_LOCAL_EVIDENCE"
+    assert result["account"] is result["risk"] is result["journal_revision"] is None
+    assert str(tmp_path) not in json.dumps(result)
+
+
+@pytest.mark.parametrize("changes",[
+    {"paper_order_authorized":True},{"real_market_data_authenticated":True},
+    {"cross_ledger_authority_verified":True},{"broker_orders_transmitted":False},
+    {"reserved_cents":1},{"gross_entry_commitment_cents":1},{"kill_switch_active":1},
+])
+def test_malformed_snapshot_blocks_display(tmp_path,monkeypatch,changes):
+    env=environment(tmp_path)
+    bad=replace(env["book"].snapshot_local_synthetic_portfolio(),**changes)
+    monkeypatch.setattr(env["book"],"snapshot_local_synthetic_portfolio",lambda:bad)
+    result=SelectedFOReadModel(env["book"]).snapshot()
+    assert result["status"]=="BLOCKED_LOCAL_EVIDENCE" and result["account"] is None
+
+
+def test_unprotected_legacy_book_cannot_attach(tmp_path):
+    book=Stage55IsolatedSyntheticExecutionBook(db_path=tmp_path/"legacy.db",
+                                                account_id="legacy",starting_cents=100000)
+    with pytest.raises(ValueError,match="selected signed"):
+        SelectedFOReadModel(book)
+    with pytest.raises(ValueError,match="read model"):
+        DashboardBackendService(VirtualAccount("LEGACY",1000),selected_fo_dashboard=object())

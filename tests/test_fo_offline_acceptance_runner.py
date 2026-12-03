@@ -21,7 +21,7 @@ def fixture():
 
 def test_complete_fixed_case_set_required():
     tree,_=fixture()
-    assert runner.EXPECTED_CASES==31
+    assert runner.EXPECTED_CASES==145
     assert len(runner.validate_xml(ET.tostring(tree)))==64
 
 
@@ -74,3 +74,20 @@ def test_runner_excludes_credentials_and_stops_on_failure(monkeypatch):
     result=runner.run_acceptance()
     assert result["status"]=="BLOCKED" and result["passed_cases"]==0
     assert result["production_ready"] is False and result["live_trading_authorized"] is False
+
+
+@pytest.mark.parametrize("old_count",[31,68,103,127,138])
+def test_legacy_case_receipt_cannot_pass(old_count):
+    tree,suite=fixture()
+    suite.set("tests",str(old_count))
+    for case in list(suite)[old_count:]:
+        suite.remove(case)
+    with pytest.raises(ValueError,match="incomplete"):
+        runner.validate_xml(ET.tostring(tree))
+
+
+@pytest.mark.parametrize("encoding",["utf-16","utf-16-le","utf-16-be","utf-32"])
+def test_non_utf8_receipt_blocks_hidden_declarations(encoding):
+    raw='<!DOCTYPE a [<!ENTITY x "synthetic">]><a>&x;</a>'.encode(encoding)
+    with pytest.raises(ValueError):
+        runner.validate_xml(raw)

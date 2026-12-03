@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Context, Decimal, DecimalException, ROUND_HALF_UP, localcontext
 from typing import Literal
 
 
@@ -49,17 +49,32 @@ class PreTradeRiskResult:
     reason: str
 
 
+def _finite(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def round_to_tick(price: float, tick_size: float = 0.05) -> float:
     """Round a price deterministically to the nearest exchange valid tick using Decimal arithmetic."""
     if isinstance(price, bool) or isinstance(tick_size, bool) or not isinstance(price, (int, float)) or not isinstance(tick_size, (int, float)):
         raise ValueError("price and tick_size must be numeric.")
-    if not (math.isfinite(price) and math.isfinite(tick_size)) or tick_size <= 0:
+    if not (_finite(price) and _finite(tick_size)) or tick_size <= 0:
         raise ValueError("price must be finite and tick_size must be positive.")
     d_price = Decimal(str(price))
     d_tick = Decimal(str(tick_size))
-    steps = (d_price / d_tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    rounded = (steps * d_tick).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-    return float(rounded)
+    # Do not inherit a caller's mutable Decimal precision or rounding traps.
+    try:
+        with localcontext(Context(prec=80)):
+            steps = (d_price / d_tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            rounded = (steps * d_tick).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            result = float(rounded)
+        if not math.isfinite(result):
+            raise ValueError("Rounded price outside numeric range.")
+        return result
+    except (DecimalException, OverflowError) as exc:
+        raise ValueError("Unsupported price/tick precision.") from exc
 
 
 class PortfolioRiskManager:
@@ -82,9 +97,12 @@ class PortfolioRiskManager:
         side: Literal["BUY", "SELL"] = "BUY",
     ) -> PreTradeRiskResult:
         """Run pre-trade risk checks including lot rounding, freeze qty, and circuit breakers."""
-        spec = spec or DEFAULT_INSTRUMENT_SPECS["EQUITY_DEFAULT"]
+        if spec is None:
+            spec = DEFAULT_INSTRUMENT_SPECS["EQUITY_DEFAULT"]
+        if not isinstance(spec, InstrumentSpec) or not isinstance(self.config, PortfolioRiskConfig):
+            return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Invalid risk or instrument configuration.")
         for val in (capital, current_exposure, realized_daily_loss_pct, entry_price, stop_price, current_drawdown_pct):
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            if not _finite(val):
                 return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Inputs must be finite numbers.")
         if capital <= 0 or entry_price <= 0:
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Capital and entry price must be positive.")
@@ -95,8 +113,9 @@ class PortfolioRiskManager:
         if isinstance(consecutive_losses, bool) or not isinstance(consecutive_losses, int) or consecutive_losses < 0:
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "consecutive_losses must be a non-negative integer.")
         if (not isinstance(spec.lot_size, int) or isinstance(spec.lot_size, bool) or spec.lot_size < 1
-                or not math.isfinite(spec.tick_size) or spec.tick_size <= 0
-                or not isinstance(spec.max_lots_per_trade, int) or spec.max_lots_per_trade < 1):
+                or not _finite(spec.tick_size) or spec.tick_size <= 0
+                or type(spec.max_lots_per_trade) is not int or spec.max_lots_per_trade < 1
+                or type(spec.freeze_quantity) is not int or spec.freeze_quantity < 1):
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Instrument lot/tick configuration is invalid.")
         if not isinstance(side, str) or side.upper() not in ("BUY", "SELL"):
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "side must be BUY or SELL.")
@@ -104,20 +123,27 @@ class PortfolioRiskManager:
             self.config.max_risk_per_trade_pct, self.config.max_portfolio_exposure_pct,
             self.config.daily_loss_limit_pct, self.config.max_drawdown_limit_pct,
         )
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in cfg_values):
+        if any(not _finite(v) for v in cfg_values):
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Risk configuration must contain finite numbers.")
         if not (
             0 < self.config.max_risk_per_trade_pct <= 100
             and 0 < self.config.max_portfolio_exposure_pct <= 100
             and 0 < self.config.daily_loss_limit_pct <= 100
             and 0 < self.config.max_drawdown_limit_pct <= 100
+            and type(self.config.max_concurrent_positions) is int
             and self.config.max_concurrent_positions >= 1
+            and type(self.config.consecutive_loss_limit) is int
             and self.config.consecutive_loss_limit >= 1
         ):
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Risk configuration is outside supported limits.")
 
-        clean_entry = round_to_tick(entry_price, spec.tick_size)
-        clean_stop = round_to_tick(stop_price, spec.tick_size)
+        try:
+            clean_entry = round_to_tick(entry_price, spec.tick_size)
+            clean_stop = round_to_tick(stop_price, spec.tick_size)
+        except ValueError:
+            return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Unsupported price/tick precision.")
+        if clean_entry <= 0:
+            return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Rounded entry must remain positive.")
         is_buy = side.upper() == "BUY"
         if is_buy:
             if clean_stop <= 0 or clean_stop >= clean_entry:
@@ -138,19 +164,29 @@ class PortfolioRiskManager:
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, f"Max concurrent positions ({self.config.max_concurrent_positions}) reached.")
 
         risk_budget = capital * (self.config.max_risk_per_trade_pct / 100.0)
-        raw_quantity = math.floor(risk_budget / risk_per_share)
         max_allowed_exposure = capital * (self.config.max_portfolio_exposure_pct / 100.0)
         remaining_exposure = max(0.0, max_allowed_exposure - current_exposure)
-        exposure_cap_qty = math.floor(remaining_exposure / clean_entry)
+        by_risk = risk_budget / risk_per_share
+        by_exposure = remaining_exposure / clean_entry
+        if not (_finite(by_risk) and _finite(by_exposure)):
+            return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop, "Risk arithmetic exceeds supported range.")
+        raw_quantity = math.floor(by_risk)
+        exposure_cap_qty = math.floor(by_exposure)
         target_qty = min(raw_quantity, exposure_cap_qty)
         lot_rounded_qty = (target_qty // spec.lot_size) * spec.lot_size
         max_allowed_qty = min(spec.max_lots_per_trade * spec.lot_size, getattr(spec, "freeze_quantity", 100000))
-        final_qty = min(lot_rounded_qty, max_allowed_qty)
+        # A freeze quantity is a unit ceiling, not necessarily a lot multiple.
+        final_qty = (min(lot_rounded_qty, max_allowed_qty) // spec.lot_size) * spec.lot_size
 
         if final_qty < spec.lot_size:
             return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop,
                 f"Capital or risk budget too small for minimum 1 lot ({spec.lot_size} units).")
-        total_risk = round(final_qty * risk_per_share, 2)
+        try:
+            total_risk = round(final_qty * risk_per_share, 2)
+        except OverflowError:
+            return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop, "Risk arithmetic exceeds supported range.")
+        if not _finite(total_risk):
+            return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop, "Risk arithmetic exceeds supported range.")
         return PreTradeRiskResult(
             approved=True, quantity=final_qty, risk_amount=total_risk,
             effective_entry=clean_entry, effective_stop=clean_stop,
