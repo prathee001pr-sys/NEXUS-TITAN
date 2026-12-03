@@ -382,9 +382,15 @@ class Stage55IsolatedSyntheticExecutionBook:
 
     def _check_fo_history(self, conn, orders):
         marker = conn.execute("SELECT scope_sha,boundary_sha FROM execution_fo_boundary WHERE singleton=1").fetchone()
-        proof_rows = conn.execute("SELECT seq,permit_json FROM execution_fo_permits LIMIT ?", (_MAX_EVENTS+1,)).fetchall()
+        # Do not materialize an oversized or non-text proof from a damaged DB.
+        proof_rows = conn.execute(
+            "SELECT seq, CASE WHEN typeof(permit_json)='text' AND length(permit_json) BETWEEN 1 AND 16384 "
+            "THEN permit_json ELSE NULL END FROM execution_fo_permits LIMIT ?", (_MAX_EVENTS+1,)
+        ).fetchall()
         if len(proof_rows) > _MAX_EVENTS:
             raise Stage55SyntheticBookBlocked("Bounded synthetic risk journal capacity exceeded")
+        if any(raw is None for _, raw in proof_rows):
+            raise Stage55SyntheticBookBlocked("Invalid persisted synthetic risk proof size or type")
         proofs = dict(proof_rows)
         boundary = self._fo_boundary
         if boundary is None:
