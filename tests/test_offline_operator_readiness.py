@@ -16,6 +16,8 @@ def valid_report(name, expected):
     obj=dict(expected)
     if name=="historical_research":
         obj["synthetic_historical_backtests"]=[{"market_realism_verified":False,"strategies":8}]*2
+    elif name=="fo_lifecycle_acceptance":
+        obj["receipt_sha256"]="a"*64
     elif name=="python_profile":
         obj["profile"]=[{"live_trading_authorized":False,"rust_rewrite_authorized":False,
                          "real_market_latency_verified":False}]*4
@@ -67,7 +69,7 @@ def test_nonzero_exit_cannot_pass(monkeypatch,tmp_path):
 def test_success_still_denies_external_authority(monkeypatch,full):
     monkeypatch.setattr(runner,"_run",lambda name,*a:{"check":name,"status":"PASSED"})
     r=runner.run_readiness(full=full)
-    assert r["checks_executed"]==(5 if full else 4)
+    assert r["checks_executed"]==(6 if full else 5)
     assert r["status"]=="LOCAL_SMOKE_PASSED" and r["full_regression_passed_locally"] is full
     assert all(r[k] is False for k in ("live_trading_authorized","production_ready",
           "licensed_market_data_verified","external_github_ci_verified","owner_only_pwa_verified"))

@@ -70,3 +70,23 @@ No production Rust replacement, risk-cap changes or live/broker permissions.
 
 See open issues #131, #134, #135, #136, #137, #142 and #144. Historical issue
 descriptions may predate later fixes; close only after current acceptance evidence.
+
+
+## Ready v1.0: selected F&O lifecycle acceptance
+
+The default operator smoke now has five checks. It includes the fixed
+20-case F&O synthetic acceptance suite. Run it separately if desired:
+
+```sh
+python scripts/run_fo_offline_acceptance.py
+```
+
+Requires the full source checkout and installed dev/test dependencies.
+The suite exercises fabricated NIFTY/BANKNIFTY CE/PE closed trades, partial
+fills, fees, restart, duplicate prevention, protective exits, denied
+permissions, missing risk permits, corrupted ledger rejection, per-market
+gross commitment, accounting and full-session OOS. Each case must run
+and pass, not merely collect or skip. The report retains a local JUnit
+digest; it does not assert external CI, global enforcement, licensed market
+data, broker reconciliation, real-data paper results or deployment.
+No operator capital, provider credentials or real historical data is used.
