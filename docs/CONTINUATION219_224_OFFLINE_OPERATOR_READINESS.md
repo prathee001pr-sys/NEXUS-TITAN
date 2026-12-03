@@ -222,3 +222,12 @@ The runtime stop is cooperative, not a process kill or cross-process
 lease. No global execution cutover, licensed market evidence, strategy
 promotion, deployed agent verification or trading permission is claimed.
 Exact-head CI required; stale 203-case receipt rejected.
+
+## Candidate: 239-case acceptance and private reference comparison
+
+Adds 22 mandatory synthetic scenario identities covering closed trade reference
+arithmetic, fresh pinned replay, original document digest and multi-session
+comparison. The prior 217-case receipt cannot pass. No external source or
+transcription authentication, actual fills, licensed data, global risk/capital
+control, forward paper trial or live authority is established. Hosted exact-head
+CI remains required; parent #188/#189 regression was pending at authoring.
