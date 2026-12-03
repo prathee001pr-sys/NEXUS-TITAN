@@ -102,11 +102,14 @@ def load_local_progress_snapshot(path: str | Path) -> tuple[DashboardProjection 
         if (not stat.S_ISREG(item.st_mode) or item.st_size > _MAX_BYTES or item.st_size <= 0
             or item.st_nlink != 1 or (stat.S_IMODE(item.st_mode) & 0o077)):
             raise ValueError('invalid snapshot file')
-        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         fd = os.open(target, flags)
         with os.fdopen(fd, 'rb') as handle:
-            if os.fstat(handle.fileno()).st_ino != item.st_ino:
-                raise ValueError('snapshot switched during open')
+            opened = os.fstat(handle.fileno())
+            if ((opened.st_dev, opened.st_ino) != (item.st_dev, item.st_ino)
+                    or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or not 0 < opened.st_size <= _MAX_BYTES or stat.S_IMODE(opened.st_mode) & 0o077):
+                raise ValueError('snapshot switched or changed during open')
             raw = handle.read(_MAX_BYTES + 1)
         if len(raw) > _MAX_BYTES:
             raise ValueError('oversized snapshot')
@@ -131,5 +134,5 @@ def load_local_progress_snapshot(path: str | Path) -> tuple[DashboardProjection 
         if not audit_dashboard_projection(result):
             raise ValueError('projection integrity mismatch')
         return result, OfflineBackupReceipt(True, obj['snapshot_sha256'], '')
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, KeyError, OverflowError):
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, KeyError, OverflowError, RecursionError, RuntimeError):
         return None, OfflineBackupReceipt(False, '', 'snapshot cannot be safely restored')

@@ -55,12 +55,18 @@ def evaluate_offline_progress_no_go(*, baseline: object,
           and type(intake) is StageEvidenceIntakeReceipt
           and intake == audit_stage_progress_evidence(evidence)
           and intake.accepted_for_offline_progress_tracking is True
+          and type(intake.stage_number) is int
+          and intake.github_source_independently_verified is False
+          and intake.tests_independently_verified is False
+          and intake.production_or_live_authorized is False
           and evidence.stage_number == 215,
         'Stage216 reported CI and scan success (unverified labels)': type(evidence) is StageProgressEvidence
           and evidence.github_ci_reported == 'success' and evidence.secret_scan_reported == 'success',
         'Stage217 journal re-audited': type(journal) is ProgressJournalReceipt
           and journal == audit_progress_journal(events)
-          and journal.accepted is True,
+          and journal.accepted is True and type(journal.event_count) is int
+          and journal.authoritative_git_verification is False
+          and journal.live_trading_authorized is False,
         'Stage218 dashboard projection matches event replay': False,
         'Stage219 local snapshot reopen and matching projection': False,
         'Stage215 research hash linked to submitted progress evidence': False,
@@ -77,7 +83,8 @@ def evaluate_offline_progress_no_go(*, baseline: object,
     if checks['Stage217 journal re-audited'] and checks['Stage216 evidence re-audited']:
         stage_events = [e for e in events if e.stage_number == 215]
         checks['Stage216 evidence is latest journal event for Stage215'] = bool(stage_events) and (
-            stage_events[-1].evidence_sha256 == intake.evidence_sha256)
+            stage_events[-1].evidence_sha256 == intake.evidence_sha256
+            and stage_events[-1].state == 'CI_REPORTED_UNVERIFIED')
     if checks['Stage217 journal re-audited'] and type(dashboard) is DashboardProjection:
         try:
             recreated = project_offline_progress(events, stage_limit=dashboard.stage_limit)
@@ -88,7 +95,8 @@ def evaluate_offline_progress_no_go(*, baseline: object,
     if checks['Stage218 dashboard projection matches event replay']:
         restored, backup_receipt = load_local_progress_snapshot(backup_path)
         checks['Stage219 local snapshot reopen and matching projection'] = (
-            restored == dashboard and backup_receipt.accepted and
+            restored == dashboard and backup_receipt.accepted is True and
+            backup_receipt.live_trading_authorized is False and
             backup_receipt.independently_authenticated is False and
             backup_receipt.offsite_recovery_verified is False)
     blockers = tuple(name for name, passed in checks.items() if not passed)
