@@ -1,0 +1,5 @@
+# Ready-to-use v1.0 — selected F&O risk and capital reconciliation
+
+Parent PR #180 at a1825c2f. The Stage83 per-underlying screen previously counted pending holds only, although gross committed capital includes historical paid premium, entry fees and remaining holds. The report now reconciles all three per underlying, compares the sum to the same SQLite snapshot and preserves the existing total and per-market caps. Exit proceeds do not replenish the reviewed gross allocation. Existing Stage55 selected-account transactional controls are unchanged.
+
+The selected synthetic HMAC boundary now validates bounded exact operation/configuration/permit types, caps packet iteration to the existing policy limit, and rejects malformed persisted nested JSON. No keys or permissions are added. Local HMAC verification is not independent human identity or global authorization. These changes do not connect separate ledgers or fence all legacy paths. No real-data or broker order, risk-cap change, main merge or production release. Eighteen focused regression cases are added to existing test files. Exact-head CI required.
