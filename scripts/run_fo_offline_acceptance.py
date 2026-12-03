@@ -85,6 +85,19 @@ GROUPS = (
     ("tests/test_ready_v1_consolidated_hardening.py", "test_wrong_bundle_inventory_never_creates_directory", ()),
     ("tests/test_ready_v1_consolidated_hardening.py", "test_failed_bundle_write_leaves_no_valid_entrypoint", ("future.json", "intake.json")),
     ("tests/test_ready_v1_consolidated_hardening.py", "test_nonnegative_slippage_buffer_does_not_increase_size", ("BUY-95", "SELL-105")),
+    ("tests/test_fo_flat_cash_sequence.py", "test_actual_replay_carries_cash_not_reset_balances", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_loss_stop_prevents_next_replay", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_drawdown_stop_prevents_next_replay", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_filled_entry_debit_cap_rejects_projection", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_no_fill_keeps_cash_unchanged", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_same_date_cross_market_cases_blocked", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_tampered_later_source_rejects_batch", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_unresolved_inventory_blocks_cash_carry", ()),
+    ("tests/test_fo_flat_cash_sequence.py", "test_invalid_policy_denied_before_replay", ("initial_cash_paise-True", "initial_cash_paise-0", "max_filled_entry_debit_bps-10001", "closed_drawdown_stop_bps-0", "consecutive_loss_stop-1.5")),
+    ("tests/test_fo_concurrent_selected_ledger.py", "test_reader_retains_one_revision_during_concurrent_commit", ("inspect", "inspect_local_synthetic_risk_state")),
+    ("tests/test_fo_concurrent_selected_ledger.py", "test_concurrent_signed_writers_only_one_capital_reservation", ("distinct", "duplicate")),
+    ("tests/test_fo_concurrent_selected_ledger.py", "test_overlimit_risk_revision_cannot_be_displayed_or_used", ()),
+    ("tests/test_fo_independent_replay_batch.py", "test_leg_accounting_mismatch_denied", ("entry-cash", "entry-inventory", "exit-cash", "exit-inventory", "fee-total", "entry-notional")),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)

@@ -128,3 +128,14 @@ No market network request in the added selected tests; all use fabricated
 fixtures. No private data, credentials, global risk/capital authority,
 real backtest, deployed PWA, strategy promotion or live permission is
 certified by this suite. Exact-head CI is required.
+
+## Combined candidate: 127-case acceptance
+
+The previous exact head 275c94479f06b1322606e384c734495a6dceb05a passed
+PR regression and Secret Scan (CI 47060140766). The expanded fixed suite
+adds 24 scenario identities for serial flat-only cash carry, limits,
+open-position rejection, concurrent selected-ledger readers/writers, and
+reconciliation of individual modeled fills and fees. Older 103-case
+receipts are insufficient. No real trading or portfolio performance is
+certified; a successful local smoke remains research-only. Exact-head CI
+required. Global multi-ledger risk and deployed owner PWA remain open.

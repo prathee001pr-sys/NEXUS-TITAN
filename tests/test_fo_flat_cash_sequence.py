@@ -98,3 +98,16 @@ def test_tampered_later_source_rejects_batch(tmp_path):
     p.write_bytes(p.read_bytes()+b"\n")
     with pytest.raises(ValueError,match="digest mismatch"):
         seq.verify_sequence(tmp_path,expected_policy_sha256=digest)
+
+
+def test_unresolved_inventory_blocks_cash_carry(tmp_path):
+    from nexus_titan.data.fo_prepare_intake import prepare_fo_intake,write_prepared_bundle
+    source=runpy.run_path(str(Path(__file__).parent/"test_fo_prepare_intake.py"))["inputs"]()
+    source["options"]=b"".join(
+        line.replace(b",100,200\n",b",500,500\n" if b"09:16" in line else b",0,500\n")
+        for line in source["options"].splitlines(keepends=True))
+    evidence=write_prepared_bundle(tmp_path/"a",prepare_fo_intake(**source))
+    rows=[dict(folder="a",evidence_sha256=evidence,session_date="2026-11-02",underlying="NIFTY")]
+    digest=policy(tmp_path,rows)
+    with pytest.raises(ValueError,match="Unresolved inventory"):
+        seq.verify_sequence(tmp_path,expected_policy_sha256=digest)

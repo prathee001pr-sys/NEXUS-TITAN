@@ -106,3 +106,24 @@ def test_no_case_path_or_market_data_in_cli_failure(tmp_path,capsys):
     raw=capsys.readouterr().out
     assert str(tmp_path) not in raw
     assert json.loads(raw)["verified_cases"]==0
+
+
+@pytest.mark.parametrize("field",["entry-cash","entry-inventory","exit-cash",
+                                   "exit-inventory","fee-total","entry-notional"])
+def test_leg_accounting_mismatch_denied(tmp_path,monkeypatch,field):
+    a=case(tmp_path,"a","NIFTY","2026-11-02")
+    digest=manifest(tmp_path,[a])
+    result=runner.run_prepared_replay(tmp_path/"a",expected_evidence_sha256=a["evidence_sha256"])
+    q=result["quote_replay"]
+    row,key={
+        "entry-cash":(q["entry"],"cash_after_paise"),
+        "entry-inventory":(q["entry"],"inventory_after_units"),
+        "exit-cash":(q["exit"],"cash_after_paise"),
+        "exit-inventory":(q["exit"],"inventory_after_units"),
+        "fee-total":(q,"estimated_fees_paise"),
+        "entry-notional":(q["entry"],"notional_paise"),
+    }[field]
+    row[key]+=1
+    monkeypatch.setattr(runner,"run_prepared_replay",lambda *a,**k:result)
+    with pytest.raises(ValueError,match="leg conservation"):
+        runner.verify_batch(tmp_path,expected_manifest_sha256=digest)

@@ -140,6 +140,24 @@ def _case_report(result,day,underlying,digest):
             or (status=="POSITION_CLOSED" and (_int(closed)!=realized))
             or (status!="POSITION_CLOSED" and closed is not None)):
         raise ValueError("Independent replay conservation mismatch")
+    # Independently reconcile the legs as well as the aggregate balance.
+    entry_notional=_int(entry["notional_paise"],nonnegative=True)
+    entry_fee=_int(entry["fees_paise"],nonnegative=True)
+    entry_debit=entry_notional+entry_fee
+    exit_notional=_int(exit_leg["notional_paise"],nonnegative=True) if exit_leg else 0
+    exit_fee=_int(exit_leg["fees_paise"],nonnegative=True) if exit_leg else 0
+    closed_basis=entry_debit*sold//bought if bought else 0
+    if (fees!=entry_fee+exit_fee or basis!=entry_debit-closed_basis
+            or (bought==0 and entry_debit!=0) or (bought>0 and entry_notional<=0)
+            or (sold==0 and (exit_notional or exit_fee)) or (sold>0 and exit_notional<=0)
+            or _int(entry["cash_after_paise"],nonnegative=True)!=start-entry_debit
+            or _int(entry["inventory_after_units"],nonnegative=True)!=bought
+            or realized!=exit_notional-exit_fee-closed_basis
+            or (exit_leg is not None and (
+                _int(exit_leg["cash_after_paise"],nonnegative=True)!=end
+                or _int(exit_leg["inventory_after_units"],nonnegative=True)!=remain
+                or _int(exit_leg["requested_units"],nonnegative=True)!=bought))):
+        raise ValueError("Independent replay leg conservation mismatch")
     return {
         "session_date":day.isoformat(),"underlying":underlying,
         "option_type":q["option_type"],"status":status,
