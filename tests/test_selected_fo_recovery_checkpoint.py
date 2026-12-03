@@ -143,3 +143,34 @@ def test_relative_path_does_not_follow_changed_working_directory(tmp_path,monkey
     monkeypatch.chdir(elsewhere)
     assert book.inspect().local_integrity_verified
     assert not (elsewhere/"relative.sqlite").exists()
+
+
+def test_missing_stop_record_on_empty_signed_book_blocks_reopen(tmp_path):
+    env=environment(tmp_path)
+    env["book"].set_local_synthetic_kill_switch(active=True,operation_id="stop")
+    with closing(sqlite3.connect(env["path"])) as db,db:
+        db.execute("DELETE FROM execution_local_risk")
+    with pytest.raises(Stage55SyntheticBookBlocked,match="manual recovery"):
+        reopen(env)
+    with closing(sqlite3.connect(env["path"])) as db:
+        assert db.execute("SELECT COUNT(*) FROM execution_local_risk").fetchone()==(0,)
+
+
+def test_process_exit_before_commit_preserves_signed_journal(tmp_path):
+    import subprocess
+    import sys
+    env=environment(tmp_path)
+    op=opening(env)
+    execute(env,op,issue(env,op))
+    env["book"].set_local_synthetic_kill_switch(active=True,operation_id="stop")
+    before=env["book"].snapshot_local_synthetic_portfolio()
+    child=subprocess.run([sys.executable,"-c",
+        "import os,sqlite3,sys; "
+        "c=sqlite3.connect(sys.argv[1],isolation_level=None); "
+        "c.execute('BEGIN IMMEDIATE'); "
+        "c.execute('DELETE FROM execution_fo_permits'); "
+        "c.execute('UPDATE execution_head SET reserved_cents=0'); "
+        "c.execute('UPDATE execution_local_risk SET stopped=0'); "
+        "os._exit(23)",str(env["path"])],capture_output=True,timeout=15)
+    assert child.returncode==23
+    assert reopen(env).snapshot_local_synthetic_portfolio()==before

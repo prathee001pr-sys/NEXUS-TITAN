@@ -305,6 +305,12 @@ class Stage55IsolatedSyntheticExecutionBook:
                     "SELECT scope_sha, stopped, risk_revision FROM execution_local_risk WHERE singleton=1"
                 ).fetchone()
                 if risk is None:
+                    # A previously initialized signed scope must never silently
+                    # reset a missing stop record, even before its first order.
+                    if fo_boundary is not None and head is not None:
+                        raise Stage55SyntheticBookBlocked(
+                            "Existing signed book lacks local risk state; manual recovery required"
+                        )
                     previous = conn.execute("SELECT revision FROM execution_head WHERE singleton=1").fetchone()
                     if previous is None or previous[0] != 0:
                         raise Stage55SyntheticBookBlocked(

@@ -152,3 +152,20 @@ malformed risk state. A bounded private SQLite backup is verified using
 the original book scope and retained digest. Backup is not encrypted;
 no overwrite, active restore, new account authorization, cross-ledger
 risk or actual host disaster recovery is certified. Exact-head CI required.
+
+## Combined candidate: 145-case recovery acceptance
+
+The 138-case head failed regression on the older Stage82 test expecting a
+healthy revision display despite deliberately corrupted risk scope. The
+corrected test now asserts blocked public status and independently checks
+zero journal mutation; the fail-closed implementation is retained.
+Optional AES-256-GCM checkpoint support uses cryptography through the
+recovery/dev extra. The 145-case runner adds five encrypted recovery
+scenarios and two selected-account restart scenarios. A missing risk row
+in an existing signed book (even revision zero) is not reinitialized.
+An actual child process exits without commit after modifying local SQLite
+rows; reopening must preserve the signed journal and stop state. This is
+an uncommitted-transaction process-exit rehearsal, not power-loss or host
+disaster recovery. Development extra required for the expanded acceptance.
+No active restore, global capital/risk authority, or live trading.
+Exact-head CI required.

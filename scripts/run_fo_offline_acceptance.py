@@ -109,6 +109,13 @@ GROUPS = (
     ("tests/test_selected_fo_recovery_checkpoint.py", "test_missing_active_db_never_recreated_by_reads", ()),
     ("tests/test_selected_fo_recovery_checkpoint.py", "test_corrupted_risk_state_blocks_legacy_integrity_view", ()),
     ("tests/test_selected_fo_recovery_checkpoint.py", "test_relative_path_does_not_follow_changed_working_directory", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_missing_stop_record_on_empty_signed_book_blocks_reopen", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_process_exit_before_commit_preserves_signed_journal", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_encrypted_roundtrip_preserves_hold_and_stop", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_wrong_key_and_rehashed_ciphertext_rejected", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_nonce_changes_for_same_snapshot", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_other_scope_rejected_with_same_backup_key", ()),
+    ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_existing_output_not_overwritten", ()),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)
