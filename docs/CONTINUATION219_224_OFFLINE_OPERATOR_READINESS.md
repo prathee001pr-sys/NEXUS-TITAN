@@ -169,3 +169,17 @@ an uncommitted-transaction process-exit rehearsal, not power-loss or host
 disaster recovery. Development extra required for the expanded acceptance.
 No active restore, global capital/risk authority, or live trading.
 Exact-head CI required.
+
+## Portable combined candidate: 154-case acceptance
+
+Work PR #187 exact head 3aa1fb450411d422ed230bd859b1127ff012bae3
+passed all six hosted matrix jobs and full-history credential scans.
+This continuation preserves that head and expands mandatory operator
+acceptance by nine portable application scenarios, including deterministic
+build, isolated executable demo, private end-to-end workflow, notebook
+execution and risk-stop handling, private output boundaries, vendor QA,
+and linked/nonregular input rejection. The existing full regression and
+all five operator checks remain required. A stale 145-case receipt fails.
+No live Kaggle deployment, authenticated market data, global capital/risk
+control or actual forward paper performance is certified. Exact-head CI
+required. No main merge or permission changes.

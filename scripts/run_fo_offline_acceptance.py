@@ -116,6 +116,14 @@ GROUPS = (
     ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_nonce_changes_for_same_snapshot", ()),
     ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_other_scope_rejected_with_same_backup_key", ()),
     ("tests/test_encrypted_fo_recovery_checkpoint.py", "test_existing_output_not_overwritten", ()),
+    ("tests/test_fo_portable_runner.py", "test_reproducible_artifact_and_demo_parity", ()),
+    ("tests/test_fo_portable_runner.py", "test_private_workflow_from_raw_csv_to_reconciled_sequence", ()),
+    ("tests/test_fo_portable_runner.py", "test_private_input_failure_is_sanitized", ()),
+    ("tests/test_fo_portable_runner.py", "test_embedded_notebook_executes_the_delivered_binary", ()),
+    ("tests/test_fo_portable_runner.py", "test_portable_prepare_preserves_private_output_boundary", ()),
+    ("tests/test_fo_portable_runner.py", "test_portable_vendor_screen_and_pair_audit", ()),
+    ("tests/test_fo_portable_runner.py", "test_notebook_result_preserves_valid_sequence_stop", ()),
+    ("tests/test_fo_portable_runner.py", "test_portable_screen_denies_nonregular_or_linked_files", ("screen-header", "screen-rows")),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)
