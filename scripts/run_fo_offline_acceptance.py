@@ -70,9 +70,12 @@ MAX_XML_BYTES = 256_000
 def validate_xml(raw):
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_XML_BYTES:
         raise ValueError("bounded acceptance receipt required")
-    if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
-        raise ValueError("unsupported XML declaration")
-    tree = ET.fromstring(raw)
+    # Require the UTF-8 pytest receipt profile before screening declarations.
+    # Otherwise UTF-16 can hide a DTD from a byte-level ASCII search.
+    decoded = raw.decode("utf-8")
+    if "\x00" in decoded or "<!DOCTYPE" in decoded.upper() or "<!ENTITY" in decoded.upper():
+        raise ValueError("unsupported XML declaration or encoding")
+    tree = ET.fromstring(decoded)
     suites = [tree] if tree.tag == "testsuite" else list(tree) if tree.tag == "testsuites" else []
     if len(suites) != 1 or suites[0].tag != "testsuite":
         raise ValueError("expected one acceptance suite")
