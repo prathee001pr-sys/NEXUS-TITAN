@@ -21,7 +21,7 @@ def fixture():
 
 def test_complete_fixed_case_set_required():
     tree,_=fixture()
-    assert runner.EXPECTED_CASES==68
+    assert runner.EXPECTED_CASES==103
     assert len(runner.validate_xml(ET.tostring(tree)))==64
 
 
@@ -76,10 +76,11 @@ def test_runner_excludes_credentials_and_stops_on_failure(monkeypatch):
     assert result["production_ready"] is False and result["live_trading_authorized"] is False
 
 
-def test_legacy_31_case_receipt_cannot_pass():
+@pytest.mark.parametrize("old_count",[31,68])
+def test_legacy_case_receipt_cannot_pass(old_count):
     tree,suite=fixture()
-    suite.set("tests","31")
-    for case in list(suite)[31:]:
+    suite.set("tests",str(old_count))
+    for case in list(suite)[old_count:]:
         suite.remove(case)
     with pytest.raises(ValueError,match="incomplete"):
         runner.validate_xml(ET.tostring(tree))

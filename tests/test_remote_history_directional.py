@@ -22,7 +22,7 @@ def source(symbol,days):
     (tuple(range(100,475)),1.0),
     (tuple(range(475,100,-1)),1.0),
     ((100,)*375,None),
-])
+],ids=("up","down","flat"))
 def test_fixed_rule_known_direction_and_neutral(prices,expected):
     pairs=tuple(source(s,[("20130701",prices)]) for s in ("NIFTY_F1","BANKNIFTY_F1"))
     report=d.diagnose_month(pairs,month=MONTH)

@@ -112,3 +112,19 @@ acceptance. The exact combined commit must pass hosted regression and
 Secret Scan. The existing PWA host attachment, real licensed data,
 global risk/capital authority and forward paper-trading trial remain
 unverified. No change to risk thresholds, main, or live permission.
+
+## Combined candidate: 103-case acceptance expansion
+
+The previous 68-case combined checkpoint, including the private intake
+CLI and monthly descriptive research, passed hosted CI and Secret Scan
+at 4cc889310931cf635c591b340d63d215b10e2072 (PR run 47057990325).
+The runner now pins 35 additional scenario identities: 8 fixed directional
+label diagnostics, 10 independent replay batch cases, 3 private CLI cases,
+5 monthly source-profile cases, and 9 numeric/transaction/write hardening
+cases. All 103 must pass without missing, substituted or skipped cases.
+A stale 31- or 68-case receipt cannot satisfy the current acceptance gate.
+The workflow still runs the existing full regression and operator smoke.
+No market network request in the added selected tests; all use fabricated
+fixtures. No private data, credentials, global risk/capital authority,
+real backtest, deployed PWA, strategy promotion or live permission is
+certified by this suite. Exact-head CI is required.
