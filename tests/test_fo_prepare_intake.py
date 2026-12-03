@@ -10,7 +10,7 @@ from nexus_titan.data.fo_prepare_intake import prepare_fo_intake
 
 D=date(2026,11,2)
 F="2026-11-02T09:15:00+05:30,FUT,NSE,FUTURES,2026-11-05,50,100,102,99,101,10,20"
-O="2026-11-02T09:16:00+05:30,OPT,NIFTY,2026-11-05,100,CE,5,6,5,10,20,101,50,100,200"
+O="2026-11-02T09:16:00+05:30,OPT,NIFTY,2026-11-05,100,CE,5,5.5,5,10,20,101,50,100,200"
 
 
 def inputs():
@@ -106,3 +106,16 @@ def test_chain_alias_and_provenance():
     assert b",CHAIN," in files["options/chain_0.csv"]
     assert len(files["options/chain_0.csv"].splitlines())==3
     assert json.loads(files["depth.json"])["symbol"]=="CHAIN"
+
+
+def test_wide_spread_rejected_by_existing_intake(tmp_path):
+    from scripts.run_fo_local_intake import run_local_intake
+    from nexus_titan.data.option_chain_ingest import OptionChainIngestionError
+    a=inputs()
+    a["options"]=a["options"].replace(b",5,5.5,5,",b",5,6,5,")
+    for name,payload in prepare_fo_intake(**a).items():
+        target=tmp_path/name
+        target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_bytes(payload)
+    with pytest.raises(OptionChainIngestionError,match="spread"):
+        run_local_intake(tmp_path)
