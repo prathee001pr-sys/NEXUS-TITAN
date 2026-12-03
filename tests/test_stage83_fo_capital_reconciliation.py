@@ -206,3 +206,51 @@ def test_161_book_connections_close_on_all_paths(tmp_path, monkeypatch, operatio
     for conn in opened:
         with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
             conn.execute("SELECT 1")
+
+
+def test_per_underlying_gross_commitment_not_just_pending_hold(tmp_path):
+    book=b(tmp_path/"single.db")
+    reserve(book,rid="nifty",symbol="NIFTYOPT",amount=150000)
+    book.record_simulated_fill(order_id="nifty",fill_id="full",quantity=10,
+        price_cents=15000,fee_cents=0,evidence_source="LOCAL_SYNTHETIC_TEST_ONLY")
+    report=inspect_stage83_fo_account_reconciliation(book,research(nifty=100000,bank=200000))
+    assert report.simulated_reserved_cents==0
+    assert report.simulated_committed_cents==150000
+    assert report.planned_hypothetical_debit_cents==300000
+    assert not report.local_budget_screen_passed
+    assert {m.underlying:m.gross_entry_commitment_cents for m in report.markets}=={
+        "NIFTY":150000,"BANKNIFTY":0}
+
+
+def test_partial_fill_fees_plus_remaining_hold_reconciled(tmp_path):
+    book=b(tmp_path/"single.db")
+    book.reserve_synthetic_buy(request_id="nifty",symbol="NIFTYOPT",quantity=10,
+        limit_price_cents=10000,fee_buffer_cents=1000)
+    book.record_simulated_fill(order_id="nifty",fill_id="part",quantity=5,
+        price_cents=9500,fee_cents=300,evidence_source="LOCAL_SYNTHETIC_TEST_ONLY")
+    report=inspect_stage83_fo_account_reconciliation(book,research())
+    market=next(m for m in report.markets if m.underlying=="NIFTY")
+    assert market.reserved_cents==50700
+    assert market.gross_entry_commitment_cents==98500
+    assert report.simulated_committed_cents==98500
+    assert report.local_budget_screen_passed
+
+
+@pytest.mark.parametrize("changes",[
+    {"broker_orders_transmitted":False},
+    {"owner_approval_authenticated":True},
+    {"strategy_promotion_authorized":True},
+    {"authoritative_capital_or_reservation_performed":True},
+    {"historical_real_fo_data_verified":True},
+    {"independent_risk_telemetry_authenticated":True},
+])
+def test_reconciliation_denies_false_external_authority(tmp_path,changes):
+    with pytest.raises(Stage83LedgerMismatch,match="boundary"):
+        inspect_stage83_fo_account_reconciliation(b(tmp_path/"single.db"),replace(research(),**changes))
+
+
+@pytest.mark.parametrize("field",["local_portfolio_budget_checks_passed","local_untrusted_risk_telemetry_checks_passed"])
+def test_inconsistent_local_risk_flags_cannot_pass_budget(tmp_path,field):
+    report=inspect_stage83_fo_account_reconciliation(b(tmp_path/"single.db"),replace(research(),**{field:False}))
+    assert report.local_single_book_reconciliation_consistent
+    assert not report.local_budget_screen_passed
