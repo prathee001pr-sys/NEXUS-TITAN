@@ -246,6 +246,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             ):
                 raise Stage55SyntheticBookBlocked("Synthetic execution SQLite path is unsafe")
             canonical = db_path.resolve()
+            self._path = canonical
             for other in excluded_ledger_paths:
                 if not isinstance(other, Path):
                     raise TypeError("Excluded ledger paths must be Paths")
@@ -259,7 +260,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                 separators=(",", ":"), ensure_ascii=False,
             ).encode("utf-8")).hexdigest()
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._conn() as conn:
+            with self._conn(create=True) as conn:
                 conn.execute("""CREATE TABLE IF NOT EXISTS execution_head(
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     account_id TEXT NOT NULL, starting_cents INTEGER NOT NULL,
@@ -349,10 +350,16 @@ class Stage55IsolatedSyntheticExecutionBook:
         self._replay_checked(conn)
 
     @contextmanager
-    def _conn(self):
-        if self._path.is_symlink() or not self._path.parent.is_dir():
-            raise Stage55SyntheticBookBlocked("Synthetic DB path changed")
-        conn = sqlite3.connect(self._path, timeout=5, isolation_level=None)
+    def _conn(self, *, create=False):
+        if (any(p.is_symlink() for p in (self._path,*self._path.parents))
+                or not self._path.parent.is_dir()
+                or (not create and not self._path.is_file())):
+            raise Stage55SyntheticBookBlocked("Synthetic DB path changed or missing")
+        # Only explicit initialization may create a file. A lost active DB
+        # must not be replaced by an empty file during a read or mutation.
+        mode="rwc" if create else "rw"
+        conn = sqlite3.connect(self._path.as_uri()+"?mode="+mode, uri=True,
+                               timeout=5, isolation_level=None)
         try:
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
@@ -1010,6 +1017,11 @@ class Stage55IsolatedSyntheticExecutionBook:
             with self._conn() as conn:
                 conn.execute("BEGIN")
                 orders, cash, held, notional, fees, rev, tip = self._replay_checked(conn)
+                risk=conn.execute("SELECT scope_sha,stopped,risk_revision FROM execution_local_risk WHERE singleton=1").fetchone()
+                if (risk is None or risk[0]!=self._scope or type(risk[1]) is not int
+                        or risk[1] not in (0,1) or type(risk[2]) is not int
+                        or not 0<=risk[2]<=100000):
+                    raise Stage55SyntheticBookBlocked("Local risk state invalid")
                 conn.commit()
             counts = {state: sum(x["state"] == state for x in orders.values())
                       for state in ("PENDING_SYNTHETIC", "PARTIAL_SYNTHETIC",

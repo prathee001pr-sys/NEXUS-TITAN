@@ -139,3 +139,16 @@ reconciliation of individual modeled fills and fees. Older 103-case
 receipts are insufficient. No real trading or portfolio performance is
 certified; a successful local smoke remains research-only. Exact-head CI
 required. Global multi-ledger risk and deployed owner PWA remain open.
+
+## Combined candidate: 138-case acceptance and private recovery
+
+Previous exact head 9ae113244a75282a5755f3634c83b6f278d9002b passed
+push regression on Python 3.11/3.12/3.13 (run 47088267098). This adds
+11 mandatory recovery/path safety scenarios. Existing selected book
+runtime connections use explicit read-write existing-file mode; only
+constructor initialization can create a new DB. Original canonical path
+is retained across working-directory changes. Legacy inspect rejects
+malformed risk state. A bounded private SQLite backup is verified using
+the original book scope and retained digest. Backup is not encrypted;
+no overwrite, active restore, new account authorization, cross-ledger
+risk or actual host disaster recovery is certified. Exact-head CI required.

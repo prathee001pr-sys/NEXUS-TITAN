@@ -58,6 +58,8 @@ def _read_copy(book,path):
                                  timeout=5,isolation_level=None)) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA trusted_schema=OFF")
+        deadline=time.monotonic()+15
+        conn.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
         _size(conn)
         if conn.execute("PRAGMA quick_check(1)").fetchall()!=[("ok",)]:
             raise Stage55SyntheticBookBlocked("Recovery checkpoint SQLite check failed")
@@ -91,7 +93,7 @@ def export_checkpoint(book,output:Path):
     same read transaction before publication. No automatic restoration.
     """
     _book(book)
-    if (type(output) not in (type(Path()),) or output.exists() or output.is_symlink()
+    if (not isinstance(output,Path) or output.exists() or output.is_symlink()
             or any(p.is_symlink() for p in output.parents)
             or not output.parent.is_dir()):
         raise Stage55SyntheticBookBlocked("New nonlinked private checkpoint directory required")

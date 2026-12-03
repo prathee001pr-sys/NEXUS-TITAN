@@ -98,6 +98,17 @@ GROUPS = (
     ("tests/test_fo_concurrent_selected_ledger.py", "test_concurrent_signed_writers_only_one_capital_reservation", ("distinct", "duplicate")),
     ("tests/test_fo_concurrent_selected_ledger.py", "test_overlimit_risk_revision_cannot_be_displayed_or_used", ()),
     ("tests/test_fo_independent_replay_batch.py", "test_leg_accounting_mismatch_denied", ("entry-cash", "entry-inventory", "exit-cash", "exit-inventory", "fee-total", "entry-notional")),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_checkpoint_preserves_signed_hold_and_stop", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_old_checkpoint_never_claims_current_balance", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_existing_directory_never_overwritten", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_changed_checkpoint_digest_denied", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_rehashed_damaged_journal_denied", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_other_original_scope_cannot_verify_checkpoint", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_invalid_source_risk_state_blocks_export", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_page_budget_blocks_before_output", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_missing_active_db_never_recreated_by_reads", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_corrupted_risk_state_blocks_legacy_integrity_view", ()),
+    ("tests/test_selected_fo_recovery_checkpoint.py", "test_relative_path_does_not_follow_changed_working_directory", ()),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)

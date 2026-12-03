@@ -110,3 +110,36 @@ def test_page_budget_blocks_before_output(tmp_path,monkeypatch):
     with pytest.raises(Stage55SyntheticBookBlocked,match="page budget"):
         recovery.export_checkpoint(env["book"],root)
     assert not root.exists()
+
+
+def test_missing_active_db_never_recreated_by_reads(tmp_path):
+    env=environment(tmp_path)
+    path=env["path"]
+    path.unlink()
+    assert not env["book"].inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked):
+        env["book"].snapshot_local_synthetic_portfolio()
+    with pytest.raises(Stage55SyntheticBookBlocked):
+        recovery.export_checkpoint(env["book"],tmp_path/"backup")
+    assert not path.exists()
+
+
+def test_corrupted_risk_state_blocks_legacy_integrity_view(tmp_path):
+    env=environment(tmp_path)
+    with closing(sqlite3.connect(env["path"])) as db,db:
+        db.execute("UPDATE execution_local_risk SET risk_revision=100001")
+    result=env["book"].inspect()
+    assert not result.local_integrity_verified
+    assert result.cash_cents is None
+
+
+def test_relative_path_does_not_follow_changed_working_directory(tmp_path,monkeypatch):
+    from nexus_titan.operations.isolated_atomic_execution_book import Stage55IsolatedSyntheticExecutionBook
+    monkeypatch.chdir(tmp_path)
+    book=Stage55IsolatedSyntheticExecutionBook(db_path=Path("relative.sqlite"),
+                                               account_id="relative",starting_cents=100000)
+    elsewhere=tmp_path/"other"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert book.inspect().local_integrity_verified
+    assert not (elsewhere/"relative.sqlite").exists()
