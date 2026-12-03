@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Iterable
+from itertools import islice
 
 from nexus_titan.intelligence.consensus import SignalProposal
 
@@ -27,13 +28,14 @@ class SpecialistEvidence:
     invalidation: str
 
     def __post_init__(self) -> None:
-        if self.role not in SPECIALIST_ROLES:
+        if type(self.role) is not str or self.role not in SPECIALIST_ROLES:
             raise ValueError(f"unknown specialist role: {self.role}")
-        if self.action not in {"BUY", "SELL", "HOLD"}:
+        if type(self.action) is not str or self.action not in {"BUY", "SELL", "HOLD"}:
             raise ValueError("action must be BUY, SELL, or HOLD")
         for name in ("reason", "evidence_ref", "invalidation"):
             value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip():
+            if (type(value) is not str or not value.strip() or "\x00" in value
+                    or len(value) > (1024 if name == "evidence_ref" else 8192)):
                 raise ValueError(f"{name} must be non-empty")
 
 
@@ -44,18 +46,24 @@ def adapt_specialist_evidence(items: Iterable[SpecialistEvidence]) -> tuple[Sign
     directional role proposals are required by this adapter before consensus
     can consider a directional candidate.
     """
-    evidence = tuple(items)
+    evidence = tuple(islice(items, len(SPECIALIST_ROLES) + 1))
+    if len(evidence) > len(SPECIALIST_ROLES):
+        raise ValueError('specialist evidence exceeds bounded role count')
     seen: set[str] = set()
     evidence_sources: set[str] = set()
     proposals: list[SignalProposal] = []
     for item in evidence:
+        if type(item) is not SpecialistEvidence:
+            raise ValueError('typed specialist evidence required')
+        item.__post_init__()
         if item.role in seen:
             raise ValueError(f"duplicate specialist role: {item.role}")
         seen.add(item.role)
         if item.action in {"BUY", "SELL"}:
-            if item.evidence_ref in evidence_sources:
+            source = item.evidence_ref.strip().casefold()
+            if source in evidence_sources:
                 raise ValueError("directional roles must cite independent evidence sources")
-            evidence_sources.add(item.evidence_ref)
+            evidence_sources.add(source)
         proposals.append(SignalProposal(
             specialist_id=item.role, action=item.action, reason=item.reason,
             evidence_ref=item.evidence_ref, invalidation=item.invalidation,
