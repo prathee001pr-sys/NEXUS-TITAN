@@ -18,9 +18,10 @@ def inputs():
                 tick_size="0.05",effective_from="2026-11-01",effective_to="2026-11-05")
     master={"schema":"titan.fo.sample-contract-master.v1","source_reference":"fabricated",
             "contracts":[dict(common,symbol="FUT",role="futures"),
-                         dict(common,symbol="OPT",role="options",strike="100",option_type="CE")]}
+                         dict(common,symbol="OPT",role="options",strike="100",option_type="CE"),
+                         dict(common,symbol="PUT",role="options",strike="100",option_type="PE")]}
     settings=dict(freeze_quantity=1000,strike_step=50,max_lots_per_trade=10)
-    plan=dict(future_symbol="FUT",option_symbol="OPT",entry_at="2026-11-02T09:16:00+05:30",
+    plan=dict(future_symbol="FUT",option_symbol="OPT",chain_symbol="CHAIN",entry_at="2026-11-02T09:16:00+05:30",
               exit_at="2026-11-02T09:17:00+05:30",lots=1,starting_cash_paise=1000000,
               references={k:"fabricated" for k in ("provider_reference","licence_reference",
                                                    "calendar_reference","contract_reference")},
@@ -34,7 +35,8 @@ def inputs():
     def raw(role,rows):
         return (",".join(REQUIRED[role])+"\n"+"\n".join(rows)+"\n").encode()
     return dict(futures=raw("futures",[F,F.replace("09:15","09:16")]),
-                options=raw("options",[O,O.replace("09:16","09:17")]),
+                options=raw("options",[O,O.replace("OPT,","PUT,").replace(",CE,",",PE,"),
+                    O.replace("09:16","09:17"),O.replace("09:16","09:17").replace("OPT,","PUT,").replace(",CE,",",PE,")]),
                 master=json.dumps(master).encode(),plan=plan,
                 futures_mapping={f:f for f in REQUIRED["futures"]},
                 options_mapping={f:f for f in REQUIRED["options"]},
@@ -72,7 +74,7 @@ def test_existing_intake_end_to_end(tmp_path):
     ("option_symbol","UNKNOWN"),("lots",True),("lots",100),("starting_cash_paise",0),
     ("entry_at","2026-11-02T09:16:01+05:30"),("exit_at","2026-11-02T09:18:00+05:30"),
     ("exit_at","2026-11-02T09:16:00+05:30"),("declared_holidays",["2026-11-02"]),
-    ("references",{}),("cost_schedule",{}),("option_settings",{}),
+    ("references",{}),("cost_schedule",{}),("option_settings",{}),("chain_symbol","OPT"),
 ])
 def test_invalid_plan(key,value):
     a=inputs()
@@ -86,3 +88,21 @@ def test_missing_futures_minute_blocks():
     a["futures"]=a["futures"].replace(b"09:16",b"09:17")
     with pytest.raises(VendorSampleBlocked):
         prepare_fo_intake(**a)
+
+
+def test_missing_opposite_quote_blocks():
+    a=inputs()
+    lines=a["options"].splitlines(keepends=True)
+    a["options"]=b"".join(x for x in lines if b",PUT," not in x)
+    with pytest.raises(VendorSampleBlocked):
+        prepare_fo_intake(**a)
+
+
+def test_chain_alias_and_provenance():
+    files=prepare_fo_intake(**inputs())
+    ev=json.loads(files["preparation-evidence.json"])
+    assert ev["selected_source_symbol"]=="OPT" and ev["companion_source_symbol"]=="PUT"
+    assert ev["selected_option_rows"]==4 and ev["excluded_option_rows"]==0
+    assert b",CHAIN," in files["options/chain_0.csv"]
+    assert len(files["options/chain_0.csv"].splitlines())==3
+    assert json.loads(files["depth.json"])["symbol"]=="CHAIN"
