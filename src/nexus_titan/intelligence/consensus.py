@@ -6,7 +6,7 @@ from enum import StrEnum
 from itertools import islice
 from typing import Iterable
 
-from .market_state import MarketState
+from .market_state import MarketState, StateQuality
 
 
 class Decision(StrEnum):
@@ -41,8 +41,12 @@ class ConsensusEngine:
     VALID_ACTIONS = {"BUY", "SELL", "HOLD"}
 
     def evaluate(self, state: MarketState, proposals: Iterable[SignalProposal]) -> ConsensusResult:
-        if state.quality.valid is not True:
-            return ConsensusResult(Decision.DATA_INVALID, None, (), (), state.quality.warnings)
+        if (type(state) is not MarketState or type(state.quality) is not StateQuality
+                or state.quality.valid is not True or state.quality.stale is not False
+                or type(state.quality.missing_blocks) is not tuple or state.quality.missing_blocks
+                or type(state.quality.warnings) is not tuple or state.quality.warnings):
+            return ConsensusResult(Decision.DATA_INVALID, None, (), (),
+                                   ("Market-state quality or freshness is invalid.",))
         items = tuple(islice(proposals, 257))
         if len(items) > 256:
             return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
@@ -50,6 +54,7 @@ class ConsensusEngine:
         if not items:
             return ConsensusResult(Decision.NO_TRADE, None, (), (), ("No specialist proposals supplied.",))
         seen_roles = set()
+        directional_refs = set()
         for item in items:
             if (type(item) is not SignalProposal or type(item.action) is not str
                 or item.action not in self.VALID_ACTIONS
@@ -64,6 +69,12 @@ class ConsensusEngine:
                 return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                        ("Duplicate specialist identity; no independent confirmation inferred.",))
             seen_roles.add(role)
+            if item.action in {"BUY", "SELL"}:
+                ref=item.evidence_ref.strip().casefold()
+                if ref in directional_refs:
+                    return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
+                                           ("Repeated directional evidence reference; no independent confirmation inferred.",))
+                directional_refs.add(ref)
         directions = {item.action for item in items if item.action in {"BUY", "SELL"}}
         if not directions:
             return ConsensusResult(Decision.NO_TRADE, None, (), (), tuple(x.reason for x in items))
