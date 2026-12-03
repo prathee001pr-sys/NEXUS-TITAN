@@ -1,4 +1,7 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
 
 from nexus_titan.intelligence import MarketStateBuilder, SignalProposal
 from nexus_titan.intelligence.pipeline import (
@@ -69,3 +72,30 @@ def test_pipeline_rejects_malformed_risk_side_without_exception():
         market_state(), proposals(), request(side=None))
     assert result.status is PipelineStatus.RISK_REJECTED
     assert result.risk_quantity == 0
+
+
+@pytest.mark.parametrize("approved,quantity,reason",[
+    (1,25,"malformed approval"),("yes",25,"malformed approval"),
+    (True,True,"boolean quantity"),(True,25.5,"fractional quantity"),
+    (True,float("nan"),"nonfinite quantity"),(True,25,None),
+    (True,25,""),(False,25,"denied"),
+])
+def test_malformed_risk_result_fails_closed(approved,quantity,reason):
+    class RiskStub:
+        def size_and_validate(self,**kwargs):
+            return SimpleNamespace(approved=approved,quantity=quantity,reason=reason)
+    result=TradingIntelligencePipeline(risk_engine=RiskStub()).evaluate(
+        market_state(),proposals(),request())
+    assert result.status is PipelineStatus.RISK_REJECTED
+    assert result.risk_approved is False and result.risk_quantity==0
+    assert result.order_submitted is False
+
+
+def test_unavailable_risk_engine_fails_closed():
+    class OfflineRisk:
+        def size_and_validate(self,**kwargs):
+            raise RuntimeError("test unavailable")
+    result=TradingIntelligencePipeline(risk_engine=OfflineRisk()).evaluate(
+        market_state(),proposals(),request())
+    assert result.status is PipelineStatus.RISK_REJECTED
+    assert not result.order_submitted
