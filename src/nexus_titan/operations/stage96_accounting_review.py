@@ -83,9 +83,11 @@ def reconcile_fo_snapshot(snapshot, valuation=None) -> FOAccountingReview:
             raise FOAccountingBlocked('Open position has no premium basis')
         if p.open_quantity == 0 and (p.remaining_premium_cents or p.remaining_entry_fees_cents):
             raise FOAccountingBlocked('Flat position retains open cost basis')
+    if sum(p.realized_net_pnl_cents for p in orders) != s.realized_net_pnl_cents:
+        raise FOAccountingBlocked('Per-position realized net P&L does not match account')
     open_positions = [p for p in orders if p.open_quantity > 0]
-    if realized_fees + sum(p.remaining_entry_fees_cents for p in orders) > s.paid_fees_cents:
-        raise FOAccountingBlocked('Realized and remaining fees exceed paid fees')
+    if realized_fees + sum(p.remaining_entry_fees_cents for p in orders) != s.paid_fees_cents:
+        raise FOAccountingBlocked('Realized and remaining fees do not match paid fees')
     if sum(p.remaining_premium_cents + p.remaining_entry_fees_cents for p in orders) != s.remaining_cost_basis_cents:
         raise FOAccountingBlocked('Per-position cost basis does not match account')
     closed = sum(bool(p.filled_quantity and not p.open_quantity and not p.open_hold_cents) for p in orders)
