@@ -15,7 +15,7 @@ fixture=runpy.run_path(str(Path(__file__).parent/"test_trading_intelligence_pipe
 market_state,proposals,request=(fixture[k] for k in ("market_state","proposals","request"))
 
 
-@pytest.mark.parametrize("symbol",["BANKNIFTY"," NIFTY",None,123])
+@pytest.mark.parametrize("symbol",["BANKNIFTY"," NIFTY",None,123],ids=("other","space","none","numeric"))
 def test_other_symbol_cannot_reuse_risk_approval(symbol):
     class Never:
         def size_and_validate(self,**kw):
@@ -24,13 +24,13 @@ def test_other_symbol_cannot_reuse_risk_approval(symbol):
     assert result.status is PipelineStatus.RISK_REJECTED and result.risk_quantity==0
 
 
-@pytest.mark.parametrize("lot",[True,0,-1,1.0])
+@pytest.mark.parametrize("lot",[True,0,-1,1.0],ids=("bool","zero","negative","float"))
 def test_invalid_lot_blocks_risk(lot):
     result=TradingIntelligencePipeline().evaluate(market_state(),proposals(),request(lot_size=lot))
     assert result.status is PipelineStatus.RISK_REJECTED
 
 
-@pytest.mark.parametrize("quantity",[51,10**13])
+@pytest.mark.parametrize("quantity",[51,10**13],ids=("odd-lot","oversize"))
 def test_approved_quantity_must_be_bounded_whole_lots(quantity):
     class Stub:
         def size_and_validate(self,**kw):

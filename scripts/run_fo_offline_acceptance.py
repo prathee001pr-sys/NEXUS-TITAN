@@ -135,6 +135,17 @@ GROUPS = (
     ("tests/test_evolve_specialist_acceptance.py", "test_qa_missing_source_cannot_pass", ()),
     ("tests/test_evolve_specialist_acceptance.py", "test_offline_mode_rejects_supplied_provider", ()),
     ("tests/test_evolve_specialist_acceptance.py", "test_qa_does_not_accept_truthy_test_claim", ("integer", "false-string", "true-string", "none", "false-bool")),
+    ("tests/test_intelligence_scope_hardening.py", "test_other_symbol_cannot_reuse_risk_approval", ("other", "space", "none", "numeric")),
+    ("tests/test_intelligence_scope_hardening.py", "test_invalid_lot_blocks_risk", ("bool", "zero", "negative", "float")),
+    ("tests/test_intelligence_scope_hardening.py", "test_approved_quantity_must_be_bounded_whole_lots", ("odd-lot", "oversize")),
+    ("tests/test_intelligence_scope_hardening.py", "test_same_evidence_alias_cannot_confirm_two_roles", ()),
+    ("tests/test_intelligence_scope_hardening.py", "test_contradictory_quality_flags_block_consensus", ("stale", "coerced", "missing", "warning")),
+    ("tests/test_intelligence_scope_hardening.py", "test_bad_ohlcv_does_not_create_valid_market_state", ("high", "low", "overflow-price", "overflow-volume")),
+    ("tests/test_agent_runtime_read_model.py", "test_registered_without_tasks_is_not_working", ()),
+    ("tests/test_agent_runtime_read_model.py", "test_measured_status_denominators_and_no_private_payload", ()),
+    ("tests/test_agent_runtime_read_model.py", "test_missing_runtime_db_not_created", ()),
+    ("tests/test_agent_runtime_read_model.py", "test_dashboard_opt_in_keeps_agent_and_trading_reports_separate", ()),
+    ("tests/test_agent_runtime_read_model.py", "test_corrupt_task_metrics_fail_closed", ("status", "attempts", "duration")),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)

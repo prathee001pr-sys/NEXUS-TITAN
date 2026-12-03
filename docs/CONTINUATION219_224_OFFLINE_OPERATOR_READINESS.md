@@ -197,3 +197,15 @@ research specialists and fabricated approved runtime tasks, not all
 possible or deployed agents, genuine market training, autonomous promotion,
 independent owner identity or all-path trading risk. Exact-head CI
 required. No main merge or trading permissions changed.
+
+## Combined candidate: 203-case intelligence and ACE scorecard acceptance
+
+Previous 177-case head 6136c73770e97fc5cdaeacb003eb3a724ac2bde1 passed
+PR CI 47100224066 and Secret Scan. 26 additional mandatory scenarios
+cover symbol alignment, whole-lot and quantity validation, repeated
+source labels, contradictory market quality, OHLC and overflow rejection,
+and measured local ACE dashboard task accounting. No new order authority,
+no global risk cutover, no deployed or trained-agent certification, no
+market performance or owner authentication. The selected F&O journal
+remains separate from ACE and legacy accounts. A stale 177-case receipt
+cannot pass. Exact-head CI required.
