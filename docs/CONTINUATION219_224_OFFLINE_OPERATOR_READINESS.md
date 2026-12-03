@@ -1,0 +1,72 @@
+# NEXUS TITAN — offline operator release candidate
+
+This is the final continuation-roadmap candidate, not a production release.
+Parent corrected Stage218 branch at 96dd1a78; Stage214 725c8b33 is the last
+previously verified full CI (5805 passed, 1 skipped, 5 subtests per version).
+Stage218 original 8d4e50dd failed recovery regression on all three versions.
+The correction normalizes the private SQLite copy to DELETE journal mode,
+opens sealed snapshots immutably, and retains checksum, no-overwrite,
+sidecar and symlink rejection. The running source ledger remains WAL-aware.
+Five new regression cases verify repeated reads, restore, and hostile sidecars.
+
+## Start locally (from the reviewed full repository checkout)
+
+Requires Python 3.11–3.13 on a supported host with a persistent private workspace.
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[dev]'
+python scripts/run_titan_offline_readiness.py
+```
+
+For a full local test plus operator smoke:
+```sh
+python scripts/run_titan_offline_readiness.py --full
+```
+
+The report executes fixed synthetic historical research, manual paper safety,
+Python profiling and final offline source/evidence review. Nonzero exit,
+timeout, unexpected receipt type or unsupported authority flag blocks the
+report. A successful report is LOCAL_SMOKE_PASSED only; it cannot authenticate
+GitHub, data licensing, human approval, independent risk, deployment or profitability.
+It reports hashes of child output rather than raw logs. Temporary child HOME,
+fixed source import path and restricted inherited environment reduce accidental
+credential exposure, not a general process sandbox. Default mode does not rerun
+the full regression; --full does. A wheel is a library package: the source checkout
+is still needed for repository scripts, tests, reports and synthetic sample CSVs.
+
+## Continuation 219–224 acceptance scope
+
+- 219: corrected sealed backup path and dedicated regression tests.
+- 220: single-command orchestration reuses existing historical and paper safety flows.
+- 221: bounded existing Python profiling in operator smoke, no speedup claim.
+- 222: restricted inherited environment, strict report shape, no authority escalation;
+  package existing static dashboard assets in wheel.
+- 223: fresh wheel installation/import/asset check and actual operator smoke in
+  the Python 3.11/3.12/3.13 CI matrix; fourteen runner regression cases.
+- 224: documented exact source release-review boundaries and operator instructions.
+
+These are implementation candidates. All exact-head checks must pass before
+accepting the stable offline baseline. Do not merge main without owner approval.
+No production Rust replacement, risk-cap changes or live/broker permissions.
+
+## Remaining operational acceptance (not solved by more synthetic tests)
+
+1. GitHub metadata reported public repository and unprotected main; owner
+   must verify/change privacy and branch rules with explicit approval.
+2. Consolidate cumulative PR source and review the exact head.
+3. Indian F&O first: licensed point-in-time contract/master, futures/options
+   data; verified cost/margin and settlement; real OOS and forward paper trials
+   with separate scorecards. The included CSV files are synthetic only.
+4. Enforce all-path independent risk/capital and authenticated approval;
+   keep production and live orders disabled.
+5. Representative host recovery/load, independent security and secret custody.
+6. Connect the existing owner-only Android PWA (do not recreate it);
+   authenticated data/health/status, logout/revocation, backup and device testing.
+7. Crypto after Indian F&O: real data input and mandatory independent risk;
+   isolated INR/USDT ledgers. EVOLVE remains proposal-only.
+8. Owner-approved release package and actual phone/host installation.
+
+See open issues #131, #134, #135, #136, #137, #142 and #144. Historical issue
+descriptions may predate later fixes; close only after current acceptance evidence.
