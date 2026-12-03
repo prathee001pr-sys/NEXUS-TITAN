@@ -57,15 +57,17 @@ def audit_evolve_holdout(points:tuple[ResearchObservation,...],*,candidate:Candi
     times=[]; splits=[]; values=[]
     if checks['bounded tuples']:
         for p in points:
-            if type(p) is not ResearchObservation or type(p.subset) is not str or p.subset not in ('TRAIN','HOLDOUT') or not isinstance(p.observed_at,datetime) or p.observed_at.utcoffset() is None or type(p.net_pnl) is not str:
+            if type(p) is not ResearchObservation or type(p.subset) is not str or p.subset not in ('TRAIN','HOLDOUT') or not isinstance(p.observed_at,datetime) or type(p.net_pnl) is not str:
                 checks['typed causal observations']=False;break
             try:v=_safe_money(p.net_pnl)
             except InvalidOperation: v=Decimal('NaN')
             if not v.is_finite() or v.copy_abs()>Decimal('100000000'):
                 checks['finite bounded pnl']=False;break
             try:
+                if p.observed_at.utcoffset() is None:
+                    raise ValueError('timezone-aware observation required')
                 stamp=p.observed_at.astimezone(timezone.utc)
-            except (ValueError,TypeError,OverflowError):
+            except (ValueError,TypeError,OverflowError,RuntimeError):
                 checks['typed causal observations']=False;break
             times.append(stamp);splits.append(p.subset);values.append(v)
         else:
