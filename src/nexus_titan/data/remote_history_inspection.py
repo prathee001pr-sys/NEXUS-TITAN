@@ -115,7 +115,7 @@ def audit_text_partition(spec, raw, *, session_date=None):
     if session_date is not None and type(session_date) is not date:
         raise RemoteHistoryBlocked("Explicit date filter required")
     previous=None
-    count=selected=oi=missing_oi=gaps=0
+    count=selected=oi=missing_oi=gaps=with_volume=missing_volume=0
     first=last=None
     all_first=all_last=None
     previous_selected=None
@@ -123,12 +123,13 @@ def audit_text_partition(spec, raw, *, session_date=None):
         reader=csv.reader(io.StringIO(raw.decode("ascii")),strict=True)
         for row in reader:
             count+=1
-            if (count>MAX_ROWS or len(row) not in (8,9) or row[0]!=spec.symbol
+            if (count>MAX_ROWS or (len(row) not in (8,9)
+                    and not (len(row)==7 and spec.symbol in ("NIFTY","BANKNIFTY"))) or row[0]!=spec.symbol
                     or any(len(x)>64 for x in row)
                     or re.fullmatch(r"[0-9]{8}",row[1]) is None
                     or re.fullmatch(r"[0-9]{2}:[0-9]{2}",row[2]) is None
                     or any(NUM.fullmatch(x) is None for x in row[3:7])
-                    or INT.fullmatch(row[7]) is None
+                    or (len(row)>=8 and INT.fullmatch(row[7]) is None)
                     or (len(row)==9 and INT.fullmatch(row[8]) is None)):
                 raise RemoteHistoryBlocked("Unsupported or malformed legacy row")
             stamp=datetime.strptime(row[1]+row[2],"%Y%m%d%H:%M")
@@ -145,6 +146,10 @@ def audit_text_partition(spec, raw, *, session_date=None):
             selected+=1
             first=first or stamp
             last=stamp
+            if len(row)>=8:
+                with_volume+=1
+            else:
+                missing_volume+=1
             if len(row)==9:
                 oi+=1
             else:
@@ -165,6 +170,8 @@ def audit_text_partition(spec, raw, *, session_date=None):
             "source_first_label":all_first.isoformat(),"source_last_label":all_last.isoformat(),
             "selected_first_label":first.isoformat(),"selected_last_label":last.isoformat(),
             "within_day_missing_minutes":gaps,"rows_with_oi":oi,"rows_missing_oi":missing_oi,
+            "rows_with_volume":with_volume,"rows_missing_volume":missing_volume,
+            "volume_semantics_verified":False,
             "timestamp_semantics_verified":False,"timezone_verified":False,
             "contract_expiry_verified":False,"lot_size_verified":False,"license_verified":False,
             "exchange_history_authenticated":False,"complete_market_coverage_verified":False,

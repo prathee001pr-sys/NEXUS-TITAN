@@ -56,7 +56,7 @@ def _series(spec,raw,session_date):
         high.append(float(row[4]))
         low.append(float(row[5]))
         closes.append(float(row[6]))
-        volume.append(int(row[7]))
+        volume.append(int(row[7]) if len(row)>=8 else None)
     if any(b-a!=timedelta(minutes=1) for a,b in zip(labels,labels[1:])):
         raise RemoteHistoryBlocked("Missing or inconsistent minute labels")
     returns=[math.log(b/a) for a,b in zip(closes,closes[1:])]
@@ -72,7 +72,8 @@ def _series(spec,raw,session_date):
         "first_to_last_close_change_pct":(closes[-1]/closes[0]-1)*100,
         "minute_log_return_sample_std_bps":math.sqrt(variance)*10000,
         "zero_reported_volume_rows":volume.count(0),
-        "reported_volume_field_sum":sum(volume),
+        "reported_volume_field_sum":sum(volume) if None not in volume else None,
+        "rows_missing_volume":volume.count(None),
     }
     return labels,centered,summary
 

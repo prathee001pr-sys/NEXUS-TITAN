@@ -25,9 +25,11 @@ python scripts/run_fo_local_intake.py --root /private/new-intake
 python scripts/run_fo_local_intake.py --root /private/new-intake --quote-replay replay.json
 ```
 
-The output directory must be new and outside the repository. Incomplete
-writes do not produce the last preparation-evidence file; discard such
-folders. The bridge reads only a bounded, continuous futures window and
+The output directory must be new and outside the repository. The intake
+entrypoint is written last; controlled failures remove created files where
+possible. Discard incomplete folders. Retain the printed preparation evidence
+SHA-256 separately, then use scripts/verify_prepared_fo_replay.py with
+--root and --evidence-sha256 for a pinned replay. The bridge reads only a bounded, continuous futures window and
 two explicitly selected consecutive snapshots with an actual CE/PE pair
 at one strike. Both sides must exist in the source with matching expiry,
 lot, tick and effective dates; the adapter maps both distinct source
