@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from nexus_titan.research.backtest import load_candles, run_backtest
 from nexus_titan.research.v6_strategies import AVAILABLE_STRATEGIES
 from nexus_titan.self_improvement import (
-    LearningStore, ResearchDocument, TitanEvolveEngine,
+    LearningStore, ResearchDocument, TitanEvolveEngine, EvolutionAgentCoordinator,
 )
 
 
@@ -66,9 +66,7 @@ def main() -> int:
                     source=f"local-csv:{Path(args.csv).name}", topic="data-quality",
                 )],
             })
-        coordinator = engine.create_agent_coordinator()
-        if args.llm_disabled:
-            coordinator.llm_provider = None
+        coordinator = EvolutionAgentCoordinator(engine,llm_enabled=not args.llm_disabled)
         outcomes = coordinator.run_cycle(payload, ROOT)
         report = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
