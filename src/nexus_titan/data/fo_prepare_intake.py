@@ -19,7 +19,7 @@ REF_KEYS = {"provider_reference", "licence_reference", "calendar_reference", "co
 PLAN_KEYS = {"future_symbol", "option_symbol", "entry_at", "exit_at", "lots",
              "starting_cash_paise", "references", "future_settings", "option_settings",
              "contract_source_declared_verified", "depth_source_declared_verified",
-             "depth_source_reference", "cost_schedule", "declared_holidays"}
+             "depth_source_reference", "cost_schedule", "declared_holidays", "chain_symbol"}
 
 
 def _require(ok, message):
@@ -76,7 +76,7 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
                       session_date, underlying, plan):
     """Return fixed relative names and bytes for Stage59/26 intake and PR185 replay.
 
-    Only one explicitly selected option contract, exactly two consecutive minute
+    Only one explicitly selected CE/PE pair, exactly two consecutive minute
     snapshots, and one continuous futures window are supported. No missing
     rows are synthesized. Operator attestations are carried as declarations,
     not authenticated evidence. The dataset claim remains unverified.
@@ -132,13 +132,29 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     _require(entry.utcoffset()==timedelta(hours=5,minutes=30)
              and exit_at.utcoffset()==entry.utcoffset() and not entry.second and not entry.microsecond
              and exit_at-entry==timedelta(minutes=1),"Two consecutive IST minute observations required")
+    chain=plan["chain_symbol"]
+    from nexus_titan.data.fo_vendor_row_screen import SYMBOL
+    _require(type(chain) is str and SYMBOL.fullmatch(chain) is not None and chain not in specs,
+             "Distinct explicit chain alias required")
+    companions=[s for s,(v,_,_) in specs.items() if v["role"]=="options"
+                and v["option_type"]!=oc["option_type"]
+                and Decimal(v["strike"])==Decimal(oc["strike"])
+                and all(v[k]==oc[k] for k in ("underlying","expiry_date","lot_size","effective_from","effective_to"))
+                and Decimal(v["tick_size"])==Decimal(oc["tick_size"])]
+    _require(len(companions)==1,"Matching opposite option contract required")
+    companion=companions[0]
     selected=[]
+    paired=[]
     for t in (entry,exit_at):
         matches=[r for r in orows if r["symbol"]==os and datetime.fromisoformat(r["timestamp"])==t]
         _require(len(matches)==1,"Selected quote unavailable")
+        opposite=[r for r in orows if r["symbol"]==companion and datetime.fromisoformat(r["timestamp"])==t]
+        _require(len(opposite)==1,"Opposite option quote unavailable")
         selected.append(matches[0])
+        paired.append(opposite[0])
     fcontract=_contract(fc,plan["future_settings"],refs["contract_reference"])
     ocontract=_contract(oc,plan["option_settings"],refs["contract_reference"])
+    ocontract["symbol"]=chain
     _require(plan["lots"]<=ocontract["max_lots_per_trade"]
              and plan["lots"]*ocontract["lot_size"]<=ocontract["freeze_quantity"],
              "Declared replay sizing exceeds contract bounds")
@@ -148,7 +164,7 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     depth_rows=[]
     for i,row in enumerate(selected):
         name=f"chain_{i}.csv"
-        payload=_csv(REQUIRED["options"][:-2],[row])
+        payload=_csv(REQUIRED["options"][:-2],[dict(row,symbol=chain),dict(paired[i],symbol=chain)])
         files["options/"+name]=payload
         digest=_sha(payload)
         snapshots.append({"filename":name,"observed_at":row["timestamp"],"sha256":digest})
@@ -169,7 +185,7 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
         "snapshots":snapshots,"dataset_class_claim":claim})
     strike=_number(oc["strike"])
     files["depth.json"]=_json({"schema":"titan.fo.displayed-depth.v1","dataset_id":"prepared-options",
-        "underlying":underlying,"symbol":os,"expiry_date":oc["expiry_date"],"strike":strike,
+        "underlying":underlying,"symbol":chain,"expiry_date":oc["expiry_date"],"strike":strike,
         "option_type":oc["option_type"],"source_reference":plan["depth_source_reference"],
         "source_declared_verified":plan["depth_source_declared_verified"],"observations":depth_rows})
     files["replay.json"]=_json({"schema":"titan.fo.quote-replay.v1","dataset_id":"prepared-options",
@@ -183,7 +199,8 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     files["preparation-evidence.json"]=_json({"schema":"titan.fo.preparation-evidence.v1",
         "status":"PREPARED_UNVERIFIED_RESEARCH_ONLY","source_audit":audit,
         "plan_sha256":_sha(_json(plan)),"generated_sha256":{k:_sha(v) for k,v in files.items()},
-        "selected_option_rows":2,"excluded_option_rows":len(orows)-2,
+        "selected_option_rows":4,"excluded_option_rows":len(orows)-4,
+        "chain_symbol":chain,"selected_source_symbol":os,"companion_source_symbol":companion,
         "depth_independently_authenticated":False,"official_contract_metadata_verified":False,
         "license_verified":False,"real_replay_verified":False,"paper_order_authorized":False,
         "live_trading_authorized":False,"broker_orders_transmitted":0})
