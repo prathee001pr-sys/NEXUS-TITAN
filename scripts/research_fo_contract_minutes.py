@@ -88,6 +88,8 @@ def main(argv=None):
     )
     p.add_argument("--spread-stress", action="store_true",
                    help="rerun identical windows at hypothetical 10 and 50 bps full spread")
+    p.add_argument("--serial-capital", action="store_true",
+                   help="rerun nonoverlapping option windows with one carried model cash account")
     args = p.parse_args(argv)
     try:
         if args.daily_dir and (args.csv_sha256 or args.profile == "nse-trades"):
@@ -97,7 +99,7 @@ def main(argv=None):
                 raise ValueError("CSV input is local only")
             fetch_sample(args.input, args.profile)
         report = evaluate(args.input, args.profile, csv_sha256=args.csv_sha256,
-                          spread_stress=args.spread_stress)
+                          spread_stress=args.spread_stress, serial_capital=args.serial_capital)
         if args.daily_dir:
             if args.fetch:
                 for name, pin in DAILY_PINS.items():

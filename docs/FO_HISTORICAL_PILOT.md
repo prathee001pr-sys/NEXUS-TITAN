@@ -58,3 +58,23 @@ quotes, verified slippage, executable depth or a shared portfolio. Stress
 summaries are separate report-level diagnostics; the default output and existing
 session-memory identity remain unchanged. The source study's underlying prices
 and daily comparison gaps are not repaired by these scenarios.
+
+## Serial carried-cash sensitivity (research only)
+
+Add --serial-capital to contract-minutes for a separate retrospective model
+account starting at INR 50,000. Existing holdout windows are sorted by first
+decision label, then contract name and ending label. Overlapping windows are
+skipped (even if the earlier model had no trades). At the end of each selected
+window the existing backtester closes the position; its modeled net cash is
+carried in integer paise into the next window. The existing independent
+risk engine and dated fees remain active. New boundary-only checks skip
+remaining windows on a day after 3% realized cash loss, and latch a 10% peak
+window-close cash drawdown block. This does not enforce continuous global
+portfolio limits or track cross-window intrabar equity, streaks or margin.
+The scheduler knows historical complete-window availability, so it is not a
+verified live causal selection algorithm. Separate CLI profiles are separate
+accounts; the January profiles do not establish a combined two-market return.
+The serial report is opt-in, distinct from isolated fold metrics, and excluded
+from existing session-memory identity. The spread stress remains a separate
+isolated-fold sensitivity; it is not combined with the serial account. No
+real order, observed fill, liquidity, paper permission or promotion is implied.

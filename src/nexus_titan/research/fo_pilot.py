@@ -30,8 +30,8 @@ MINUTE = timedelta(minutes=1)
 SPREAD_STRESS_BPS = (10, 50)
 
 
-def _option_fold(contract, day, rows, fast, *, spread_bps=0):
-    # Each fold is a fully funded, independent long-premium model account.
+def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50000):
+    # Each fold is a fully funded long-premium model; default is isolated cash.
     # First four bars provide MA context; first decision is on the fifth close.
     historical = day in JAN_DAYS
     if not historical and day != NSE_DAY:
@@ -69,7 +69,7 @@ def _option_fold(contract, day, rows, fast, *, spread_bps=0):
 
     result = run_backtest(
         bars,
-        starting_capital=50000,
+        starting_capital=starting_capital,
         signal=signal,
         warmup_bars=4,
         instrument_symbol=contract.market,
@@ -81,7 +81,7 @@ def _option_fold(contract, day, rows, fast, *, spread_bps=0):
         statutory_cost_config=costs,
         spread_bps=spread_bps,
     )
-    if abs(result.ending_capital - 50000 - result.net_profit) > 0.005 or abs(
+    if abs(result.ending_capital - starting_capital - result.net_profit) > 0.005 or abs(
         sum(t["pnl"] for t in result.trade_log) - result.net_profit
     ) > 0.0051 * max(1, result.total_trades):
         raise ValueError("Unreconciled model fold")
@@ -163,7 +163,7 @@ def _robustness(sessions):
     return output
 
 
-def _session(contract, day, observed, *, stress_folds=None):
+def _session(contract, day, observed, *, stress_folds=None, serial_windows=None):
     series = sorted(observed, key=lambda item: item[0].timestamp)
     regimes = {k: dict.fromkeys(FIELDS, 0) for k in REGIME_NAMES}
     model_folds = []
@@ -189,6 +189,8 @@ def _session(contract, day, observed, *, stress_folds=None):
                     indexes[fold.holdout_last_at],
                 )
                 window = rows[first - 4 : last + 1]
+                if serial_windows is not None:
+                    serial_windows.append((contract, day, window))
                 baseline = _option_fold(contract, day, window, fast=3)
                 sensitivity = _option_fold(contract, day, window, fast=2)
                 baseline["fast_2_net_same_window_inr"] = sensitivity["net"]
@@ -240,9 +242,83 @@ def _session(contract, day, observed, *, stress_folds=None):
     )
 
 
-def evaluate(path, profile, *, csv_sha256=None, spread_stress=False):
-    if type(spread_stress) is not bool:
-        raise ValueError("spread stress requires explicit boolean")
+def _serial_capital(windows):
+    """Retrospective nonoverlapping window scheduler with carried cash.
+
+    Selection is based on available complete historical windows, not a live
+    causal scheduler. Boundaries have no open positions; inner risk is unchanged.
+    """
+    if len(windows) > 5000:
+        raise ValueError("serial window budget exceeded")
+    ordered = sorted(windows, key=lambda w: (w[2][4].timestamp, w[0].name, w[2][-1].timestamp))
+    cash = peak = day_open = 5_000_000  # paise, one model account
+    last_end = None
+    current_day = None
+    blocked = False
+    records = []
+    skipped = {"overlap": 0, "daily_cash_loss": 0, "peak_cash_loss": 0, "depleted": 0}
+    max_dd_bps = 0
+    for contract, day, window in ordered:
+        first, last = window[4].timestamp, window[-1].timestamp
+        if first.date() != day or last.date() != day or last <= first:
+            raise ValueError("invalid serial window")
+        if current_day != day:
+            current_day, day_open = day, cash
+        if last_end is not None and first <= last_end:
+            skipped["overlap"] += 1
+            continue
+        if cash <= 0:
+            skipped["depleted"] += 1
+            continue
+        if blocked:
+            skipped["peak_cash_loss"] += 1
+            continue
+        if (day_open - cash) * 100 >= day_open * 3:
+            skipped["daily_cash_loss"] += 1
+            continue
+        fold = _option_fold(contract, day, window, fast=3, starting_capital=cash / 100)
+        net_paise = round(fold["net"] * 100)
+        ending = cash + net_paise
+        if ending < 0:
+            raise ValueError("negative fully funded model cash")
+        records.append({
+            "contract": contract.name, "day": day.isoformat(),
+            "first_decision_label": first.isoformat(), "last_window_label": last.isoformat(),
+            "starting_cash_paise": cash, "net_paise": net_paise, "ending_cash_paise": ending,
+            "closed_trades": fold["closed_trades"], "risk_rejections": fold["risk_rejections"],
+            "modeled_fees_paise": round(fold["fees"] * 100),
+        })
+        cash, last_end = ending, last
+        peak = max(peak, cash)
+        max_dd_bps = max(max_dd_bps, (peak - cash) * 10000 // peak)
+        blocked = (peak - cash) * 100 >= peak * 10
+    if sum(r["net_paise"] for r in records) != cash - 5_000_000:
+        raise ValueError("serial cash reconciliation failed")
+    if len(records) + sum(skipped.values()) != len(windows):
+        raise ValueError("serial coverage reconciliation failed")
+    return {
+        "schema": "titan.fo.pilot-serial-capital.v1",
+        "scope": "RETROSPECTIVE_NONOVERLAPPING_OPTION_WINDOWS",
+        "starting_cash_paise": 5_000_000, "ending_cash_paise": cash,
+        "net_paise": cash - 5_000_000, "candidate_windows": len(windows),
+        "evaluated_windows": len(records), "skipped_windows": skipped,
+        "closed_trades": sum(r["closed_trades"] for r in records),
+        "modeled_fees_paise": sum(r["modeled_fees_paise"] for r in records),
+        "max_window_close_drawdown_bps_floor": max_dd_bps,
+        "records": records, "daily_cash_loss_limit_pct": 3,
+        "peak_cash_loss_limit_pct": 10,
+        "live_causal_scheduler_verified": False,
+        "continuous_portfolio_risk_verified": False,
+        "actual_fills_verified": False,
+        "strategy_promotion_authorized": False,
+        "live_trading_authorized": False,
+        "broker_orders_transmitted": 0,
+    }
+
+
+def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capital=False):
+    if type(spread_stress) is not bool or type(serial_capital) is not bool:
+        raise ValueError("optional research diagnostics require explicit booleans")
     contracts, bars, stats, pin = read_pilot(path, profile, csv_sha256=csv_sha256)
     days = (NSE_DAY,) if profile == "nse-trades" else JAN_DAYS
     grouped = defaultdict(list)
@@ -250,9 +326,11 @@ def evaluate(path, profile, *, csv_sha256=None, spread_stress=False):
         grouped[contract, minute.date()].append(observation)
     stress = {market: {bps: [] for bps in SPREAD_STRESS_BPS}
               for market in sorted({c.market for c in contracts})} if spread_stress else None
+    windows = [] if serial_capital else None
     with localcontext(Context(prec=40)):
-        sessions = [_session(c, d, grouped[c, d], stress_folds=stress[c.market] if stress is not None else None)
-                    for c in contracts for d in days]
+        sessions = [_session(c, d, grouped[c, d], stress_folds=stress[c.market] if stress is not None else None,
+                             serial_windows=windows) for c in contracts for d in days]
+        serial = _serial_capital(windows) if windows is not None else None
     markets = {}
     for market in sorted({c.market for c in contracts}):
         subset = [s for s in sessions if s["market"] == market]
@@ -341,6 +419,8 @@ def evaluate(path, profile, *, csv_sha256=None, spread_stress=False):
             "same_trades_guaranteed": False,
             "strategy_promotion_authorized": False,
         }
+    if serial is not None:
+        report["serial_capital"] = serial
     return report
 
 
