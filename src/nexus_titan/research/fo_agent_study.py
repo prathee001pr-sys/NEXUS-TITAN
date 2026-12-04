@@ -145,6 +145,56 @@ def _calibration_diagnostics(discovery, groups, fit):
     }
 
 
+def _learning_review(discovery, validation, audit):
+    """Review the fixed calibration challenger on both later retrospective cohorts.
+
+    Matching coverage and minimum counts are descriptive gates, not statistical
+    independence: overlapping windows and previously inspected dates remain.
+    """
+    fit = discovery["fit"]
+    comparisons = {}
+    for phase, receipt in (("validate", validation), ("audit", audit)):
+        diagnostic = _calibration_diagnostics(discovery["by_regime"], receipt["by_regime"], fit)
+        score = receipt["comparison"]
+        matched = diagnostic["matched_calls"]
+        total = matched + diagnostic["unsupported_calls"]
+        adequate = matched >= MIN_CALLS and matched * 2 >= total
+        fitted = diagnostic["fitted_brier_matched"]
+        if not adequate:
+            outcome = "INSUFFICIENT_COVERAGE"
+        else:
+            baselines = (diagnostic["pooled_brier_matched"], diagnostic["neutral_brier_matched"],
+                         score["rule_brier_matched"])
+            outcome = "BEATS_ALL_BASELINES" if all(fitted < p for p in baselines) else "REJECT"
+        comparisons[phase] = {
+            "cohort_sha256": receipt["cohort_sha256"], "outcome": outcome,
+            "matched_calls": matched, "total_directional_calls": total,
+            "fitted_brier": fitted, "pooled_brier": diagnostic["pooled_brier_matched"],
+            "neutral_brier": diagnostic["neutral_brier_matched"],
+            "rule_brier": score["rule_brier_matched"],
+            "abstention_outcome": score["candidate_result"],
+        }
+    outcomes = [item["outcome"] for item in comparisons.values()]
+    verdict = ("REJECT" if "REJECT" in outcomes else
+               "FURTHER_PRIVATE_RESEARCH_ONLY" if outcomes == ["BEATS_ALL_BASELINES"]*2
+               else "INSUFFICIENT_EVIDENCE")
+    content = {
+        "schema": "titan.fo.market-analyst-learning-review.v1",
+        "profile": discovery["profile"], "fit_cohort_sha256": discovery["cohort_sha256"],
+        "fit": fit, "comparisons": comparisons, "calibration_disposition": verdict,
+        "abstention_disposition": audit["disposition"],
+        "minimum_matched_calls": MIN_CALLS, "minimum_matched_fraction": "1/2",
+        "independent_test_verified": False, "strategy_promotion_authorized": False,
+        "paper_order_authorized": False, "live_trading_authorized": False,
+        "broker_orders_transmitted": 0,
+    }
+    # Use semantic cohort identities instead of file hashes so byte-order aliases
+    # cannot turn the same experiment into a new learning observation.
+    identity = _digest([content["schema"], content["profile"], content["fit_cohort_sha256"],
+                        validation["cohort_sha256"], audit["cohort_sha256"]])
+    return identity, content
+
+
 def run_study(path, profile, memory, phase, *, csv_sha256=None):
     if profile not in {"NIFTY", "BANKNIFTY"} or phase not in DATES:
         raise ValueError("Unsupported study scope")
@@ -180,8 +230,22 @@ def run_study(path, profile, memory, phase, *, csv_sha256=None):
         if step == phase:
             diagnostics = ({"calibration_diagnostics": _calibration_diagnostics(receipts[0]["by_regime"], groups, fit)}
                            if step != "fit" else {})
-            added, prior_runs, prior_registrations = store.record_cohort_use(row, cohort)
-            return {**record, **diagnostics, "record_id": identity, "record_sha256": row.source, "added": added,
+            companions = ()
+            review_result = {}
+            if step == "audit":
+                review_id, review = _learning_review(receipts[0], receipts[1], record)
+                review_row = LearningRecord(
+                    review_id, "fo-market-analyst-learning-review",
+                    json.dumps(review, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                    _digest(review), row.learned_at, 0.0,
+                    "Retrospective matched-cohort challenger review; no independent evidence.",
+                    ("research-only", profile, review["calibration_disposition"], review["abstention_disposition"]))
+                companions = (review_row,)
+                review_result = {"learning_review_id": review_id, "learning_review_sha256": review_row.source,
+                                 "learning_review": review}
+            added, prior_runs, prior_registrations = store.record_cohort_use(
+                row, cohort, companions=companions)
+            return {**record, **diagnostics, **review_result, "record_id": identity, "record_sha256": row.source, "added": added,
                     "retrieved_and_revalidated": list(parents),
                     "replayed_existing_phase": added == 0,
                     "prior_scored_runs_in_this_store": prior_runs,
