@@ -105,6 +105,7 @@ def _validate_leg_identity(leg, day, lot):
     closed = aware_time(leg["futures_closed_at"])
     if (lot <= 0 or requested <= 0 or filled > requested
             or requested != filled + unfilled
+            or leg["status"] != ("UNFILLED" if filled == 0 else "FILLED" if unfilled == 0 else "PARTIAL")
             or any(n % lot for n in (requested, filled, unfilled))
             or not _digest(leg["snapshot_sha256"])
             or observed.astimezone(IST).date() != day
