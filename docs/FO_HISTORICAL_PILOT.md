@@ -106,3 +106,19 @@ use a distinct snapshot and later depth and observation than entry. These
 checks complement existing cash, fee, cost-basis and inventory reconciliation;
 they neither authenticate exchange depth nor establish actual fills. No new
 market data, broker permission or portfolio performance assertion is added.
+
+## Forward trial evidence continuity (offline inspection only)
+
+To compare successive private forward-progress inspections, retain the exact
+prior index bytes as forward-previous-index.json in the same private root.
+Pass --previous-index-sha256 and --previous-as-of together, alongside the
+existing current plan/index pins and --as-of. The same plan and unchanged
+previous records must be a strict prefix (an identical index is permitted
+when time advances and no sessions are added). Newly appended claims must
+have a declared observation later than the previous claimed inspection.
+Removed or rewritten records and retroactive insertions block this mode.
+Both inspections revalidate the pinned claim documents and cash continuity.
+Missing sessions and unsafe claims remain review-required. This comparison
+is not an authenticated clock, append-only storage service, signature,
+calendar or broker receipt; preserve external timestamp evidence separately.
+It grants no paper/live order authority or strategy promotion.
