@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from nexus_titan.data.fo_manifest import aware_time, iso_date, read_manifest, require_fields
 from scripts.run_fo_local_intake import run_local_intake
+from nexus_titan.research.stage60_purged_oos import REGIME_NAMES, summarize_regime_counts
 from scripts.run_stage44_historical_fo_catalog import _safe_child
 
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -88,6 +89,33 @@ def _validate_oos(report):
         raise ValueError("inconsistent OOS counts")
     for k in ("evidence_sha256", "replay_scorecard_sha256"):
         _hash(oos[k])
+    _validate_regimes(oos)
+
+
+def _validate_regimes(oos):
+    info = oos["origin_regimes"]
+    if (info["schema"] != "titan.fo.origin-regime-diagnostic.v1"
+            or type(info["lookback_completed_closes"]) is not int
+            or info["lookback_completed_closes"] != 5
+            or info["trend_efficiency_threshold"] != "1/2"
+            or info["oos_evidence_sha256"] != oos["evidence_sha256"]
+            or info["review_only"] is not True
+            or info["strategy_promotion_authorized"] is not False
+            or info["real_market_performance_verified"] is not False
+            or set(info["by_regime"]) != set(REGIME_NAMES)):
+        raise ValueError("regime scope mismatch")
+    rows = info["by_regime"]
+    fields = ("candidate_labels", "directional_predictions", "correct_directions")
+    for row in rows.values():
+        if any(type(row[k]) is not int or not 0 <= row[k] <= 232 for k in fields):
+            raise ValueError("invalid regime count")
+    if (any(sum(row[k] for row in rows.values()) != oos[k] for k in fields)
+            or rows != summarize_regime_counts([rows])):
+        raise ValueError("regime totals or diagnostic mismatch")
+
+
+def _pooled_regimes(reports):
+    return summarize_regime_counts([r["directional_oos"]["origin_regimes"]["by_regime"] for r in reports])
 
 
 def _summarize_oos(reports):
@@ -202,6 +230,10 @@ def inspect_historical_coverage(root, *, manifest_name="coverage.json", expected
                     "overall": _summarize_oos(reports.values()),
                     "by_underlying": {u: _summarize_oos(r for k, r in reports.items() if k[0] == u)
                                       for u in ("NIFTY", "BANKNIFTY")},
+                    "origin_regimes": {"overall": _pooled_regimes(reports.values()),
+                                       "by_underlying": {u: _pooled_regimes(r for k, r in reports.items() if k[0] == u)
+                                                         for u in ("NIFTY", "BANKNIFTY")},
+                                       "review_only": True, "strategy_promotion_authorized": False},
                     "cross_session_training_performed": False,
                     "real_market_performance_verified": False}
     return {
