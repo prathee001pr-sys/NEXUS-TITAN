@@ -15,7 +15,7 @@ import json
 import re
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from typing import Literal
 
 from nexus_titan.data.sessions import MarketCalendar
@@ -251,6 +251,7 @@ def inspect_stage64_shadow_trial(
     risk_ok = True
     fills_ok = True
     review_balances_ok = True
+    daily_observations_ok = True
     supplied_dates: set[date] = set()
     for row in days:
         if (not isinstance(row.session_date, date) or isinstance(row.session_date, datetime)
@@ -304,6 +305,8 @@ def inspect_stage64_shadow_trial(
         if (row.paper_orders_reconciled is not True or row.unresolved_orders
                 or row.unvalued_open_positions):
             fills_ok = False
+        if row.execution_observations < plan.minimum_execution_observations_per_trade * row.closed_trades:
+            daily_observations_ok = False
         totals["wins"] += row.gross_winning_cents
         totals["losses"] += row.gross_losing_cents
         totals["fees"] += row.fees_cents
@@ -321,10 +324,29 @@ def inspect_stage64_shadow_trial(
 
     missing = tuple(x for x in expected if x not in supplied_dates)
     net = totals["wins"] - totals["losses"] - totals["fees"] - totals["slip"]
-    gross_pf = (Decimal(totals["wins"]) / Decimal(totals["losses"])
-                if totals["losses"] > 0 else None)
-    expectancy = (Decimal(net) / Decimal(totals["trades"])
-                  if totals["trades"] > 0 else None)
+    # Stable display arithmetic; compare thresholds exactly by cross multiplication.
+    with localcontext(Context(prec=50)):
+        gross_pf = (Decimal(totals["wins"]) / Decimal(totals["losses"])
+                    if totals["losses"] > 0 else None)
+        expectancy = (Decimal(net) / Decimal(totals["trades"])
+                      if totals["trades"] > 0 else None)
+    # Any positive integer ratio in these bounded totals is >= 1e-20.
+    # Short-circuit tiny thresholds before as_integer_ratio to avoid enormous
+    # denominators for adversarial Decimal exponents.
+    def meets(numerator, denominator, threshold):
+        if numerator <= 0 or denominator <= 0:
+            return False
+        if threshold <= Decimal("1e-20"):
+            return True
+        # Exact Decimal comparison using a finite precision bound on the
+        # threshold representation. Reject oversized caller-supplied digits
+        # rather than allocating unbounded integer ratios.
+        if len(threshold.as_tuple().digits) > 128:
+            raise Stage64TrialBlocked("Oversized Decimal threshold representation")
+        p, q = threshold.as_integer_ratio()
+        return numerator * q >= denominator * p
+    pf_met = meets(totals["wins"], totals["losses"], plan.minimum_gross_profit_factor)
+    expectancy_met = meets(net, totals["trades"], plan.minimum_net_expectancy_cents)
     checks: list[Stage64TrialCheck] = []
     def add(name: str, valid: bool, explanation: str) -> None:
         checks.append(Stage64TrialCheck(name, bool(valid), explanation))
@@ -345,14 +367,13 @@ def inspect_stage64_shadow_trial(
     add("no_risk_policy_breach", risk_ok,
         "Local declared risk counts only, no mandatory independent execution veto")
     add("execution_observation_coverage",
-        totals["observations"] >= plan.minimum_execution_observations_per_trade
-        * totals["trades"], "Operator-declared observations do not prove actual quote/fill linkage")
+        daily_observations_ok and totals["observations"] >= plan.minimum_execution_observations_per_trade
+        * totals["trades"], "Every session needs its own declared observation coverage; no actual fill proof")
     add("gross_profit_factor_threshold",
-        gross_pf is not None and gross_pf >= plan.minimum_gross_profit_factor,
+        pf_met,
         "Gross trial-claim PF excludes costs; undefined when no gross loss observations")
     add("net_expectancy_and_total_net_threshold",
-        expectancy is not None and expectancy >= plan.minimum_net_expectancy_cents
-        and net > 0, "Illustrative after-declared-cost per-trade expectancy only")
+        expectancy_met and net > 0, "Illustrative after-declared-cost per-trade expectancy only")
     add("peak_to_close_drawdown_threshold",
         max(max_close_dd, max_claimed_intraday_dd) <= plan.maximum_drawdown_bps,
         "Day-close drawdown computed; intraday drawdown remains self-declared")
