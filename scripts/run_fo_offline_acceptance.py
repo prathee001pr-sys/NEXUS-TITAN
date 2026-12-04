@@ -187,6 +187,10 @@ GROUPS = (
     ("tests/test_fo_historical_coverage.py", "test_session_oos_rejects_partial_grid", ()),
     ("tests/test_fo_historical_coverage.py", "test_missing_session_oos_does_not_claim_complete", ()),
     ("tests/test_fo_historical_coverage.py", "test_oos_aggregation_uses_counts_not_session_average", ()),
+    ("tests/test_fo_historical_coverage.py", "test_origin_regime_classification_fixed_and_context_independent", ()),
+    ("tests/test_fo_historical_coverage.py", "test_regime_counts_reconcile_with_actual_session", ("False", "True")),
+    ("tests/test_fo_historical_coverage.py", "test_regime_weakness_pooled_counts_and_sample_gate", ()),
+    ("tests/test_fo_historical_coverage.py", "test_corrupted_regime_receipt_blocks", ("authority",)),
     ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )
