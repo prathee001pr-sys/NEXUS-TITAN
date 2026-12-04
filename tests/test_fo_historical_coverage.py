@@ -252,3 +252,77 @@ def test_oos_receipt_inconsistency_blocks(scenario, monkeypatch, field, value):
     monkeypatch.setattr(audit, "run_local_intake", changed)
     with pytest.raises(ValueError):
         audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
+
+
+def test_origin_regime_classification_fixed_and_context_independent():
+    from decimal import Decimal, localcontext
+    from nexus_titan.research.stage60_purged_oos import classify_origin_regime
+    cases = (
+        (["100", "101", "102", "103", "104"], "UP_TREND"),
+        (["104", "103", "102", "101", "100"], "DOWN_TREND"),
+        (["100", "101", "100", "101", "100"], "RANGE"),
+        (["100"] * 5, "FLAT"),
+        (["100.00000001", "100.00000002", "100.00000003",
+          "100.00000004", "100.00000005"], "UP_TREND"),
+    )
+    with localcontext() as ctx:
+        ctx.prec = 3
+        for prices, expected in cases:
+            assert classify_origin_regime(tuple(map(Decimal, prices))) == expected
+    with pytest.raises(ValueError):
+        classify_origin_regime((Decimal("NaN"),) * 5)
+
+
+@pytest.mark.parametrize("rising", [False, True])
+def test_regime_counts_reconcile_with_actual_session(scenario, rising):
+    root, plan = scenario
+    _full_session(root, plan, rising)
+    report = audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
+    summary = report["session_oos"]["origin_regimes"]
+    row = summary["overall"]["UP_TREND" if rising else "FLAT"]
+    assert row["candidate_labels"] == 232
+    assert row["directional_predictions"] == (232 if rising else 0)
+    assert row["correct_directions"] == (232 if rising else 0)
+    assert row["review_reason"] == ("NO_BELOW_HALF_FLAG" if rising else "NO_PREDICTIONS")
+    assert summary["by_underlying"]["NIFTY"] == summary["overall"]
+    assert summary["by_underlying"]["BANKNIFTY"]["FLAT"]["hit_rate_bps_floor"] is None
+    assert summary["review_only"] is True
+    assert summary["strategy_promotion_authorized"] is False
+
+
+def test_regime_weakness_pooled_counts_and_sample_gate():
+    from nexus_titan.research.stage60_purged_oos import REGIME_NAMES, summarize_regime_counts
+    def record(n, correct):
+        result = {name: dict(candidate_labels=0, directional_predictions=0,
+                            correct_directions=0) for name in REGIME_NAMES}
+        result["RANGE"] = dict(candidate_labels=n+2, directional_predictions=n,
+                               correct_directions=correct)
+        return result
+    assert summarize_regime_counts([record(29, 0)])["RANGE"]["review_reason"] == "INSUFFICIENT_DIAGNOSTIC_SAMPLE"
+    pooled = summarize_regime_counts([record(29, 0), record(11, 10)])["RANGE"]
+    assert pooled["hit_rate_bps_floor"] == 2500
+    assert pooled["neutral_labels"] == 4
+    assert pooled["review_reason"] == "BELOW_HALF_CORRECT_REVIEW"
+    assert summarize_regime_counts([record(30, 15)])["RANGE"]["review_reason"] == "NO_BELOW_HALF_FLAG"
+
+
+@pytest.mark.parametrize("mutation", ["counts", "digest", "authority", "review"])
+def test_corrupted_regime_receipt_blocks(scenario, monkeypatch, mutation):
+    root, plan = scenario
+    _full_session(root, plan, True)
+    original = audit.run_local_intake
+    def changed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        regimes = result["directional_oos"]["origin_regimes"]
+        if mutation == "counts":
+            regimes["by_regime"]["UP_TREND"]["correct_directions"] -= 1
+        elif mutation == "digest":
+            regimes["oos_evidence_sha256"] = "0" * 64
+        elif mutation == "authority":
+            regimes["strategy_promotion_authorized"] = True
+        else:
+            regimes["by_regime"]["UP_TREND"]["review_reason"] = "PROMOTE"
+        return result
+    monkeypatch.setattr(audit, "run_local_intake", changed)
+    with pytest.raises(ValueError):
+        audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))

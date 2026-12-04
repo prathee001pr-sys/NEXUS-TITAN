@@ -187,6 +187,10 @@ GROUPS = (
     ("tests/test_fo_historical_coverage.py", "test_session_oos_rejects_partial_grid", ()),
     ("tests/test_fo_historical_coverage.py", "test_missing_session_oos_does_not_claim_complete", ()),
     ("tests/test_fo_historical_coverage.py", "test_oos_aggregation_uses_counts_not_session_average", ()),
+    ("tests/test_fo_historical_coverage.py", "test_origin_regime_classification_fixed_and_context_independent", ()),
+    ("tests/test_fo_historical_coverage.py", "test_regime_counts_reconcile_with_actual_session", ("False", "True")),
+    ("tests/test_fo_historical_coverage.py", "test_regime_weakness_pooled_counts_and_sample_gate", ()),
+    ("tests/test_fo_historical_coverage.py", "test_corrupted_regime_receipt_blocks", ("authority",)),
     ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )
@@ -195,6 +199,12 @@ EXPECTED_IDENTITIES = frozenset(
     for path, name, params in GROUPS for param in (params or (None,))
 )
 EXPECTED_CASES = len(EXPECTED_IDENTITIES)
+EXPECTED_NODES = tuple(
+    f"{path}::{name}[{param}]" if param is not None else f"{path}::{name}"
+    for path, name, params in GROUPS for param in (params or (None,))
+)
+if len(EXPECTED_NODES) != EXPECTED_CASES:
+    raise RuntimeError("duplicate acceptance node declaration")
 MAX_XML_BYTES = 256_000
 
 
@@ -247,7 +257,7 @@ def run_acceptance():
             args = [sys.executable, "-m", "pytest", "-o", "addopts=", "-q",
                     "-p", "no:cacheprovider", "-W", "error::ResourceWarning",
                     "--junitxml", str(xml), "--basetemp", str(home/"test-data"),
-                    *[path+"::"+name for path,name,_ in GROUPS]]
+                    *EXPECTED_NODES]
             with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
                 proc = subprocess.run(args,cwd=ROOT,env=env,stdin=subprocess.DEVNULL,
                                       stdout=out,stderr=err,timeout=180,check=False)

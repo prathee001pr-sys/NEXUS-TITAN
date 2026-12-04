@@ -21,7 +21,7 @@ def fixture():
 
 def test_complete_fixed_case_set_required():
     tree,_=fixture()
-    assert runner.EXPECTED_CASES==261
+    assert runner.EXPECTED_CASES==266
     assert len(runner.validate_xml(ET.tostring(tree)))==64
 
 
@@ -76,7 +76,7 @@ def test_runner_excludes_credentials_and_stops_on_failure(monkeypatch):
     assert result["production_ready"] is False and result["live_trading_authorized"] is False
 
 
-@pytest.mark.parametrize("old_count",[31,68,103,127,138,145,154,177,203,217,239,250,256])
+@pytest.mark.parametrize("old_count",[31,68,103,127,138,145,154,177,203,217,239,250,256,261])
 def test_legacy_case_receipt_cannot_pass(old_count):
     tree,suite=fixture()
     suite.set("tests",str(old_count))
@@ -91,3 +91,18 @@ def test_non_utf8_receipt_blocks_hidden_declarations(encoding):
     raw='<!DOCTYPE a [<!ENTITY x "synthetic">]><a>&x;</a>'.encode(encoding)
     with pytest.raises(ValueError):
         runner.validate_xml(raw)
+
+
+def test_acceptance_executes_exact_pinned_nodes(monkeypatch):
+    from types import SimpleNamespace
+    def capture(args, **kwargs):
+        nodes = [arg for arg in args if arg.startswith("tests/") and "::" in arg]
+        assert len(nodes) == len(set(nodes)) == runner.EXPECTED_CASES
+        identities = {(path.removesuffix(".py").replace("/", "."), name)
+                      for path, name in (node.split("::", 1) for node in nodes)}
+        assert identities == runner.EXPECTED_IDENTITIES
+        assert "tests/test_fo_historical_coverage.py::test_corrupted_regime_receipt_blocks[authority]" in nodes
+        assert "tests/test_fo_historical_coverage.py::test_corrupted_regime_receipt_blocks" not in nodes
+        return SimpleNamespace(returncode=1)
+    monkeypatch.setattr(runner.subprocess, "run", capture)
+    assert runner.run_acceptance()["status"] == "BLOCKED"
