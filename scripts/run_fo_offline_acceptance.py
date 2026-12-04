@@ -199,6 +199,12 @@ EXPECTED_IDENTITIES = frozenset(
     for path, name, params in GROUPS for param in (params or (None,))
 )
 EXPECTED_CASES = len(EXPECTED_IDENTITIES)
+EXPECTED_NODES = tuple(
+    f"{path}::{name}[{param}]" if param is not None else f"{path}::{name}"
+    for path, name, params in GROUPS for param in (params or (None,))
+)
+if len(EXPECTED_NODES) != EXPECTED_CASES:
+    raise RuntimeError("duplicate acceptance node declaration")
 MAX_XML_BYTES = 256_000
 
 
@@ -251,7 +257,7 @@ def run_acceptance():
             args = [sys.executable, "-m", "pytest", "-o", "addopts=", "-q",
                     "-p", "no:cacheprovider", "-W", "error::ResourceWarning",
                     "--junitxml", str(xml), "--basetemp", str(home/"test-data"),
-                    *[path+"::"+name for path,name,_ in GROUPS]]
+                    *EXPECTED_NODES]
             with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
                 proc = subprocess.run(args,cwd=ROOT,env=env,stdin=subprocess.DEVNULL,
                                       stdout=out,stderr=err,timeout=180,check=False)
