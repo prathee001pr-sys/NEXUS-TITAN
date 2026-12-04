@@ -137,3 +137,23 @@ already saw the later data, or whether the evidence is independently authentic.
 Keep an independently timestamped registration for real research. No automatic
 training, deployment, strategy promotion, paper order or live trading permission
 is added. Existing unregistered diagnostic commands remain research-only.
+
+## Private research experience history
+
+Keep completed registrations and their discovery and validation inputs in separate
+private experiment directories. Create a root-level research-memory.json with
+schema titan.fo.research-memory-index.v1 and entries (1–4 objects), each having
+exactly directory, discovery_directory, discovery_sha256, registration_name,
+registration_sha256, validation_directory and validation_sha256. All path names
+are plain basenames relative to the appropriate private directory. Each digest
+pins the corresponding existing input file. The portable research-memory
+command takes --root and --index-sha256 (the exact index byte digest), and an
+optional --index basename. It freshly reconstructs every registered review,
+rejects duplicate registration IDs and reused declared validation identities,
+and rechecks evidence before returning per-candidate comparisons, review counts,
+data-review tasks and receipt digests. It does not write or automatically update
+a database; preserve the index and input files privately to rebuild the history.
+No cross-experiment statistical pooling, learning authority, independent
+registration timestamp, source authentication, or financial performance claim.
+The inspection is bounded to four experiments; separate indexes do not provide
+global deduplication. The local digest is not a signature or proof of chronology.
