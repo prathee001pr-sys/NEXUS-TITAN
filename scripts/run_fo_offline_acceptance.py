@@ -177,6 +177,12 @@ GROUPS = (
     ("tests/test_fo_forward_progress.py", "test_contiguous_cash_drift_blocks", ()),
     ("tests/test_fo_forward_progress.py", "test_portable_progress_and_blocked", ()),
     ("tests/test_fo_forward_progress.py", "test_no_data_requires_review", ()),
+    ("tests/test_fo_historical_coverage.py", "test_real_fixture_repeated_read_only", ()),
+    ("tests/test_fo_historical_coverage.py", "test_missing_session_is_not_success", ()),
+    ("tests/test_fo_historical_coverage.py", "test_changed_source_after_first_pass", ()),
+    ("tests/test_fo_historical_coverage.py", "test_outer_manifest_mutation_detected", ()),
+    ("tests/test_fo_historical_coverage.py", "test_reused_directory_rejected", ()),
+    ("tests/test_fo_portable_runner.py", "test_portable_historical_coverage", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )

@@ -182,3 +182,26 @@ def test_portable_discovers_replay_windows(app,tmp_path):
     assert result["broker_orders_transmitted"]==0
     blocked=json.loads(invoke(app,"audit-pair",*flags,"--discover-windows","--window-limit","0",code=2))
     assert blocked["status"]=="BLOCKED"
+
+
+def test_portable_historical_coverage(app, tmp_path):
+    import shutil
+    session = tmp_path / "session"
+    shutil.copytree(ROOT / "examples/fo_quote_replay", session)
+    identity = {"underlying": "NIFTY", "session_date": "2026-11-02"}
+    def pin(name):
+        return hashlib.sha256((session / name).read_bytes()).hexdigest()
+    case = {**identity, "directory": "session", "intake_sha256": pin("intake.json"),
+            "manifest_sha256": [pin("future.json"), pin("options.json")]}
+    plan = {"schema": "titan.fo.historical-coverage.v1", "expected": [identity], "cases": [case]}
+    manifest = tmp_path / "coverage.json"
+    manifest.write_text(json.dumps(plan), encoding="utf-8")
+    report = json.loads(invoke(app, "historical-coverage", "--root", tmp_path,
+                               "--manifest-sha256", hashlib.sha256(manifest.read_bytes()).hexdigest()))
+    assert report["status"] == "DECLARED_COVERAGE_STRUCTURAL_ONLY"
+    assert report["inspected_sessions"] == 1 and report["broker_orders_transmitted"] == 0
+    plan["expected"].append({"underlying": "BANKNIFTY", "session_date": "2026-11-02"})
+    manifest.write_text(json.dumps(plan), encoding="utf-8")
+    report = json.loads(invoke(app, "historical-coverage", "--root", tmp_path,
+                               "--manifest-sha256", hashlib.sha256(manifest.read_bytes()).hexdigest(), code=2))
+    assert report["status"] == "INCOMPLETE_DECLARED_COVERAGE"
