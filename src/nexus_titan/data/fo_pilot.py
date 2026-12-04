@@ -294,6 +294,50 @@ DAILY_PINS = {
 }
 
 
+def _quantity_diagnostics(observations, record, lot):
+    """Show competing quantity conventions; never select the closest one as truth."""
+    if type(lot) is not int or lot <= 0 or not observations:
+        raise ValueError("positive assumed lot and observations required")
+    exchange_contracts = int(_number(record["CONTRACTS"], whole=True))
+    exchange_oi = int(_number(record["OPEN_INT"], whole=True))
+    regular = [row for row in observations if row[0].time() < time(15, 30)]
+    variants = {}
+    for label, rows in (("regular_labels", regular), ("including_1530_label", observations)):
+        if not rows:
+            variants[label] = None
+            continue
+        volume = sum(int(row[1].volume) for row in rows)
+        oi = int(rows[-1][2])
+        volume_delta = {
+            "vendor_as_units": volume - exchange_contracts * lot,
+            "vendor_as_contracts": volume * lot - exchange_contracts * lot,
+        }
+        oi_delta = {
+            "vendor_as_exchange_units": oi - exchange_oi,
+            "vendor_as_contracts_exchange_as_units": oi * lot - exchange_oi,
+            "vendor_as_units_exchange_as_contracts": oi - exchange_oi * lot,
+        }
+        variants[label] = {
+            "observed_labels": len(rows),
+            "last_label": rows[-1][0].isoformat(),
+            "vendor_volume_raw": volume,
+            "vendor_last_oi_raw": oi,
+            "volume_delta_in_assumed_units": volume_delta,
+            "oi_delta_under_alternative_conventions": oi_delta,
+            "exact_volume_matches": [k for k, v in volume_delta.items() if v == 0],
+            "exact_oi_matches": [k for k, v in oi_delta.items() if v == 0],
+        }
+    return {
+        "assumed_lot_size": lot,
+        "exchange_contracts_raw": exchange_contracts,
+        "exchange_open_interest_raw": exchange_oi,
+        "has_1530_label": any(row[0].time() == time(15, 30) for row in observations),
+        "variants": variants,
+        "quantity_convention_verified": False,
+        "liquidity_evidence_verified": False,
+    }
+
+
 def daily_comparison(path, profile, folder):
     """Compare vendor extrema, quantity and final OI against separately pinned daily reports."""
     if profile not in ("NIFTY", "BANKNIFTY"):
@@ -344,6 +388,7 @@ def daily_comparison(path, profile, folder):
                     contract=c.name,
                     day=day.isoformat(),
                     daily_sha256=pin,
+                    quantity_diagnostics=_quantity_diagnostics(observations, record, lot),
                     range_matches=(
                         max(b.high for _, b, _ in observations)
                         == Decimal(record["HIGH"])
@@ -367,6 +412,8 @@ def daily_comparison(path, profile, folder):
         final_oi_matches=sum(
             r["oi_delta_vendor_last_minus_exchange"] == 0 for r in rows
         ),
+        quantity_convention_verified=False,
+        liquidity_evidence_verified=False,
         minute_path_verified=False,
         same_close_definition_verified=False,
     )

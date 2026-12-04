@@ -27,9 +27,10 @@ from nexus_titan.research.stage60_purged_oos import (
 PROFILE = Stage60ResearchConfig()
 FIELDS = ("candidate_labels", "directional_predictions", "correct_directions")
 MINUTE = timedelta(minutes=1)
+SPREAD_STRESS_BPS = (10, 50)
 
 
-def _option_fold(contract, day, rows, fast):
+def _option_fold(contract, day, rows, fast, *, spread_bps=0):
     # Each fold is a fully funded, independent long-premium model account.
     # First four bars provide MA context; first decision is on the fifth close.
     historical = day in JAN_DAYS
@@ -78,6 +79,7 @@ def _option_fold(contract, day, rows, fast):
         stop_loss_pct=5.0,
         use_indian_statutory_costs=True,
         statutory_cost_config=costs,
+        spread_bps=spread_bps,
     )
     if abs(result.ending_capital - 50000 - result.net_profit) > 0.005 or abs(
         sum(t["pnl"] for t in result.trade_log) - result.net_profit
@@ -161,7 +163,7 @@ def _robustness(sessions):
     return output
 
 
-def _session(contract, day, observed):
+def _session(contract, day, observed, *, stress_folds=None):
     series = sorted(observed, key=lambda item: item[0].timestamp)
     regimes = {k: dict.fromkeys(FIELDS, 0) for k in REGIME_NAMES}
     model_folds = []
@@ -191,6 +193,9 @@ def _session(contract, day, observed):
                 sensitivity = _option_fold(contract, day, window, fast=2)
                 baseline["fast_2_net_same_window_inr"] = sensitivity["net"]
                 model_folds.append(baseline)
+                if stress_folds is not None:
+                    for bps in SPREAD_STRESS_BPS:
+                        stress_folds[bps].append(_option_fold(contract, day, window, fast=3, spread_bps=bps))
             signals = {o.origin_at: o for o in fold.observations}
             for i in range(
                 indexes[fold.holdout_first_at], indexes[fold.holdout_last_at]
@@ -235,14 +240,19 @@ def _session(contract, day, observed):
     )
 
 
-def evaluate(path, profile, *, csv_sha256=None):
+def evaluate(path, profile, *, csv_sha256=None, spread_stress=False):
+    if type(spread_stress) is not bool:
+        raise ValueError("spread stress requires explicit boolean")
     contracts, bars, stats, pin = read_pilot(path, profile, csv_sha256=csv_sha256)
     days = (NSE_DAY,) if profile == "nse-trades" else JAN_DAYS
     grouped = defaultdict(list)
     for (contract, minute), observation in bars.items():
         grouped[contract, minute.date()].append(observation)
+    stress = {market: {bps: [] for bps in SPREAD_STRESS_BPS}
+              for market in sorted({c.market for c in contracts})} if spread_stress else None
     with localcontext(Context(prec=40)):
-        sessions = [_session(c, d, grouped[c, d]) for c in contracts for d in days]
+        sessions = [_session(c, d, grouped[c, d], stress_folds=stress[c.market] if stress is not None else None)
+                    for c in contracts for d in days]
     markets = {}
     for market in sorted({c.market for c in contracts}):
         subset = [s for s in sessions if s["market"] == market]
@@ -290,7 +300,7 @@ def evaluate(path, profile, *, csv_sha256=None):
             )
         else:
             review["status"] = "INCOMPLETE_COHORT"
-    return dict(
+    report = dict(
         schema="titan.fo.contract-minute-pilot.v1",
         profile=profile,
         source_kind="OPERATOR_CSV"
@@ -319,6 +329,19 @@ def evaluate(path, profile, *, csv_sha256=None):
         paper_order_authorized=False,
         broker_orders_transmitted=0,
     )
+    if stress is not None:
+        report["spread_stress"] = {
+            "schema": "titan.fo.pilot-spread-stress.v1",
+            "scope": "HYPOTHETICAL_FULL_SPREAD_BPS_SAME_WINDOWS_RERUN",
+            "spread_bps": list(SPREAD_STRESS_BPS),
+            "by_market": {market: {str(bps): _model_summary(folds) for bps, folds in variants.items()}
+                          for market, variants in stress.items()},
+            "observed_spread_verified": False,
+            "actual_slippage_verified": False,
+            "same_trades_guaranteed": False,
+            "strategy_promotion_authorized": False,
+        }
+    return report
 
 
 def persist_study(report, store):
