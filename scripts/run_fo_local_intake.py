@@ -33,7 +33,7 @@ from nexus_titan.data.stage71_fo_asof_alignment import align_stage71_fo_research
 from nexus_titan.research.fo_quote_replay import QuoteReplayError, replay_local_option_quotes
 from nexus_titan.simulation.options_order_reconciliation import OptionsReconciliationError
 from nexus_titan.simulation.options_research_execution import OptionResearchExecutionError
-from nexus_titan.research.stage60_purged_oos import Stage60ResearchConfig,inspect_stage60_purged_oos
+from nexus_titan.research.stage60_purged_oos import Stage60ResearchConfig,inspect_stage60_purged_oos,inspect_origin_regime_diagnostics
 from nexus_titan.research.stage61_evidence_scorecard import inspect_stage61_fo_evidence
 
 
@@ -187,6 +187,8 @@ def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=3
              'sample_sufficient':r.evidence_sample_sufficient,'verdict':r.evidence_verdict,
              'options_pnl_verified':False,'actual_fills_verified':False,
              'strategy_promotion_authorized':False,'live_trading_authorized':False}
+        if oos_profile == "session":
+            oos["origin_regimes"] = inspect_origin_regime_diagnostics(future, r)
     replay = None
     if replay_files is not None:
         replay_plan, depth, sources = replay_files
