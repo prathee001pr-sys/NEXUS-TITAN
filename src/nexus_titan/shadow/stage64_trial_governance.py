@@ -330,10 +330,23 @@ def inspect_stage64_shadow_trial(
                     if totals["losses"] > 0 else None)
         expectancy = (Decimal(net) / Decimal(totals["trades"])
                       if totals["trades"] > 0 else None)
-    pf_num, pf_den = plan.minimum_gross_profit_factor.as_integer_ratio()
-    ex_num, ex_den = plan.minimum_net_expectancy_cents.as_integer_ratio()
-    pf_met = totals["losses"] > 0 and totals["wins"] * pf_den >= totals["losses"] * pf_num
-    expectancy_met = totals["trades"] > 0 and net * ex_den >= totals["trades"] * ex_num
+    # Any positive integer ratio in these bounded totals is >= 1e-20.
+    # Short-circuit tiny thresholds before as_integer_ratio to avoid enormous
+    # denominators for adversarial Decimal exponents.
+    def meets(numerator, denominator, threshold):
+        if numerator <= 0 or denominator <= 0:
+            return False
+        if threshold <= Decimal("1e-20"):
+            return True
+        # Exact Decimal comparison using a finite precision bound on the
+        # threshold representation. Reject oversized caller-supplied digits
+        # rather than allocating unbounded integer ratios.
+        if len(threshold.as_tuple().digits) > 128:
+            raise Stage64TrialBlocked("Oversized Decimal threshold representation")
+        p, q = threshold.as_integer_ratio()
+        return numerator * q >= denominator * p
+    pf_met = meets(totals["wins"], totals["losses"], plan.minimum_gross_profit_factor)
+    expectancy_met = meets(net, totals["trades"], plan.minimum_net_expectancy_cents)
     checks: list[Stage64TrialCheck] = []
     def add(name: str, valid: bool, explanation: str) -> None:
         checks.append(Stage64TrialCheck(name, bool(valid), explanation))

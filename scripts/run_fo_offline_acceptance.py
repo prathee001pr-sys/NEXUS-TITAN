@@ -169,6 +169,16 @@ GROUPS = (
     ("tests/test_fo_reference_batch.py", "test_invalid_batch_preflight_blocks_before_replay", ("duplicate", "unordered", "path", "identity", "reference-pin", "document", "reused-document", "manifest-pin",)),
     ("tests/test_fo_reference_batch.py", "test_late_change_to_earlier_document_blocks", ()),
     ("tests/test_fo_reference_batch.py", "test_portable_batch_differences_and_blocked", ()),
+    ("tests/test_fo_forward_progress.py", "test_complete_claimed_sessions_with_no_trade", ("NIFTY", "BANKNIFTY",)),
+    ("tests/test_fo_forward_progress.py", "test_empty_index_future_and_due", ()),
+    ("tests/test_fo_forward_progress.py", "test_missing_middle_day_excludes_later_cash", ()),
+    ("tests/test_fo_forward_progress.py", "test_unsafe_day_ends_clean_prefix", ()),
+    ("tests/test_fo_forward_progress.py", "test_future_claim_blocks", ()),
+    ("tests/test_fo_forward_progress.py", "test_contiguous_cash_drift_blocks", ()),
+    ("tests/test_fo_forward_progress.py", "test_portable_progress_and_blocked", ()),
+    ("tests/test_fo_forward_progress.py", "test_no_data_requires_review", ()),
+    ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
+    ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)

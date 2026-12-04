@@ -231,3 +231,11 @@ comparison. The prior 217-case receipt cannot pass. No external source or
 transcription authentication, actual fills, licensed data, global risk/capital
 control, forward paper trial or live authority is established. Hosted exact-head
 CI remains required; parent #188/#189 regression was pending at authoring.
+
+## Candidate: 250-case acceptance and forward progress monitoring
+
+Adds 11 mandatory synthetic scenarios for the private forward evidence
+inventory and strengthened Stage64 daily observation coverage and exact
+threshold arithmetic. Prior 239-case receipts cannot pass. The plan/calendar,
+clock, evidence and daily performance remain operator declarations, not real
+forward-trial acceptance. No risk-cap changes, broker access or live permission.

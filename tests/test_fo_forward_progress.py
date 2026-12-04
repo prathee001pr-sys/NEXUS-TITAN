@@ -162,3 +162,16 @@ def test_portable_progress_and_blocked(tmp_path):
     result = subprocess.run(cmd,cwd=tmp_path,capture_output=True,text=True,timeout=30)
     assert result.returncode == 2 and json.loads(result.stdout)["status"] == "BLOCKED"
     assert str(tmp_path) not in result.stdout
+
+
+def test_no_data_requires_review(tmp_path):
+    plan,pin = setup(tmp_path)
+    row = claim(tmp_path,plan,pin,"2026-12-04",no_trade=True)
+    path = tmp_path/"2026-12-04/claim.json"
+    data = json.loads(path.read_bytes())
+    data["no_trade_reason"] = "DATA_UNAVAILABLE"
+    row["record_sha256"] = write(path,data)
+    r = inspect(tmp_path,pin,[row],"2026-12-04T18:00:00+05:30")
+    assert r["status"] == "REVIEW_REQUIRED"
+    assert r["contiguous_flat_clean_sessions"] == 0
+    assert r["contiguous_claimed_net_pnl_paise"] is None

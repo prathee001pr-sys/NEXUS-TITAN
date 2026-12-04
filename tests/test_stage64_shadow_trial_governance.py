@@ -469,3 +469,12 @@ def test_trial_metrics_independent_of_decimal_context(tmp_path, integration):
     assert result.claimed_net_expectancy_cents == expected.claimed_net_expectancy_cents
     assert result.claimed_gross_profit_factor == expected.claimed_gross_profit_factor
     assert result.local_trial_criteria_met == expected.local_trial_criteria_met
+
+
+def test_tiny_decimal_threshold_never_requires_huge_integer_ratio(tmp_path, integration):
+    plan, days = _trial()
+    plan = replace(plan, minimum_gross_profit_factor=Decimal("1e-999999999"),
+                   minimum_net_expectancy_cents=Decimal("1e-999999999"))
+    r = _inputs_for(tmp_path, integration, plan=plan, days=days)
+    assert r.local_trial_criteria_met
+    _assert_no_release(r)

@@ -79,3 +79,6 @@ and stop at missing or unsafe sessions. A future day is not overdue.
 The report does not authorize trading, strategy promotion or production.
 No actual forward paper results, signed registration, fills, source
 authenticity, risk/capital authority, or deployed dashboard are verified.
+
+A DATA_UNAVAILABLE no-trade claim explicitly requires review and ends the
+clean contiguous prefix; it is not counted as verified data coverage.

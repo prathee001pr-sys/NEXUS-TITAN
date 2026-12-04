@@ -161,7 +161,8 @@ def inspect_progress(root, *, plan_sha256, index_sha256, as_of):
             prefix = False
             continue
         row = claims[day]
-        unsafe = any(row[k] for k in ("risk_breaches", "unresolved_orders", "unvalued_positions"))
+        unsafe = (row["no_trade_reason"] == "DATA_UNAVAILABLE" or
+                  any(row[k] for k in ("risk_breaches", "unresolved_orders", "unvalued_positions")))
         continuity = None
         if prefix:
             continuity = row["opening_cash_paise"] == prior
