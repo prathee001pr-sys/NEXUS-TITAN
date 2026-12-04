@@ -95,3 +95,14 @@ or validated participation limits. Observed-depth partial fills still use
 the existing separate quote replay with explicit depth evidence. The optional
 report does not modify baseline observations or EVOLVE memory identities.
 No promotion or paper/live permission is granted.
+
+## Independent quote-replay receipt integrity
+
+The separate prepared replay batch and flat cash sequence now independently
+check requested = filled + unfilled in whole lots for each executed leg,
+strict integer quantities, snapshot digest shape, session identity and causal
+ordering of futures close, depth and observation timestamps. An exit must
+use a distinct snapshot and later depth and observation than entry. These
+checks complement existing cash, fee, cost-basis and inventory reconciliation;
+they neither authenticate exchange depth nor establish actual fills. No new
+market data, broker permission or portfolio performance assertion is added.
