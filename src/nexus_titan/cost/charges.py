@@ -64,12 +64,16 @@ class IndianCostConfig:
     stamp_duty_equity_intraday_pct: float = 0.003
     stamp_duty_futures_pct: float = 0.002
     stamp_duty_options_pct: float = 0.003
+    option_brokerage_flat: float | None = None
 
 
 def validate_indian_cost_config(config: IndianCostConfig) -> None:
     """Validate the indicative schedule even when a scenario produces no fills."""
     if type(config) is not IndianCostConfig:
         raise ValueError("Typed indicative cost configuration required.")
+    flat = config.option_brokerage_flat
+    if flat is not None and (type(flat) not in (int, float) or not 0 <= flat <= 10**6):
+        raise ValueError("Invalid flat option brokerage.")
     config_numbers = (config.brokerage_pct, config.brokerage_flat_cap, config.gst_pct,
                       config.sebi_per_crore, config.stt_equity_delivery_pct,
                       config.stt_equity_intraday_sell_pct, config.stt_futures_sell_pct,
@@ -122,6 +126,8 @@ def calculate_indian_trade_costs(
     is_buy = side.upper() == "BUY"
     raw_brokerage = turnover * (config.brokerage_pct / 100.0)
     brokerage = min(raw_brokerage, config.brokerage_flat_cap)
+    if instrument == "OPTIONS" and config.option_brokerage_flat is not None:
+        brokerage = config.option_brokerage_flat
 
     stt = 0.0
     if instrument == "EQUITY_DELIVERY":
@@ -164,4 +170,5 @@ def calculate_indian_trade_costs(
         sebi_charges=rounded_components[3], stamp_duty=rounded_components[4],
         gst=rounded_components[5], total_charges=total_charges,
         schedule_version=config.version,
+        disclaimer=f"Indicative NSE schedule dated {config.effective_date}; broker-specific charges and option exercise/physical-settlement tax treatment may differ and are not fully modeled. Re-verify official charges before each release.",
     )

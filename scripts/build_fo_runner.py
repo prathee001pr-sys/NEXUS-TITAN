@@ -13,20 +13,21 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
-    "scripts": ("fo_runner", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
+    "scripts": ("fo_runner", "research_fo_contract_minutes", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
                 "screen_fo_vendor_rows", "compare_fo_reference", "compare_prepared_fo_reference", "compare_fo_reference_batch", "inspect_fo_forward_progress", "inspect_fo_historical_coverage", "review_fo_weakness_hypotheses", "inspect_fo_research_memory",
                 "run_fo_local_intake", "run_stage26_fo_bundle_preflight", "run_stage44_historical_fo_catalog",
                 "verify_prepared_fo_replay", "verify_fo_replay_batch", "verify_fo_cash_sequence"),
     "src/nexus_titan": ("__init__",),
     "src/nexus_titan/cost": ("__init__", "charges"),
-    "src/nexus_titan/data": ("__init__", "bounded_source", "fo_manifest", "fo_prepare_intake",
+    "src/nexus_titan/data": ("__init__", "bounded_source", "fo_pilot", "canonical", "fo_manifest", "fo_prepare_intake",
                             "fo_session_pair_audit", "fo_vendor_row_screen", "fo_vendor_sample_screen",
                             "historical_fo_bundle", "historical_fo_catalog", "instrument_master", "ohlcv",
                             "option_chain_history", "option_chain_ingest", "quality", "sessions",
                             "stage59_futures_history", "stage71_fo_asof_alignment",
                             "stage201_fo_catalog_inventory", "stage202_fo_contract_master_review"),
     "src/nexus_titan/derivatives": ("__init__", "chain_and_settlement", "chain_integrity", "options_engine"),
-    "src/nexus_titan/research": ("__init__", "fo_quote_replay", "stage60_purged_oos", "stage61_evidence_scorecard"),
+    "src/nexus_titan/research": ("__init__", "fo_quote_replay", "fo_regime_review", "fo_pilot", "backtest", "stage60_purged_oos", "stage61_evidence_scorecard"),
+    "src/nexus_titan/self_improvement": ("engine",),
     "src/nexus_titan/risk": ("__init__", "authoritative_risk", "portfolio_risk"),
     "src/nexus_titan/simulation": ("__init__", "options_order_reconciliation", "options_research_execution",
                                    "stage58_execution_stress"),
@@ -43,7 +44,8 @@ def build(output: Path) -> str:
     paths = [f"{folder}/{name}.py" for folder, names in MODULES.items() for name in names]
     paths.extend("examples/fo_quote_replay/" + name for name in SAMPLE)
     members = {"__main__.py": b"from scripts.fo_runner import main\nraise SystemExit(main())\n",
-               "scripts/__init__.py": b""}
+               "scripts/__init__.py": b"",
+               "nexus_titan/self_improvement/__init__.py": b"# Offline memory storage only.\n"}
     for path in paths:
         members[path.removeprefix("src/")] = (ROOT / path).read_bytes()
     # Fixed member order, timestamp, modes and storage produce identical bytes
@@ -118,6 +120,26 @@ def write_notebook(app: Path, output: Path):
             "Demo ka P&L sirf is fabricated trade ka result hai."
         ]},
     ]
+    cells.extend([
+        {"id":"historical-help","cell_type":"markdown","metadata":{},"source":[
+            "### Historical research pilot\n",
+            "Set RUN_HISTORY to True for the published research samples. Enable Kaggle Internet for the first download. ",
+            "On a private Kaggle dataset you can instead point data_dir at existing pinned files and turn FETCH off. ",
+            "Parquet profiles require pyarrow. Keep market data and notebook outputs private."]},
+        {"id":"historical-run","cell_type":"code","execution_count":None,"outputs":[],"metadata":{},"source":[
+            "RUN_HISTORY = False\n","FETCH = True\n",
+            "base = Path('/kaggle/working') if Path('/kaggle/working').is_dir() else Path.cwd()\n",
+            "data_dir = base / 'titan-private-inputs'\n",
+            "if RUN_HISTORY:\n",
+            "    for profile, filename in [('nse-trades','official-trades.zip'),('NIFTY','NIFTY.parquet'),('BANKNIFTY','BANKNIFTY.parquet')]:\n",
+            "        args = [sys.executable, '-I', str(runner), 'contract-minutes', '--profile', profile, '--input', str(data_dir/filename), '--memory', str(base/'titan-private-research.sqlite')]\n",
+            "        run = subprocess.run(args + (['--fetch'] if FETCH else []), capture_output=True, text=True)\n",
+            "        if run.returncode: raise RuntimeError(run.stdout or run.stderr)\n",
+            "        result = json.loads(run.stdout)\n",
+            "        print(profile, json.dumps(result['markets'], indent=2))\n",
+            "        (base/(profile+'-research.json')).write_text(run.stdout)\n",
+        ]},
+    ])
     notebook = {"nbformat": 4, "nbformat_minor": 5, "metadata": {
         "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
         "language_info": {"name": "python"},

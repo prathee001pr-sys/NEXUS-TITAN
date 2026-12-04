@@ -10,7 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Literal
 
-from nexus_titan.cost.charges import InstrumentType, calculate_indian_trade_costs
+from nexus_titan.cost.charges import IndianCostConfig, InstrumentType, calculate_indian_trade_costs, validate_indian_cost_config
 from nexus_titan.data.canonical import load_canonical_data
 from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
 from nexus_titan.risk.portfolio_risk import PortfolioRiskConfig
@@ -137,8 +137,13 @@ def run_backtest(
     instrument_symbol: str = "EQUITY_DEFAULT",
     allow_short: bool = False,
     spread_bps: float = 0.0,
+    statutory_cost_config: IndianCostConfig | None = None,
 ) -> BacktestResult:
     """Run an event-driven historical backtest with costs, portfolio risk checks, and optional short-selling."""
+    if statutory_cost_config is not None:
+        validate_indian_cost_config(statutory_cost_config)
+        if not use_indian_statutory_costs:
+            raise ValueError("Explicit cost schedule requires statutory costs enabled.")
     numeric_inputs = (starting_capital, quantity, fee_per_side, slippage_per_side, spread_bps)
     try:
         valid_numeric_inputs = all(
@@ -240,7 +245,8 @@ def run_backtest(
 
     def compute_fees(side: str, price: float, qty: float) -> float:
         if use_indian_statutory_costs:
-            breakdown = calculate_indian_trade_costs(side, price, int(qty), instrument_type)  # type: ignore[arg-type]
+            breakdown = calculate_indian_trade_costs(side, price, int(qty), instrument_type,
+                                                  statutory_cost_config or IndianCostConfig())  # type: ignore[arg-type]
             return breakdown.total_charges
         return fee_per_side
 

@@ -131,13 +131,12 @@ class Stage60OfflineResearchReport:
     research_config: Stage60ResearchConfig = Stage60ResearchConfig()
 
 
-def derive_stage60_directional_evidence(history: Stage59FuturesHistory, config: Stage60ResearchConfig):
-    """Reproduce local directional folds and digest; no source authentication."""
+def score_directional_folds(rows, config: Stage60ResearchConfig):
+    """Score a caller-validated contiguous series of timestamped Decimal closes."""
     if type(config) is not Stage60ResearchConfig:
         raise Stage60ResearchBlocked("Typed Stage60 config required")
     # Revalidate even an operator-supplied frozen config.
     config.__post_init__()
-    rows = history.candles
     if type(rows) is not tuple or not 2 <= len(rows) <= 1000:
         raise Stage60ResearchBlocked("Invalid bounded candle sequence")
     n = len(rows)
@@ -199,6 +198,13 @@ def derive_stage60_directional_evidence(history: Stage59FuturesHistory, config: 
             cursor = last_test_exclusive  # Prior OOS becomes past history ONLY.
         if not folds:
             raise Stage60ResearchBlocked("No complete embargoed holdout fold can be formed")
+    return tuple(folds)
+
+
+def derive_stage60_directional_evidence(history: Stage59FuturesHistory, config: Stage60ResearchConfig):
+    """Reproduce local directional folds and digest; no source authentication."""
+    rows = history.candles
+    folds = score_directional_folds(rows, config)
     # Local SHA256 records only the supplied synthetic bytes and parameters.
     # It is not vendor attestation, a cryptographic signature or risk approval.
     manifest = json.dumps(

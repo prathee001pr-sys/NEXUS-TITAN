@@ -160,12 +160,36 @@ class LearningStore:
 
     def add_learning(self, record: LearningRecord) -> None:
         with self._connect() as db:
-            db.execute("INSERT INTO learnings VALUES(?,?,?,?,?,?,?,?)", (
-                record.learning_id, record.topic, record.content, record.source, record.learned_at,
-                record.confidence, record.evidence, json.dumps(record.tags)))
-            db.execute("INSERT INTO audit_log(event,entity_type,entity_id,details_json,created_at) VALUES(?,?,?,?,?)",
-                       ("LEARNING_RECORDED", "learning", record.learning_id,
-                        json.dumps({"topic": record.topic, "confidence": record.confidence}), _now()))
+            self._insert_learning(db, record)
+
+    @staticmethod
+    def _insert_learning(db, record):
+        db.execute("INSERT INTO learnings VALUES(?,?,?,?,?,?,?,?)", (
+            record.learning_id, record.topic, record.content, record.source, record.learned_at,
+            record.confidence, record.evidence, json.dumps(record.tags)))
+        db.execute("INSERT INTO audit_log(event,entity_type,entity_id,details_json,created_at) VALUES(?,?,?,?,?)",
+                   ("LEARNING_RECORDED", "learning", record.learning_id,
+                    json.dumps({"topic": record.topic, "confidence": record.confidence}), _now()))
+
+    def add_learnings_once(self, records: list[LearningRecord]) -> int:
+        """Atomically checkpoint a small research batch. Reject rewritten evidence."""
+        if len(records) > 1000:
+            raise ValueError("Observation batch exceeds budget")
+        added = 0
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for record in records:
+                previous = db.execute("SELECT * FROM learnings WHERE learning_id=?",
+                                      (record.learning_id,)).fetchone()
+                if previous is None:
+                    self._insert_learning(db, record)
+                    added += 1
+                elif (previous["topic"], previous["content"], previous["source"],
+                      previous["confidence"], previous["evidence"], json.loads(previous["tags_json"])) != (
+                        record.topic, record.content, record.source, record.confidence,
+                        record.evidence, list(record.tags)):
+                    raise ValueError("Research identity already contains different evidence")
+        return added
 
     def list_learnings(self, topic: str | None = None, limit: int = 100) -> list[LearningRecord]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
