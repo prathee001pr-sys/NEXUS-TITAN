@@ -238,3 +238,94 @@ def test_offline_smoke_proves_no_model_updates_or_orders():
     assert d["model_weights_updated"] is False
     assert d["broker_orders_transmitted"] == 0
     assert d["live_trading_enabled"] is False
+
+
+def drift_fixture(*, degrade=False, shift=False, pending=False, mixed_cutoff=False):
+    memory = Stage73FOExperienceMemory()
+    expiry = START + timedelta(days=8)
+    for day in range(6):
+        for i in range(12):
+            stamp = START + timedelta(days=day, minutes=10*i)
+            key = f"d{day}-{i}"
+            report = replace(stage72(0), observation_time=stamp, declared_expiry_cutoff=expiry,
+                             research_output_sha256=sha(key), source_alignment_sha256=sha("alignment"+key))
+            memory.add_forecast(report, episode_id=key, model_id="frozen", probability_up=.8,
+                                regime="RANGE" if shift and day >= 3 else "TREND",
+                                predicted_at=stamp, horizon_at=stamp+timedelta(minutes=5),
+                                model_training_cutoff=START-timedelta(days=2 if mixed_cutoff and day >= 3 else 1))
+            if not (pending and day >= 3 and i < 4):
+                memory.record_outcome(episode_id=key, up=not (degrade and day >= 3),
+                                      resolved_at=stamp+timedelta(minutes=6), declared_label_sha256=sha("label"+key))
+    return memory
+
+
+def drift_args():
+    return dict(model_id="frozen", underlying="NIFTY", reference_start=START,
+                reference_end=START+timedelta(days=3), recent_start=START+timedelta(days=3),
+                as_of=START+timedelta(days=6))
+
+
+@pytest.mark.parametrize("degrade,shift,expected", [
+    (False, False, "NO_THRESHOLD_TRIGGERED"), (False, True, "DISTRIBUTION_SHIFT_REVIEW"),
+    (True, True, "RECALIBRATION_RESEARCH_SUGGESTED"),
+])
+def test_drift_uses_frozen_chronological_windows(degrade, shift, expected):
+    report = drift_fixture(degrade=degrade, shift=shift).review_drift(**drift_args())
+    assert report["disposition"] == expected
+    assert report["reference"]["resolved"] == report["recent"]["resolved"] == 36
+    assert report["reference"]["trading_dates"] == report["recent"]["trading_dates"] == 3
+    assert not report["model_weights_updated"] and not report["strategy_promotion_authorized"]
+    if degrade:
+        assert report["changes"]["brier_increase"] == pytest.approx(.6)
+        assert report["retraining_proposal"]["requires_new_untouched_validation"]
+        assert not report["retraining_proposal"]["automatic_training_authorized"]
+    else:
+        assert report["retraining_proposal"] is None
+
+
+def test_drift_pending_coverage_and_changed_model_reject():
+    report = drift_fixture(pending=True).review_drift(**drift_args())
+    assert report["disposition"] == "INSUFFICIENT_EVIDENCE"
+    assert report["recent"]["unresolved"] == 12 and not report["triggers"]
+    with pytest.raises(Stage73Blocked, match="frozen"):
+        drift_fixture(mixed_cutoff=True).review_drift(**drift_args())
+
+
+def test_drift_checkpoint_restart_and_late_label_asof(tmp_path):
+    from nexus_titan.self_improvement.engine import LearningStore
+    memory = drift_fixture(pending=True)
+    path = tmp_path/"drift.sqlite"
+    args = drift_args()
+    first = memory.review_drift(**args, store=LearningStore(path))
+    assert first["added"] == 1
+    memory.record_outcome(episode_id="d3-0", up=False,
+                          resolved_at=START+timedelta(days=7), declared_label_sha256=sha("late"))
+    replay = memory.review_drift(**args, store=LearningStore(path))
+    assert replay["added"] == 0 and first["review_id"] == replay["review_id"]
+    assert replay["review_sha256"] == first["review_sha256"]
+    assert len(LearningStore(path).list_learnings(topic="fo-adaptive-drift-review")) == 1
+    assert not replay["paper_order_authorized"] and not replay["live_trading_authorized"]
+
+
+def test_drift_excludes_overlapping_forecast_without_using_label():
+    memory = drift_fixture()
+    stamp = START+timedelta(days=3, minutes=1)
+    r = replace(stage72(0), observation_time=stamp, declared_expiry_cutoff=START+timedelta(days=8))
+    memory.add_forecast(r, episode_id="overlap", model_id="frozen", probability_up=.99, regime="TREND",
+                        predicted_at=stamp, horizon_at=stamp+timedelta(minutes=5),
+                        model_training_cutoff=START-timedelta(days=1))
+    memory.record_outcome(episode_id="overlap", up=False, resolved_at=stamp+timedelta(minutes=6),
+                          declared_label_sha256=sha("overlap"))
+    report = memory.review_drift(**drift_args())
+    assert report["recent"]["overlap_excluded"] == 1
+    assert report["recent"]["resolved"] == 36
+    assert report["disposition"] == "NO_THRESHOLD_TRIGGERED"
+
+
+def test_invalid_drift_windows_and_journal_tamper():
+    memory = drift_fixture()
+    with pytest.raises(Stage73Blocked, match="chronological"):
+        memory.review_drift(**(drift_args() | {"recent_start": START}))
+    memory._journal.pop()
+    with pytest.raises(Stage73Blocked, match="integrity"):
+        memory.review_drift(**drift_args())
