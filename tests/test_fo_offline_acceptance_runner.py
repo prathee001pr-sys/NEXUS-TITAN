@@ -91,3 +91,18 @@ def test_non_utf8_receipt_blocks_hidden_declarations(encoding):
     raw='<!DOCTYPE a [<!ENTITY x "synthetic">]><a>&x;</a>'.encode(encoding)
     with pytest.raises(ValueError):
         runner.validate_xml(raw)
+
+
+def test_acceptance_executes_exact_pinned_nodes(monkeypatch):
+    from types import SimpleNamespace
+    def capture(args, **kwargs):
+        nodes = [arg for arg in args if arg.startswith("tests/") and "::" in arg]
+        assert len(nodes) == len(set(nodes)) == runner.EXPECTED_CASES
+        identities = {(path.removesuffix(".py").replace("/", "."), name)
+                      for path, name in (node.split("::", 1) for node in nodes)}
+        assert identities == runner.EXPECTED_IDENTITIES
+        assert "tests/test_fo_historical_coverage.py::test_corrupted_regime_receipt_blocks[authority]" in nodes
+        assert "tests/test_fo_historical_coverage.py::test_corrupted_regime_receipt_blocks" not in nodes
+        return SimpleNamespace(returncode=1)
+    monkeypatch.setattr(runner.subprocess, "run", capture)
+    assert runner.run_acceptance()["status"] == "BLOCKED"
