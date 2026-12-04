@@ -148,7 +148,7 @@ def test_selected_case_ratios_use_closed_net_results_and_requested_units():
 
 
 @pytest.mark.parametrize("field", ["entry-unfilled", "exit-unfilled", "snapshot", "future-depth",
-                                  "future-bar", "exit-order", "same-snapshot", "boolean-unfilled"])
+                                  "future-bar", "exit-order", "same-snapshot", "boolean-unfilled", "fill-status"])
 def test_leg_identity_mismatch_denied(tmp_path, monkeypatch, field):
     a = case(tmp_path, "a", "NIFTY", "2026-11-02")
     digest = manifest(tmp_path, [a])
@@ -169,6 +169,8 @@ def test_leg_identity_mismatch_denied(tmp_path, monkeypatch, field):
         exit_leg["observed_at"] = entry["observed_at"]
     elif field == "same-snapshot":
         exit_leg["snapshot_sha256"] = entry["snapshot_sha256"]
+    elif field == "fill-status":
+        entry["status"] = "UNFILLED"
     else:
         entry["unfilled_units"] = False
     monkeypatch.setattr(runner, "run_prepared_replay", lambda *a, **k: result)
