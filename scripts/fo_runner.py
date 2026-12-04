@@ -15,7 +15,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "scripts")]
 
 from scripts import prepare_fo_intake, run_fo_local_intake, verify_fo_cash_sequence
 from scripts import verify_fo_replay_batch, verify_prepared_fo_replay, compare_fo_reference, compare_prepared_fo_reference, compare_fo_reference_batch, inspect_fo_forward_progress
-from scripts import screen_fo_vendor_sample, screen_fo_vendor_rows, audit_fo_session_pair
+from scripts import screen_fo_vendor_sample, screen_fo_vendor_rows, audit_fo_session_pair, inspect_fo_historical_coverage
 
 
 def _demo_report():
@@ -72,6 +72,7 @@ COMMANDS = {
     "compare-reference": (compare_fo_reference.main, "compare a closed replay with a pinned private reference"),
     "compare-prepared-reference": (compare_prepared_fo_reference.main, "fresh replay and private source document comparison"),
     "compare-reference-batch": (compare_fo_reference_batch.main, "compare pinned private references across sessions"),
+    "historical-coverage": (inspect_fo_historical_coverage.main, "audit declared private historical sessions"),
     "forward-progress": (inspect_fo_forward_progress.main, "inspect private forward session progress"),
 }
 
