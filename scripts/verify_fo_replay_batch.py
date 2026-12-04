@@ -95,6 +95,25 @@ def _load_plan(root,expected_manifest_sha256):
     return prepared,digest
 
 
+def _validate_leg_identity(leg, day, lot):
+    """Independently verify quantity, status, and causal timestamp identities."""
+    requested = _int(leg["requested_units"], nonnegative=True)
+    filled = _int(leg["filled_units"], nonnegative=True)
+    unfilled = _int(leg["unfilled_units"], nonnegative=True)
+    observed = aware_time(leg["observed_at"])
+    depth = aware_time(leg["depth_as_of"])
+    closed = aware_time(leg["futures_closed_at"])
+    if (lot <= 0 or requested <= 0 or filled > requested
+            or requested != filled + unfilled
+            or any(n % lot for n in (requested, filled, unfilled))
+            or not _digest(leg["snapshot_sha256"])
+            or observed.astimezone(IST).date() != day
+            or not closed <= depth <= observed
+            or closed.astimezone(IST).date() != day):
+        raise ValueError("Replay leg identity mismatch")
+    return observed, depth
+
+
 def _case_report(result,day,underlying,digest):
     if (type(result) is not dict
             or result.get("status")!="OFFLINE_RESEARCH_REPLAY_ONLY"
@@ -142,6 +161,12 @@ def _case_report(result,day,underlying,digest):
             or (status!="POSITION_CLOSED" and closed is not None)):
         raise ValueError("Independent replay conservation mismatch")
     # Independently reconcile the legs as well as the aggregate balance.
+    entry_observed, _ = _validate_leg_identity(entry, day, lot)
+    if exit_leg is not None:
+        exit_observed, exit_depth = _validate_leg_identity(exit_leg, day, lot)
+        if (exit_observed <= entry_observed or exit_depth <= entry_observed
+                or exit_leg["snapshot_sha256"] == entry["snapshot_sha256"]):
+            raise ValueError("Replay leg identity mismatch")
     entry_notional=_int(entry["notional_paise"],nonnegative=True)
     entry_fee=_int(entry["fees_paise"],nonnegative=True)
     entry_debit=entry_notional+entry_fee
