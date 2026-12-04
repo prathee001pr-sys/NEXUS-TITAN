@@ -28,9 +28,10 @@ PROFILE = Stage60ResearchConfig()
 FIELDS = ("candidate_labels", "directional_predictions", "correct_directions")
 MINUTE = timedelta(minutes=1)
 SPREAD_STRESS_BPS = (10, 50)
+VOLUME_STRESS_BPS = (100, 500)
 
 
-def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50000):
+def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50000, entry_volume_cap_bps=None):
     # Each fold is a fully funded long-premium model; default is isolated cash.
     # First four bars provide MA context; first decision is on the fifth close.
     historical = day in JAN_DAYS
@@ -80,12 +81,13 @@ def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50
         use_indian_statutory_costs=True,
         statutory_cost_config=costs,
         spread_bps=spread_bps,
+        entry_volume_cap_bps=entry_volume_cap_bps,
     )
     if abs(result.ending_capital - starting_capital - result.net_profit) > 0.005 or abs(
         sum(t["pnl"] for t in result.trade_log) - result.net_profit
     ) > 0.0051 * max(1, result.total_trades):
         raise ValueError("Unreconciled model fold")
-    return dict(
+    report = dict(
         closed_trades=result.total_trades,
         winning=result.winning_trades,
         risk_rejections=result.rejected_for_risk_count,
@@ -96,6 +98,10 @@ def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50
         exposure_pct=result.average_exposure_percent,
         trade_net=[t["pnl"] for t in result.trade_log],
     )
+    if entry_volume_cap_bps is not None:
+        report["volume_cap_rejections"] = result.rejected_for_volume_cap_count
+        report["volume_cap_reductions"] = result.reduced_for_volume_cap_count
+    return report
 
 
 def _model_summary(folds):
@@ -163,7 +169,7 @@ def _robustness(sessions):
     return output
 
 
-def _session(contract, day, observed, *, stress_folds=None, serial_windows=None):
+def _session(contract, day, observed, *, stress_folds=None, serial_windows=None, volume_folds=None):
     series = sorted(observed, key=lambda item: item[0].timestamp)
     regimes = {k: dict.fromkeys(FIELDS, 0) for k in REGIME_NAMES}
     model_folds = []
@@ -195,6 +201,9 @@ def _session(contract, day, observed, *, stress_folds=None, serial_windows=None)
                 sensitivity = _option_fold(contract, day, window, fast=2)
                 baseline["fast_2_net_same_window_inr"] = sensitivity["net"]
                 model_folds.append(baseline)
+                if volume_folds is not None:
+                    for bps in VOLUME_STRESS_BPS:
+                        volume_folds[bps].append(_option_fold(contract, day, window, fast=3, entry_volume_cap_bps=bps))
                 if stress_folds is not None:
                     for bps in SPREAD_STRESS_BPS:
                         stress_folds[bps].append(_option_fold(contract, day, window, fast=3, spread_bps=bps))
@@ -316,8 +325,8 @@ def _serial_capital(windows):
     }
 
 
-def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capital=False):
-    if type(spread_stress) is not bool or type(serial_capital) is not bool:
+def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capital=False, volume_stress=False):
+    if any(type(flag) is not bool for flag in (spread_stress, serial_capital, volume_stress)):
         raise ValueError("optional research diagnostics require explicit booleans")
     contracts, bars, stats, pin = read_pilot(path, profile, csv_sha256=csv_sha256)
     days = (NSE_DAY,) if profile == "nse-trades" else JAN_DAYS
@@ -326,10 +335,13 @@ def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capi
         grouped[contract, minute.date()].append(observation)
     stress = {market: {bps: [] for bps in SPREAD_STRESS_BPS}
               for market in sorted({c.market for c in contracts})} if spread_stress else None
+    volume = {market: {bps: [] for bps in VOLUME_STRESS_BPS}
+              for market in sorted({c.market for c in contracts})} if volume_stress else None
     windows = [] if serial_capital else None
     with localcontext(Context(prec=40)):
         sessions = [_session(c, d, grouped[c, d], stress_folds=stress[c.market] if stress is not None else None,
-                             serial_windows=windows) for c in contracts for d in days]
+                             serial_windows=windows, volume_folds=volume[c.market] if volume is not None else None)
+                    for c in contracts for d in days]
         serial = _serial_capital(windows) if windows is not None else None
     markets = {}
     for market in sorted({c.market for c in contracts}):
@@ -418,6 +430,21 @@ def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capi
             "actual_slippage_verified": False,
             "same_trades_guaranteed": False,
             "strategy_promotion_authorized": False,
+        }
+    if volume is not None:
+        report["volume_stress"] = {
+            "schema": "titan.fo.entry-volume-stress.v1",
+            "scope": "HYPOTHETICAL_PREVIOUS_COMPLETED_BAR_ENTRY_CAP_ONLY",
+            "entry_cap_bps": list(VOLUME_STRESS_BPS),
+            "by_market": {market: {str(bps): {**_model_summary(folds),
+                "volume_cap_rejections": sum(f["volume_cap_rejections"] for f in folds),
+                "volume_cap_reductions": sum(f["volume_cap_reductions"] for f in folds)}
+                for bps, folds in variants.items()} for market, variants in volume.items()},
+            "raw_volume_units_assumed": True,
+            "volume_units_verified": False, "displayed_depth_verified": False,
+            "partial_fills_verified": False, "exit_liquidity_constrained": False,
+            "strategy_promotion_authorized": False, "live_trading_authorized": False,
+            "broker_orders_transmitted": 0,
         }
     if serial is not None:
         report["serial_capital"] = serial

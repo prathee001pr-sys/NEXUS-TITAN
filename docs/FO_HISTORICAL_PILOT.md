@@ -78,3 +78,20 @@ The serial report is opt-in, distinct from isolated fold metrics, and excluded
 from existing session-memory identity. The spread stress remains a separate
 isolated-fold sensitivity; it is not combined with the serial account. No
 real order, observed fill, liquidity, paper permission or promotion is implied.
+
+## Hypothetical completed-bar entry-volume sensitivity
+
+Add --volume-stress to contract-minutes to rerun the same isolated option
+windows at entry-size caps of 1% and 5% of raw volume in the previously
+completed signal bar, rounded down to a whole lot. The existing independent
+risk engine sizes first. A cap cannot increase its approved quantity or
+turn a denial into an approval. A zero-lot cap blocks entry; reduced-size
+entries are modeled as a smaller order, not a partially filled order.
+Exit prices and quantities retain the unconstrained base model. The raw
+volume unit assumption is unverified, especially for the vendor partitions
+with unresolved daily quantity discrepancies. Never treat these diagnostic
+caps as actual executable depth, fill probability, real liquidity evidence
+or validated participation limits. Observed-depth partial fills still use
+the existing separate quote replay with explicit depth evidence. The optional
+report does not modify baseline observations or EVOLVE memory identities.
+No promotion or paper/live permission is granted.

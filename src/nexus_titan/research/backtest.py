@@ -72,6 +72,8 @@ class BacktestResult:
     average_exposure_percent: float = 0.0
     fill_ratio_percent: float = 100.0
     short_trades: int = 0
+    rejected_for_volume_cap_count: int = 0
+    reduced_for_volume_cap_count: int = 0
 
 
 def compute_file_sha256(path: str | Path) -> str:
@@ -138,8 +140,14 @@ def run_backtest(
     allow_short: bool = False,
     spread_bps: float = 0.0,
     statutory_cost_config: IndianCostConfig | None = None,
+    entry_volume_cap_bps: int | None = None,
 ) -> BacktestResult:
     """Run an event-driven historical backtest with costs, portfolio risk checks, and optional short-selling."""
+    if entry_volume_cap_bps is not None and (
+        type(entry_volume_cap_bps) is not int or not 1 <= entry_volume_cap_bps <= 10000
+        or instrument_type != "OPTIONS" or allow_short or sizing_mode != "capital_risk"
+    ):
+        raise ValueError("Volume cap is an optional long-option risk-sized research assumption in whole bps.")
     if statutory_cost_config is not None:
         validate_indian_cost_config(statutory_cost_config)
         if not use_indian_statutory_costs:
@@ -268,6 +276,7 @@ def run_backtest(
     total_turnover = 0.0
     exposure_ratios: list[float] = []
     entry_attempts = 0
+    rejected_for_volume_cap = reduced_for_volume_cap = 0
     intrabar_stops = intrabar_targets = rejected_for_risk = 0
     trade_pnls: list[float] = []
     trade_log: list[dict] = []
@@ -481,6 +490,18 @@ def run_backtest(
             if trade_qty > 0:
                 if not float(trade_qty).is_integer() or int(trade_qty) % instrument_lot_size != 0:
                     raise ValueError("Calculated trade quantity must be a whole number and a multiple of instrument_lot_size.")
+                if entry_volume_cap_bps is not None:
+                    # Use only the completed signal candle, not the execution candle.
+                    # Raw volume is assumed to be units for this sensitivity only.
+                    volume_units = int(candles[index]["volume"])
+                    cap = (volume_units * entry_volume_cap_bps // (10000 * instrument_lot_size)) * instrument_lot_size
+                    if cap <= 0:
+                        rejected_for_volume_cap += 1
+                        trade_qty = 0.0
+                    elif cap < trade_qty:
+                        reduced_for_volume_cap += 1
+                        trade_qty = float(cap)
+            if trade_qty > 0:
                 entry_fee = compute_fees(side_str, exec_entry, trade_qty)
                 use_margin = instrument_type == "FUTURES" or desired_side == -1
                 required_margin = (
@@ -573,7 +594,7 @@ def run_backtest(
         calmar_ratio = round(return_percent / max_drawdown, 4)
 
     avg_exposure = round(sum(exposure_ratios) / len(exposure_ratios), 2) if exposure_ratios else 0.0
-    accepted_entries = entry_attempts - rejected_for_risk
+    accepted_entries = entry_attempts - rejected_for_risk - rejected_for_volume_cap
     fill_ratio = round((accepted_entries / entry_attempts) * 100.0, 2) if entry_attempts > 0 else 100.0
 
     return BacktestResult(
@@ -606,4 +627,6 @@ def run_backtest(
         average_exposure_percent=avg_exposure,
         fill_ratio_percent=fill_ratio,
         short_trades=short_trades_count,
+        rejected_for_volume_cap_count=rejected_for_volume_cap,
+        reduced_for_volume_cap_count=reduced_for_volume_cap,
     )
