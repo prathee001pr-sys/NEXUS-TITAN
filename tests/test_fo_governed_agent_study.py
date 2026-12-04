@@ -12,7 +12,7 @@ import pytest
 
 from nexus_titan.ai_agents import MarketAnalystAgent
 from nexus_titan.data.fo_pilot import COLUMNS, JAN_DAYS
-from nexus_titan.research.fo_agent_study import _calibration_diagnostics, _fit, _learning_review, _score, run_study
+from nexus_titan.research.fo_agent_study import _calibration_diagnostics, _day_robustness, _fit, _learning_review, _score, run_study
 from nexus_titan.research.fo_pilot import _trade_excursion
 from nexus_titan.self_improvement.engine import LearningRecord, LearningStore, TitanEvolveEngine
 from nexus_titan.self_improvement.agents import EvolutionAgentCoordinator, SpecialistAgent
@@ -68,6 +68,12 @@ def test_study_restart_freezes_fit_and_counts_alias_reuse(tmp_path):
     assert alias_audit["learning_review_id"] == lesson.learning_id
     assert alias_audit["learning_review_sha256"] == lesson.source
     assert len(LearningStore(db).list_learnings(topic="fo-market-analyst-learning-review")) == 1
+    assert replay["day_robustness"] == audit["day_robustness"] == alias_audit["day_robustness"]
+    assert replay["day_robustness_id"] == audit["day_robustness_id"] == alias_audit["day_robustness_id"]
+    day_lesson = LearningStore(db).get_learning(audit["day_robustness_id"])
+    assert json.loads(day_lesson.content) == audit["day_robustness"]
+    assert day_lesson.source == audit["day_robustness_sha256"]
+    assert len(LearningStore(db).list_learnings(topic="fo-market-analyst-day-robustness")) == 1
 
 
 def test_changed_lesson_cannot_score_later_cohort(tmp_path):
@@ -204,3 +210,37 @@ def test_companion_conflict_rolls_back_receipt_and_cohort_use(tmp_path):
     assert store.get_learning("lesson") == original
     assert store.record_cohort_use(receipt, "a"*64, companions=(original,)) == (1, 0, 0)
     assert store.record_cohort_use(receipt, "a"*64, companions=(original,)) == (0, 1, 1)
+
+
+def test_daily_robustness_rejects_pooled_success_with_day_reversal():
+    fit_groups = {"weak": {"n": 100, "hits": 20}, "strong": {"n": 100, "hits": 80}}
+    discovery = {"fit": _fit(fit_groups), "by_regime": fit_groups, "profile": "NIFTY",
+                 "cohort_sha256": "a"*64}
+    def counts(n, low, high):
+        return {"weak": {"n": n, "hits": low, "rule_squared_error": n*2500},
+                "strong": {"n": n, "hits": high, "rule_squared_error": n*2500}}
+    def receipt(days, key):
+        from collections import Counter, defaultdict
+        combined = defaultdict(Counter)
+        for items in days.values():
+            for regime, row in items.items():
+                combined[regime].update(row)
+        groups = {k: dict(v) for k, v in combined.items()}
+        return {"dates": list(days), "by_regime": groups, "cohort_sha256": key*64,
+                "comparison": _score(groups, discovery["fit"]), "disposition": "REJECT"}
+    valid = {"2024-01-08": counts(100, 20, 80), "2024-01-09": counts(100, 20, 80)}
+    audit = {"2024-01-10": counts(200, 40, 160), "2024-01-11": counts(20, 16, 4)}
+    v, a = receipt(valid, "b"), receipt(audit, "c")
+    assert _learning_review(discovery, v, a)[1]["calibration_disposition"] == "FURTHER_PRIVATE_RESEARCH_ONLY"
+    _, report = _day_robustness(discovery, v, a, {"validate": valid, "audit": audit})
+    assert report["disposition"] == "REJECT"
+    assert report["phases"]["audit"]["days"]["2024-01-11"]["outcome"] == "REJECT"
+    assert not report["independent_test_verified"] and not report["strategy_promotion_authorized"]
+    audit["2024-01-11"] = counts(2, 0, 2)
+    a = receipt(audit, "d")
+    assert _day_robustness(discovery, v, a, {"validate": valid, "audit": audit})[1]["disposition"] == "INSUFFICIENT_EVIDENCE"
+    audit["2024-01-11"] = counts(100, 20, 80)
+    with pytest.raises(ValueError, match="reconcile"):
+        _day_robustness(discovery, v, a, {"validate": valid, "audit": audit})
+    a = receipt(audit, "e")
+    assert _day_robustness(discovery, v, a, {"validate": valid, "audit": audit})[1]["disposition"] == "FURTHER_PRIVATE_RESEARCH_ONLY"
