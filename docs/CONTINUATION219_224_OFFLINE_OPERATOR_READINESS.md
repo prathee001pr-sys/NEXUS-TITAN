@@ -259,3 +259,7 @@ The weakness-review command creates fixed single-change review hypotheses from a
 ## Candidate: 279-case acceptance and pinned research registration
 
 Registers candidate lineage and a fixed later session schedule for local evidence review. Schedule substitutions and altered authority claims fail closed. Independent registration timestamps and actual market performance remain unverified.
+
+## Candidate: 284-case acceptance and research history reconstruction
+
+The portable research-memory command rebuilds local review history from pinned registrations and freshly inspected cohorts, denies duplicate registrations and reused validation dates within an index, and records comparison receipts without automatic learning or promotion. Persistent inputs remain operator-owned private files.

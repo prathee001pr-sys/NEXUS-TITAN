@@ -537,3 +537,85 @@ def test_registration_rejects_invalid_schedule(weakness_cohorts, fault):
         schedule = []
     with pytest.raises(ValueError):
         build_registration(report, schedule)
+
+
+def _memory_fixture(weakness_cohorts):
+    root, d, v, registration, _ = _registered_cohorts(weakness_cohorts)
+    experiment = root / "experiment"
+    experiment.mkdir()
+    shutil.copytree(root / "discovery", experiment / "discovery")
+    shutil.copytree(root / "validation", experiment / "validation")
+    shutil.copy2(registration, experiment / "registration.json")
+    entry = {"directory": "experiment", "discovery_directory": "discovery",
+             "discovery_sha256": d, "registration_name": "registration.json",
+             "registration_sha256": sha(experiment / "registration.json"),
+             "validation_directory": "validation", "validation_sha256": v}
+    index = {"schema": "titan.fo.research-memory-index.v1", "entries": [entry]}
+    return root, experiment, index
+
+
+def _save_memory(root, index):
+    path = root / "research-memory.json"
+    path.write_text(json.dumps(index), encoding="utf-8")
+    return sha(path)
+
+
+def test_research_memory_rebuilds_registered_history(weakness_cohorts):
+    from scripts.inspect_fo_research_memory import inspect_research_memory
+    root, experiment, index = _memory_fixture(weakness_cohorts)
+    pin = _save_memory(root, index)
+    before = {str(p.relative_to(root)): sha(p) for p in experiment.rglob("*") if p.is_file()}
+    report = inspect_research_memory(root, expected_sha256=pin)
+    assert report == inspect_research_memory(root, expected_sha256=pin)
+    assert report["registration_count"] == report["distinct_declared_validation_sessions"] == 1
+    assert report["comparison_count"] == 1
+    assert report["review_status_counts"] == {"HIGHER_DIRECTIONAL_HIT_RATE_REVIEW": 1}
+    assert len(report["records"][0]["receipt_sha256"]) == 64
+    assert report["automatic_learning_authorized"] is False
+    assert report["strategy_promotion_authorized"] is False
+    assert report["actual_market_performance_verified"] is False
+    assert report["broker_orders_transmitted"] == 0
+    assert before == {str(p.relative_to(root)): sha(p) for p in experiment.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("fault", ["index_pin", "duplicate_directory", "duplicate_registration",
+                                   "reused_session", "registration_pin", "invalid_path"])
+def test_research_memory_blocks_invalid_history(weakness_cohorts, fault):
+    from scripts.inspect_fo_research_memory import inspect_research_memory
+    root, experiment, index = _memory_fixture(weakness_cohorts)
+    entry = index["entries"][0]
+    if fault == "duplicate_directory":
+        index["entries"].append(dict(entry))
+    elif fault in ("duplicate_registration", "reused_session"):
+        shutil.copytree(experiment, root / "second")
+        second = dict(entry, directory="second")
+        if fault == "reused_session":
+            path = root / "second/registration.json"
+            data = json.loads(path.read_text())
+            data["registration_id"] = "1" * 64
+            path.write_text(json.dumps(data), encoding="utf-8")
+            second["registration_sha256"] = sha(path)
+        index["entries"].append(second)
+    elif fault == "registration_pin":
+        entry["registration_sha256"] = "0" * 64
+    elif fault == "invalid_path":
+        entry["directory"] = "../escape"
+    pin = _save_memory(root, index)
+    with pytest.raises(ValueError):
+        inspect_research_memory(root, expected_sha256=("0" * 64 if fault == "index_pin" else pin))
+
+
+def test_research_memory_portable_runner(weakness_cohorts):
+    import subprocess
+    import sys
+    from scripts.build_fo_runner import build
+    from scripts.inspect_fo_research_memory import inspect_research_memory
+    root, _, index = _memory_fixture(weakness_cohorts)
+    pin = _save_memory(root, index)
+    app = root / "memory.pyz"
+    build(app)
+    completed = subprocess.run([sys.executable, "-I", "-S", str(app), "research-memory",
+                                "--root", str(root), "--index-sha256", pin],
+                               cwd=root, capture_output=True, text=True, timeout=60)
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+    assert json.loads(completed.stdout) == inspect_research_memory(root, expected_sha256=pin)
