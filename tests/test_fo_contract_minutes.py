@@ -410,7 +410,7 @@ def test_entry_volume_cap_uses_previous_completed_bar_and_whole_lots():
                       return_value=SimpleNamespace(approved=True, quantity=200)):
         model = run_backtest(bars, instrument_type="OPTIONS", instrument_lot_size=50,
                              sizing_mode="capital_risk", signal=lambda i, visible: 1,
-                             entry_volume_cap_bps=500)
+                             stop_loss_pct=5.0, entry_volume_cap_bps=500)
     assert model.total_trades == 1
     assert model.trade_log[0]["quantity"] == 100
     assert model.reduced_for_volume_cap_count == 1
