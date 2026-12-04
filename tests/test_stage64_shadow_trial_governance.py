@@ -443,3 +443,29 @@ def test_stage64_smoke_composes_real_stage61_and_stage62_objects_only_synthetic(
         assert item["strategy_promotion_authorized"] is False
         assert item["production_ready"] is False
         assert item["broker_orders_transmitted"] == 0
+
+
+def test_surplus_observations_cannot_cover_another_session(tmp_path, integration):
+    plan, days = _trial()
+    rows = (replace(days[0], execution_observations=0),
+            replace(days[1], execution_observations=8)) + days[2:]
+    r = _inputs_for(tmp_path, integration, plan=plan, days=rows)
+    assert r.declared_execution_observations == 80
+    assert not _check(r, "execution_observation_coverage")
+    assert not r.local_trial_criteria_met
+
+
+def test_trial_metrics_independent_of_decimal_context(tmp_path, integration):
+    from decimal import localcontext
+    plan, days = _trial()
+    expected = _inputs_for(tmp_path, integration, plan=plan, days=days)
+    # Stage64 only: build upstream reports before changing the caller context.
+    h, o, e = _inputs(tmp_path / "second", "NIFTY")
+    fo = inspect_stage61_fo_evidence(h, o, execution=e)
+    with localcontext() as ctx:
+        ctx.prec = 2
+        result = inspect_stage64_shadow_trial(plan, days, calendar=CAL, as_of=NOW,
+                                            fo_evidence=fo, integration=integration)
+    assert result.claimed_net_expectancy_cents == expected.claimed_net_expectancy_cents
+    assert result.claimed_gross_profit_factor == expected.claimed_gross_profit_factor
+    assert result.local_trial_criteria_met == expected.local_trial_criteria_met
