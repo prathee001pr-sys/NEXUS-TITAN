@@ -247,3 +247,7 @@ The pinned [historical coverage auditor](READY_V1_FO_HISTORICAL_COVERAGE.md) add
 ## Candidate: 261-case acceptance and full-session OOS coverage
 
 The historical coverage manifest optionally pins a session-oos profile. Existing Stage59/60/61 validate full declared futures minute grids and fixed session-local directional diagnostics. Missing sessions and zero predictions remain explicit; no real P&L, strategy training or promotion is claimed.
+
+## Candidate: 266-case acceptance and origin-regime diagnostic
+
+Fixed causal five-close regime buckets and review-only weakness labels now reconcile with the session OOS counts, including neutral signals. Per-market pooled counts never authorize promotion or imply returns. See the historical coverage guide. Actual licensed data and learning-loop validation remain outstanding.
