@@ -98,6 +98,7 @@ GROUPS = (
     ("tests/test_fo_concurrent_selected_ledger.py", "test_concurrent_signed_writers_only_one_capital_reservation", ("distinct", "duplicate")),
     ("tests/test_fo_concurrent_selected_ledger.py", "test_overlimit_risk_revision_cannot_be_displayed_or_used", ()),
     ("tests/test_fo_independent_replay_batch.py", "test_leg_accounting_mismatch_denied", ("entry-cash", "entry-inventory", "exit-cash", "exit-inventory", "fee-total", "entry-notional")),
+    ("tests/test_fo_independent_replay_batch.py", "test_leg_identity_mismatch_denied", ("entry-unfilled", "future-depth", "exit-order", "same-snapshot")),
     ("tests/test_selected_fo_recovery_checkpoint.py", "test_checkpoint_preserves_signed_hold_and_stop", ()),
     ("tests/test_selected_fo_recovery_checkpoint.py", "test_old_checkpoint_never_claims_current_balance", ()),
     ("tests/test_selected_fo_recovery_checkpoint.py", "test_existing_directory_never_overwritten", ()),
