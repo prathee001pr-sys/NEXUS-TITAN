@@ -326,6 +326,16 @@ class ExperimentationAgent(SpecialistAgent):
     purpose = "Compare built-in strategies with chronological 3-fold walk-forward validation."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        campaign = context.get("research_campaign")
+        if campaign is not None:
+            if (not isinstance(campaign, Mapping) or context.get("candidate_strategy")
+                    or context.get("evaluate_all_strategies") or context.get("promote_skill")):
+                return self.outcome("PROMOTION_BLOCKED", "Research campaigns require an isolated, explicit research scope.")
+            from .research_campaign import run_research_campaign
+            report = run_research_campaign(context.engine.store, context.get("candles"), **dict(campaign))
+            context.shared["research_campaign"] = report
+            return self.outcome("RESEARCH_ONLY", "Bounded strategy research campaign checkpointed.",
+                                ("Results are selection evidence, not independent validation.",), report)
         candles = context.get("candles")
         baseline = context.get("baseline_strategy")
         candidate = context.get("candidate_strategy")
