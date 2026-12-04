@@ -255,3 +255,7 @@ Fixed causal five-close regime buckets and review-only weakness labels now recon
 ## Candidate: 273-case acceptance and weakness review
 
 The weakness-review command creates fixed single-change review hypotheses from a complete discovery cohort and compares them on a strictly later, distinct pinned cohort. Both are re-inspected; no execution, automatic EVOLVE mutation, or promotion is granted. Authentic history and preregistered forward validation remain outstanding.
+
+## Candidate: 279-case acceptance and pinned research registration
+
+Registers candidate lineage and a fixed later session schedule for local evidence review. Schedule substitutions and altered authority claims fail closed. Independent registration timestamps and actual market performance remain unverified.
