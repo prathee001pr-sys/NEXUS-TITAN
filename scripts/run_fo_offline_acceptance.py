@@ -195,7 +195,7 @@ GROUPS = (
     ("tests/test_fo_historical_coverage.py", "test_weakness_review_deterministic_discovery", ()),
     ("tests/test_fo_historical_coverage.py", "test_weakness_review_empty_predictions_is_data_task", ()),
     ("tests/test_fo_historical_coverage.py", "test_weakness_review_rejects_invalid_cohort", ("same_day", "reused_source", "authority")),
-    ("tests/test_fo_historical_coverage.py", "test_weakness_review_no_retained_predictions_is_inconclusive", ())
+    ("tests/test_fo_historical_coverage.py", "test_weakness_review_no_retained_predictions_is_inconclusive", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )
