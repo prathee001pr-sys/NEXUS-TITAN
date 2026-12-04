@@ -12,7 +12,7 @@ import pytest
 
 from nexus_titan.ai_agents import MarketAnalystAgent
 from nexus_titan.data.fo_pilot import COLUMNS, JAN_DAYS
-from nexus_titan.research.fo_agent_study import _fit, _score, run_study
+from nexus_titan.research.fo_agent_study import _calibration_diagnostics, _fit, _score, run_study
 from nexus_titan.research.fo_pilot import _trade_excursion
 from nexus_titan.self_improvement.engine import LearningStore, TitanEvolveEngine
 from nexus_titan.self_improvement.agents import EvolutionAgentCoordinator, SpecialistAgent
@@ -45,7 +45,13 @@ def test_study_restart_freezes_fit_and_counts_alias_reuse(tmp_path):
     assert audit["comparison"]["baseline_hits"] == audit["comparison"]["baseline_calls"] == 180
     assert audit["comparison"]["fitted_brier_matched"] < audit["comparison"]["rule_brier_matched"]
     assert not audit["strategy_promotion_authorized"]
+    diagnostics = audit["calibration_diagnostics"]
+    assert diagnostics["matched_calls"] == audit["comparison"]["calibrated_calls"]
+    assert diagnostics["fitted_brier_matched"] == audit["comparison"]["fitted_brier_matched"]
+    assert not diagnostics["independent_test_verified"]
     replay = invoke("audit")
+    assert replay["calibration_diagnostics"] == diagnostics
+    assert replay["record_sha256"] == audit["record_sha256"]
     assert replay["added"] == 0 and replay["prior_scored_runs_in_this_store"] == 1
     pin = tape(path, reverse=True)
     alias = invoke("fit")
@@ -130,3 +136,22 @@ def test_excursions_exclude_path_after_intrabar_exit():
     e = _trade_excursion(bars, trade)
     assert (e["mae_bps"], e["mfe_bps"], e["full_bars"]) == (500, 400, 1)
     assert _trade_excursion(bars, trade | {"exit_reason": "FINAL_CLOSE"})["mfe_bps"] == 5000
+
+
+def test_calibration_diagnostics_pooled_comparator_and_unsupported_calls():
+    discovery = {"weak": {"n": 100, "hits": 20}, "strong": {"n": 100, "hits": 80}}
+    fit = _fit(discovery)
+    counts = {k: {"n": n, "hits": hits, "rule_squared_error": n*2500}
+              for k, n, hits in [("weak", 50, 10), ("strong", 50, 40), ("unseen", 12, 6)]}
+    result = _calibration_diagnostics(discovery, counts, fit)
+    assert result["pooled_fit_probability"] == 0.5
+    assert result["matched_calls"] == 100 and result["unsupported_calls"] == 12
+    assert result["matched_fraction"] == pytest.approx(100/112)
+    assert result["fitted_brier_matched"] == _score(counts, fit)["fitted_brier_matched"]
+    assert result["brier_gain_vs_pooled"] > 0
+    assert not result["by_regime"]["unseen"]["supported"]
+    assert not result["strategy_promotion_authorized"]
+    reversed_counts = {k: dict(v, hits=v["n"]-v["hits"]) for k, v in counts.items()}
+    assert _calibration_diagnostics(discovery, reversed_counts, fit)["brier_gain_vs_pooled"] < 0
+    empty = _calibration_diagnostics({}, counts, _fit({}))
+    assert empty["matched_calls"] == 0 and empty["pooled_brier_matched"] is None
