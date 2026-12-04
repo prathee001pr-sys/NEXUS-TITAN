@@ -145,3 +145,32 @@ def test_selected_case_ratios_use_closed_net_results_and_requested_units():
     assert stats["winning_closed_net_pnl_paise"] - stats["losing_closed_net_pnl_abs_paise"] == 71
     assert stats["breakeven_closed_cases"] == 1
     assert runner.selected_case_statistics(cases[:1])["closed_case_profit_factor"] is None
+
+
+@pytest.mark.parametrize("field", ["entry-unfilled", "exit-unfilled", "snapshot", "future-depth",
+                                  "future-bar", "exit-order", "same-snapshot", "boolean-unfilled"])
+def test_leg_identity_mismatch_denied(tmp_path, monkeypatch, field):
+    a = case(tmp_path, "a", "NIFTY", "2026-11-02")
+    digest = manifest(tmp_path, [a])
+    result = runner.run_prepared_replay(tmp_path/"a", expected_evidence_sha256=a["evidence_sha256"])
+    q = result["quote_replay"]
+    entry, exit_leg = q["entry"], q["exit"]
+    if field == "entry-unfilled":
+        entry["unfilled_units"] += q["lot_size"]
+    elif field == "exit-unfilled":
+        exit_leg["unfilled_units"] += q["lot_size"]
+    elif field == "snapshot":
+        entry["snapshot_sha256"] = "invalid"
+    elif field == "future-depth":
+        entry["depth_as_of"] = exit_leg["observed_at"]
+    elif field == "future-bar":
+        entry["futures_closed_at"] = exit_leg["observed_at"]
+    elif field == "exit-order":
+        exit_leg["observed_at"] = entry["observed_at"]
+    elif field == "same-snapshot":
+        exit_leg["snapshot_sha256"] = entry["snapshot_sha256"]
+    else:
+        entry["unfilled_units"] = False
+    monkeypatch.setattr(runner, "run_prepared_replay", lambda *a, **k: result)
+    with pytest.raises(ValueError):
+        runner.verify_batch(tmp_path, expected_manifest_sha256=digest)
