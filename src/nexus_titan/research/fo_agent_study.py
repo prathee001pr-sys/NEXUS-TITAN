@@ -18,12 +18,13 @@ DATES = {"fit": JAN_DAYS[:4], "validate": JAN_DAYS[4:6], "audit": JAN_DAYS[6:]}
 MIN_CALLS = 30
 
 
-def _observe(contracts, bars, dates):
+def _observe(contracts, bars, dates, *, day_groups=None):
     analyst = MarketAnalystAgent()
     groups = defaultdict(Counter)
     sessions = {}
     for contract in contracts:
         for day in dates:
+            daily = day_groups.setdefault(day.isoformat(), defaultdict(Counter)) if day_groups is not None else None
             rows = sorted((stamp, value[0]) for (c, stamp), value in bars.items()
                           if c == contract and stamp.date() == day)
             window = deque(maxlen=20)
@@ -46,7 +47,13 @@ def _observe(contracts, bars, dates):
                         bucket["hits"] += int(hit)
                         # Integer sufficient statistics for the legacy rule-score Brier.
                         p = round(assessment.confidence * 100)
-                        bucket["rule_squared_error"] += (p - int(hit) * 100) ** 2
+                        rule_error = (p - int(hit) * 100) ** 2
+                        bucket["rule_squared_error"] += rule_error
+                        if daily is not None:
+                            day_bucket = daily[assessment.regime]
+                            day_bucket["n"] += 1
+                            day_bucket["hits"] += int(hit)
+                            day_bucket["rule_squared_error"] += rule_error
                 candle = {k: float(getattr(bar, k)) for k in ("open", "high", "low", "close", "volume")}
                 window.append(candle)
                 observed.append([stamp.isoformat(), *candle.values()])
@@ -195,6 +202,69 @@ def _learning_review(discovery, validation, audit):
     return identity, content
 
 
+def _day_robustness(discovery, validation, audit, by_phase):
+    """Check each later calendar day, grouping contracts to avoid pseudo-replication.
+
+    Descriptive stress test only: these are reused dates and the daily labels
+    overlap. No p-values, independence, execution quality or promotion implied.
+    All comparators are frozen on the discovery partition; no day-specific refit.
+    """
+    rates = discovery["fit"]["laplace_rates"]
+    groups = discovery["by_regime"]
+    n_fit = sum(groups[k]["n"] for k in rates)
+    pooled = Fraction(sum(groups[k]["hits"] for k in rates) + 1, n_fit + 2) if n_fit else None
+    phases = {}
+    for phase, receipt in (("validate", validation), ("audit", audit)):
+        daily = by_phase[phase]
+        if set(daily) != set(receipt["dates"]):
+            raise ValueError("Daily evidence does not match the phase dates")
+        # Reconcile the complete daily decomposition to the pinned phase totals.
+        combined = defaultdict(Counter)
+        for items in daily.values():
+            for regime, counts in items.items():
+                combined[regime].update(counts)
+        if {k: dict(v) for k, v in combined.items()} != receipt["by_regime"]:
+            raise ValueError("Daily evidence does not reconcile to phase totals")
+        results = {}
+        for day, items in sorted(daily.items()):
+            total = sum(v["n"] for v in items.values())
+            matched = 0
+            candidate_error = pooled_error = rule_error = Fraction()
+            for regime, counts in sorted(items.items()):
+                if regime not in rates:
+                    continue
+                n, hits = counts["n"], counts["hits"]
+                p = Fraction(*rates[regime])
+                matched += n
+                candidate_error += hits * (1-p)**2 + (n-hits) * p**2
+                pooled_error += hits * (1-pooled)**2 + (n-hits) * pooled**2
+                rule_error += Fraction(counts["rule_squared_error"], 10000)
+            errors = {"fitted": candidate_error, "pooled": pooled_error,
+                      "neutral": Fraction(matched, 4), "rule": rule_error}
+            outcome = "INSUFFICIENT_COVERAGE"
+            if matched >= MIN_CALLS and matched * 2 >= total:
+                outcome = ("BEATS_ALL_BASELINES" if all(candidate_error < errors[k]
+                           for k in ("pooled", "neutral", "rule")) else "REJECT")
+            results[day] = {"matched_calls": matched, "total_directional_calls": total,
+                            "outcome": outcome,
+                            "brier": {k: float(v/matched) if matched else None for k, v in errors.items()}}
+        phases[phase] = {"cohort_sha256": receipt["cohort_sha256"], "days": results}
+    outcomes = [d["outcome"] for phase in phases.values() for d in phase["days"].values()]
+    disposition = ("REJECT" if "REJECT" in outcomes else
+                   "FURTHER_PRIVATE_RESEARCH_ONLY" if outcomes and all(
+                       o == "BEATS_ALL_BASELINES" for o in outcomes) else "INSUFFICIENT_EVIDENCE")
+    report = {"schema": "titan.fo.market-analyst-day-robustness.v1",
+              "profile": discovery["profile"], "fit_cohort_sha256": discovery["cohort_sha256"],
+              "phases": phases, "disposition": disposition,
+              "minimum_matched_calls_per_day": MIN_CALLS, "minimum_matched_fraction": "1/2",
+              "independent_test_verified": False, "strategy_promotion_authorized": False,
+              "paper_order_authorized": False, "live_trading_authorized": False,
+              "broker_orders_transmitted": 0}
+    identity = _digest([report["schema"], report["profile"], report["fit_cohort_sha256"],
+                        validation["cohort_sha256"], audit["cohort_sha256"]])
+    return identity, report
+
+
 def run_study(path, profile, memory, phase, *, csv_sha256=None):
     if profile not in {"NIFTY", "BANKNIFTY"} or phase not in DATES:
         raise ValueError("Unsupported study scope")
@@ -203,8 +273,11 @@ def run_study(path, profile, memory, phase, *, csv_sha256=None):
     parents = []
     receipts = []
     fit = None
+    by_phase = {}
     for step, dates in DATES.items():
-        groups, sessions = _observe(contracts, bars, dates)
+        daily = {}
+        groups, sessions = _observe(contracts, bars, dates, day_groups=daily)
+        by_phase[step] = daily
         if not all(s["labels"] > 0 for s in sessions.values()):
             raise ValueError("Each expected contract and session needs a labeled window")
         cohort = _digest({key: row["observation_sha256"] for key, row in sessions.items()})
@@ -240,9 +313,17 @@ def run_study(path, profile, memory, phase, *, csv_sha256=None):
                     _digest(review), row.learned_at, 0.0,
                     "Retrospective matched-cohort challenger review; no independent evidence.",
                     ("research-only", profile, review["calibration_disposition"], review["abstention_disposition"]))
-                companions = (review_row,)
+                day_id, day_review = _day_robustness(receipts[0], receipts[1], record, by_phase)
+                day_row = LearningRecord(
+                    day_id, "fo-market-analyst-day-robustness",
+                    json.dumps(day_review, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                    _digest(day_review), row.learned_at, 0.0,
+                    "Retrospective daily robustness diagnostic; no independent evidence.",
+                    ("research-only", profile, day_review["disposition"]))
+                companions = (review_row, day_row)
                 review_result = {"learning_review_id": review_id, "learning_review_sha256": review_row.source,
-                                 "learning_review": review}
+                                 "learning_review": review, "day_robustness_id": day_id,
+                                 "day_robustness_sha256": day_row.source, "day_robustness": day_review}
             added, prior_runs, prior_registrations = store.record_cohort_use(
                 row, cohort, companions=companions)
             return {**record, **diagnostics, **review_result, "record_id": identity, "record_sha256": row.source, "added": added,
