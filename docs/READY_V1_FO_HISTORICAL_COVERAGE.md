@@ -91,3 +91,31 @@ observations can be dependent. This provides evidence for future human or
 TITAN EVOLVE research review, not automatic hypothesis generation or training.
 No policy, parameters, orders or promotion permission changes. No additional
 market data is supplied.
+
+## Weakness-to-hypothesis review on a later cohort
+
+Use two separate private folders containing the existing pinned coverage.json
+manifests with research_profile session-oos. Each cohort must cover every
+explicitly declared identity. The validation cohort must begin strictly after
+the last discovery date, have the same market set, and use distinct source
+hashes. These are local checks, not proof of independent sampling or licensing.
+
+```sh
+python scripts/review_fo_weakness_hypotheses.py --root /private/review --discovery-directory discovery --discovery-sha256 DISCOVERY_DIGEST
+python scripts/review_fo_weakness_hypotheses.py --root /private/review --discovery-directory discovery --discovery-sha256 DISCOVERY_DIGEST --validation-directory validation --validation-sha256 VALIDATION_DIGEST
+```
+
+The portable command is weakness-review. A below-half-correct market/regime
+with at least 30 discovery predictions proposes one fixed change: abstain in
+that regime only. Zero or insufficient predictions produce data-review tasks,
+not hypotheses. No parameters are optimized. Every hypothesis has a stable
+local digest and records the discovery manifest and counts. Validation compares
+unchanged baseline counts against counts with that regime's predictions removed.
+It reports retained prediction coverage, not simulated trades, and requires at
+least 30 removed and 30 retained predictions before indicating a directional
+hit-rate difference. Higher hit rate does not imply profitability or statistically
+significant improvement. Candidates never receive approval. Repeated inspection
+of validation data, multiple hypotheses, and correlated observations can bias
+results. Independently pre-register a future validation plan before inspecting
+its data if using this for real research. No automatic EVOLVE policy mutation,
+strategy promotion, training, risk change, broker or live authority is added.

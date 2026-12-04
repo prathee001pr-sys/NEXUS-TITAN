@@ -326,3 +326,144 @@ def test_corrupted_regime_receipt_blocks(scenario, monkeypatch, mutation):
     monkeypatch.setattr(audit, "run_local_intake", changed)
     with pytest.raises(ValueError):
         audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
+
+
+def _weakness_cohort(source, plan, target, date, mixed=False):
+    from copy import deepcopy
+    target.mkdir()
+    shutil.copytree(source / "session", target / "session")
+    plan = deepcopy(plan)
+    plan["expected"][0]["session_date"] = date
+    plan["cases"][0]["session_date"] = date
+    folder = target / "session"
+    path = folder / "future/future.csv"
+    rows = path.read_text().replace("2026-11-02", date).splitlines()
+    for i, row in enumerate(rows[1:]):
+        fields = row.split(",")
+        price = (10000 + 5*(i % 2)) if not mixed or i < 200 else (10000 + 5*(i-200))
+        fields[6:10] = [f"{price//100}.{price%100:02d}"] * 4
+        rows[i+1] = ",".join(fields)
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    future = folder / "future.json"
+    data = json.loads(future.read_text().replace("2026-11-02", date))
+    data["declaration"]["expected_sha256"] = sha(path)
+    future.write_text(json.dumps(data), encoding="utf-8")
+    options = folder / "options.json"
+    data = json.loads(options.read_text().replace("2026-11-02", date))
+    for row in data["snapshots"]:
+        path = folder / "options" / row["filename"]
+        path.write_text(path.read_text().replace("2026-11-02", date), encoding="utf-8")
+        row["sha256"] = sha(path)
+    options.write_text(json.dumps(data), encoding="utf-8")
+    plan["cases"][0]["manifest_sha256"] = [sha(future), sha(options)]
+    return save(target, plan)
+
+
+@pytest.fixture
+def weakness_cohorts(scenario):
+    root, plan = scenario
+    _full_session(root, plan)
+    discovery = _weakness_cohort(root, plan, root / "discovery", "2026-11-02")
+    validation = _weakness_cohort(root, plan, root / "validation", "2026-11-03", mixed=True)
+    return root, discovery, validation
+
+
+def test_weakness_review_actual_later_cohort(weakness_cohorts):
+    from scripts.review_fo_weakness_hypotheses import run_review
+    root, discovery, validation = weakness_cohorts
+    result = run_review(root, discovery_directory="discovery", discovery_sha256=discovery,
+                        validation_directory="validation", validation_sha256=validation)
+    plan = result["discovery"]
+    assert len(plan["hypotheses"]) == 1
+    item = plan["hypotheses"][0]
+    assert item["regime"] == "RANGE" and item["discovery_counts"]["correct_directions"] == 0
+    row = result["comparisons"][0]
+    assert row["hypothesis_sha256"] == item["hypothesis_sha256"]
+    assert row["candidate_predictions"] >= 30 and row["removed_predictions"] >= 30
+    assert row["baseline_predictions"] == row["candidate_predictions"] + row["removed_predictions"]
+    assert row["review_status"] == "HIGHER_DIRECTIONAL_HIT_RATE_REVIEW"
+    assert row["candidate_approved"] is False
+    assert result["actual_pnl_verified"] is False and result["live_trading_authorized"] is False
+
+
+def test_weakness_review_deterministic_discovery(weakness_cohorts):
+    from scripts.review_fo_weakness_hypotheses import run_review
+    root, discovery, _ = weakness_cohorts
+    kwargs = dict(discovery_directory="discovery", discovery_sha256=discovery)
+    plan = run_review(root, **kwargs)
+    assert plan == run_review(root, **kwargs)
+    assert len(plan["hypotheses"][0]["hypothesis_sha256"]) == 64
+    assert plan["training_performed"] is False and plan["policy_change_authorized"] is False
+
+
+def test_weakness_review_empty_predictions_is_data_task(scenario):
+    from scripts.review_fo_weakness_hypotheses import build_hypotheses
+    root, plan = scenario
+    _full_session(root, plan)
+    report = audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
+    result = build_hypotheses(report)
+    assert result["hypotheses"] == []
+    assert result["data_review_tasks"][0]["reason"] == "NO_PREDICTIONS"
+
+
+@pytest.mark.parametrize("fault", ["same_day", "reused_source", "missing", "authority", "different_market"])
+def test_weakness_review_rejects_invalid_cohort(weakness_cohorts, fault):
+    from scripts.review_fo_weakness_hypotheses import compare_hypotheses
+    root, d, v = weakness_cohorts
+    old = audit.inspect_historical_coverage(root / "discovery", expected_sha256=d)
+    new = audit.inspect_historical_coverage(root / "validation", expected_sha256=v)
+    if fault == "same_day":
+        new["cases"][0]["session_date"] = old["cases"][0]["session_date"]
+    elif fault == "reused_source":
+        new["cases"][0]["futures_sha256"] = old["cases"][0]["futures_sha256"]
+    elif fault == "missing":
+        new["missing_sessions"] = [{"underlying": "NIFTY", "session_date": "2026-11-04"}]
+    elif fault == "authority":
+        new["strategy_promotion_authorized"] = True
+    else:
+        new["cases"][0]["underlying"] = "BANKNIFTY"
+    with pytest.raises(ValueError):
+        compare_hypotheses(old, new)
+
+
+def test_weakness_review_no_retained_predictions_is_inconclusive(weakness_cohorts):
+    from scripts.review_fo_weakness_hypotheses import compare_hypotheses
+    from copy import deepcopy
+    root, d, v = weakness_cohorts
+    old = audit.inspect_historical_coverage(root / "discovery", expected_sha256=d)
+    new = audit.inspect_historical_coverage(root / "validation", expected_sha256=v)
+    new["cases"][0]["directional_oos"]["origin_regimes"]["by_regime"] = deepcopy(
+        old["cases"][0]["directional_oos"]["origin_regimes"]["by_regime"])
+    row = compare_hypotheses(old, new)["comparisons"][0]
+    assert row["candidate_predictions"] == 0
+    assert row["candidate_hit_rate_bps_floor"] is None
+    assert row["review_status"] == "INSUFFICIENT_VALIDATION_SAMPLE"
+
+
+def test_weakness_review_cli_sanitized_block(weakness_cohorts, capsys):
+    from scripts.review_fo_weakness_hypotheses import main
+    root, d, _ = weakness_cohorts
+    assert main(["--root", str(root), "--discovery-directory", "discovery",
+                 "--discovery-sha256", d, "--validation-directory", "../escape"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "BLOCKED" and result["broker_orders_transmitted"] == 0
+    assert str(root) not in str(result)
+
+
+def test_weakness_review_portable_runner(weakness_cohorts):
+    import subprocess
+    import sys
+    from scripts.build_fo_runner import build
+    from scripts.review_fo_weakness_hypotheses import run_review
+    root, discovery, validation = weakness_cohorts
+    app = root / "review.pyz"
+    build(app)
+    args = ["weakness-review", "--root", str(root), "--discovery-directory", "discovery",
+            "--discovery-sha256", discovery, "--validation-directory", "validation",
+            "--validation-sha256", validation]
+    completed = subprocess.run([sys.executable, "-I", "-S", str(app), *args],
+                               cwd=root, capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+    assert json.loads(completed.stdout) == run_review(
+        root, discovery_directory="discovery", discovery_sha256=discovery,
+        validation_directory="validation", validation_sha256=validation)

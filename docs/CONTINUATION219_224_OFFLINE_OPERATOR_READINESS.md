@@ -251,3 +251,7 @@ The historical coverage manifest optionally pins a session-oos profile. Existing
 ## Candidate: 266-case acceptance and origin-regime diagnostic
 
 Fixed causal five-close regime buckets and review-only weakness labels now reconcile with the session OOS counts, including neutral signals. Per-market pooled counts never authorize promotion or imply returns. See the historical coverage guide. Actual licensed data and learning-loop validation remain outstanding.
+
+## Candidate: 273-case acceptance and weakness review
+
+The weakness-review command creates fixed single-change review hypotheses from a complete discovery cohort and compares them on a strictly later, distinct pinned cohort. Both are re-inspected; no execution, automatic EVOLVE mutation, or promotion is granted. Authentic history and preregistered forward validation remain outstanding.
