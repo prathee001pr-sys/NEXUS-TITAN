@@ -234,3 +234,73 @@ def test_incremental_source_adds_only_new_session_and_lineage(tmp_path):
     assert persist_study(reported, store) == 2
     assert len(store.list_learnings(topic="fo-historical-directional")) == 2
     assert len(store.list_learnings(topic="fo-historical-source-version")) == 2
+
+
+def test_quantity_diagnostics_keeps_raw_values_and_label_variants():
+    from types import SimpleNamespace
+    from nexus_titan.data.fo_pilot import _quantity_diagnostics
+    def row(hour, minute, volume, oi):
+        stamp = datetime.combine(JAN_DAYS[0], datetime.min.time(), IST).replace(hour=hour, minute=minute)
+        return stamp, SimpleNamespace(volume=Decimal(volume)), Decimal(oi)
+    observed = [row(15, 29, 2, 4), row(15, 30, 3, 5)]
+    result = _quantity_diagnostics(observed, {"CONTRACTS": "5", "OPEN_INT": "250"}, 50)
+    assert result["has_1530_label"] is True
+    regular = result["variants"]["regular_labels"]
+    full = result["variants"]["including_1530_label"]
+    assert regular["vendor_volume_raw"] == 2
+    assert full["vendor_volume_raw"] == 5
+    assert full["volume_delta_in_assumed_units"]["vendor_as_units"] == -245
+    assert full["exact_volume_matches"] == ["vendor_as_contracts"]
+    assert full["exact_oi_matches"] == ["vendor_as_contracts_exchange_as_units"]
+    assert result["quantity_convention_verified"] is False
+    assert result["liquidity_evidence_verified"] is False
+
+
+def test_quantity_diagnostics_zero_and_missing_regular_labels_are_not_proof():
+    from types import SimpleNamespace
+    from nexus_titan.data.fo_pilot import _quantity_diagnostics
+    stamp = datetime.combine(JAN_DAYS[0], datetime.min.time(), IST).replace(hour=15, minute=30)
+    observed = [(stamp, SimpleNamespace(volume=Decimal(0)), Decimal(0))]
+    result = _quantity_diagnostics(observed, {"CONTRACTS": "0", "OPEN_INT": "0"}, 50)
+    assert result["variants"]["regular_labels"] is None
+    assert len(result["variants"]["including_1530_label"]["exact_volume_matches"]) == 2
+    assert len(result["variants"]["including_1530_label"]["exact_oi_matches"]) == 3
+    assert result["quantity_convention_verified"] is False
+    with pytest.raises(ValueError):
+        _quantity_diagnostics(observed, {"CONTRACTS": "-1", "OPEN_INT": "0"}, 50)
+
+
+def test_spread_stress_replays_same_windows_without_mutating_baseline(tmp_path):
+    path = tmp_path / "s.csv"
+    baseline = evaluate_csv(path, [bar(i) for i in range(42)])
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    stressed = evaluate(path, "NIFTY", csv_sha256=pin, spread_stress=True)
+    assert {k: v for k, v in stressed.items() if k != "spread_stress"} == baseline
+    info = stressed["spread_stress"]
+    assert info["spread_bps"] == [10, 50]
+    assert info["observed_spread_verified"] is False
+    assert info["same_trades_guaranteed"] is False
+    assert info["strategy_promotion_authorized"] is False
+    for variant in info["by_market"]["NIFTY"].values():
+        assert variant["isolated_fold_accounts"] == baseline["markets"]["NIFTY"]["option_bar_model"]["isolated_fold_accounts"]
+        assert variant["gross_inr"] == pytest.approx(variant["net_after_modeled_fees_inr"] + variant["modeled_costs_inr"])
+        assert variant["realized_broker_pnl"] is None
+    store = LearningStore(tmp_path / "m.db")
+    assert persist_study(baseline, store) == 2
+    assert persist_study(stressed, store) == 0
+
+
+def test_spread_stress_preserves_risk_denial(tmp_path, monkeypatch):
+    from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
+    from nexus_titan.risk.portfolio_risk import PreTradeRiskResult
+    path = tmp_path / "s.csv"
+    evaluate_csv(path, [bar(i) for i in range(42)])
+    monkeypatch.setattr(AuthoritativeRiskEngine, "size_and_validate",
+                        lambda *a, **k: PreTradeRiskResult(False, 0, 0, 0, 0, "test veto"))
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    report = evaluate(path, "NIFTY", csv_sha256=pin, spread_stress=True)
+    for row in report["spread_stress"]["by_market"]["NIFTY"].values():
+        assert row["closed_trades"] == 0
+        assert row["risk_rejections"] > 0
+        assert row["net_after_modeled_fees_inr"] == 0
+    assert report["broker_orders_transmitted"] == 0

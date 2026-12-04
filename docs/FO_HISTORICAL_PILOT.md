@@ -37,3 +37,24 @@ January discovery uses the first four dates and reuses the existing EVOLVE one-r
 - [TradeMarkk dataset and terms](https://huggingface.co/datasets/thetrademarkk/india-index-options-1m/tree/0f4800e43e6f96cec0794369d78eb4d3c4211ef5).
 - [March 2023 lot circular](https://archives.nseindia.com/content/circulars/FAOP56233.pdf) and [October 2024 lot circular](https://archives.nseindia.com/content/circulars/FAOP64625.pdf).
 - [2023 rates](https://zerodha.com/marketintel/bulletin/347967/revision-in-transaction-charges-and-stt-from-1st-april-2023), [2024 rates](https://zerodha.com/marketintel/bulletin/391488/revision-in-transactions-charges-from-1st-october-2024), [levies](https://www.nseindia.com/static/invest/first-time-investor-sebi-turnover-fees-stt-other-levies) and [broker tariff reference](https://zerodha.com/charges/).
+
+## Quantity-convention diagnostics and hypothetical spread sensitivity
+
+The existing optional daily comparison now retains the raw exchange contracts and
+open interest, assumed lot, regular-minute versus optional 15:30 label totals,
+and exact deltas for alternative volume and OI unit conventions. A zero delta
+under one or several conventions is not evidence of the actual vendor convention.
+No automatic conversion, source correction or liquidity claim is made. All existing
+range and original discrepancy counts remain unchanged. Obtain publisher field
+specifications and exchange point-in-time metadata before accepting any convention.
+
+Add --spread-stress to the existing contract-minutes invocation to rerun the
+same option holdout windows at hypothetical full bid-ask spreads of 10 and 50
+basis points, using the existing next-open/stop engine and independent modeled
+risk sizing. Each scenario applies half the specified spread adversely per
+side, relative to modeled prices. Trades, sizes and exits may differ from the
+zero-spread baseline. These are arbitrary stress assumptions, not observed
+quotes, verified slippage, executable depth or a shared portfolio. Stress
+summaries are separate report-level diagnostics; the default output and existing
+session-memory identity remain unchanged. The source study's underlying prices
+and daily comparison gaps are not repaired by these scenarios.
