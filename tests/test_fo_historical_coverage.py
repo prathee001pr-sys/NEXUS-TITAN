@@ -467,3 +467,73 @@ def test_weakness_review_portable_runner(weakness_cohorts):
     assert json.loads(completed.stdout) == run_review(
         root, discovery_directory="discovery", discovery_sha256=discovery,
         validation_directory="validation", validation_sha256=validation)
+
+
+def _registered_cohorts(weakness_cohorts):
+    from scripts.review_fo_weakness_hypotheses import run_registered_review
+    root, d, v = weakness_cohorts
+    schedule = root / "schedule.json"
+    schedule.write_text(json.dumps({"schema": "titan.fo.registration-schedule.v1",
+        "validation_sessions": [{"underlying": "NIFTY", "session_date": "2026-11-03"}]}), encoding="utf-8")
+    registration = run_registered_review(root, discovery_directory="discovery",
+        discovery_sha256=d, registration_name=schedule.name, registration_sha256=sha(schedule))
+    file = root / "registration.json"
+    file.write_text(json.dumps(registration), encoding="utf-8")
+    return root, d, v, file, registration
+
+
+def test_registered_review_exact_schedule(weakness_cohorts):
+    from scripts.review_fo_weakness_hypotheses import run_registered_review
+    root, d, v, file, registration = _registered_cohorts(weakness_cohorts)
+    result = run_registered_review(root, discovery_directory="discovery", discovery_sha256=d,
+        registration_name=file.name, registration_sha256=sha(file),
+        validation_directory="validation", validation_sha256=v)
+    assert result["registration_id"] == registration["registration_id"]
+    assert result["registration_content_matches"] is True
+    assert result["independent_registration_time_verified"] is False
+    assert result["automatic_learning_authorized"] is False
+    assert result["strategy_promotion_authorized"] is False
+    assert result["broker_orders_transmitted"] == 0
+
+
+@pytest.mark.parametrize("fault", ["digest", "hypotheses", "schedule", "authority", "boolean"])
+def test_registered_review_rejects_changed_lineage(weakness_cohorts, fault):
+    from scripts.review_fo_weakness_hypotheses import run_registered_review, build_registration
+    root, d, v, file, registration = _registered_cohorts(weakness_cohorts)
+    pin = sha(file)
+    if fault == "digest":
+        pin = "0" * 64
+    elif fault == "hypotheses":
+        registration["hypothesis_sha256"] = []
+    elif fault == "schedule":
+        report = audit.inspect_historical_coverage(root / "discovery", expected_sha256=d)
+        registration = build_registration(report, [{"underlying": "NIFTY", "session_date": "2026-11-04"}])
+    elif fault == "authority":
+        registration["strategy_promotion_authorized"] = True
+    else:
+        registration["broker_orders_transmitted"] = False
+    if fault != "digest":
+        file.write_text(json.dumps(registration), encoding="utf-8")
+        pin = sha(file)
+    with pytest.raises(ValueError):
+        run_registered_review(root, discovery_directory="discovery", discovery_sha256=d,
+            registration_name=file.name, registration_sha256=pin,
+            validation_directory="validation", validation_sha256=v)
+
+
+@pytest.mark.parametrize("fault", ["same_day", "duplicate", "market", "empty"])
+def test_registration_rejects_invalid_schedule(weakness_cohorts, fault):
+    from scripts.review_fo_weakness_hypotheses import build_registration
+    root, d, _ = weakness_cohorts
+    report = audit.inspect_historical_coverage(root / "discovery", expected_sha256=d)
+    schedule = [{"underlying": "NIFTY", "session_date": "2026-11-03"}]
+    if fault == "same_day":
+        schedule[0]["session_date"] = "2026-11-02"
+    elif fault == "duplicate":
+        schedule *= 2
+    elif fault == "market":
+        schedule[0]["underlying"] = "BANKNIFTY"
+    else:
+        schedule = []
+    with pytest.raises(ValueError):
+        build_registration(report, schedule)

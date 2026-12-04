@@ -14,7 +14,7 @@ from scripts.inspect_fo_historical_coverage import (
     _root, _hash, _FLAGS, inspect_historical_coverage,
 )
 from scripts.run_stage44_historical_fo_catalog import _safe_child
-from nexus_titan.data.fo_manifest import iso_date
+from nexus_titan.data.fo_manifest import iso_date, read_manifest, require_fields
 from nexus_titan.research.stage60_purged_oos import REGIME_NAMES, summarize_regime_counts
 
 
@@ -169,6 +169,89 @@ def run_review(root, *, discovery_directory, discovery_sha256,
     return result
 
 
+def build_registration(discovery, schedule):
+    """Pin a fixed candidate set and an explicit later session schedule."""
+    old, _ = _cohort(discovery)
+    if type(schedule) is not list or not 1 <= len(schedule) <= 12:
+        raise ValueError("bounded validation schedule required")
+    keys = set()
+    for row in schedule:
+        require_fields(row, ("underlying", "session_date"))
+        key = (row["underlying"], iso_date(row["session_date"]))
+        if key[0] not in ("NIFTY", "BANKNIFTY") or key in keys:
+            raise ValueError("invalid or repeated validation identity")
+        keys.add(key)
+    if min(day for _, day in keys) <= max(day for _, day in old):
+        raise ValueError("registration must schedule later sessions")
+    if {u for u, _ in keys} != {u for u, _ in old}:
+        raise ValueError("registered market set mismatch")
+    plan = build_hypotheses(discovery)
+    body = {
+        "schema": "titan.fo.research-registration.v1",
+        "discovery_coverage_sha256": plan["discovery_coverage_sha256"],
+        "discovery_plan_sha256": _digest(plan),
+        "hypothesis_sha256": [item["hypothesis_sha256"] for item in plan["hypotheses"]],
+        "validation_sessions": [{"underlying": u, "session_date": day.isoformat()}
+                                for u, day in sorted(keys)],
+        "research_protocol": "FIXED_STAGE60_SINGLE_REGIME_ABSTENTION_V1",
+        "independent_registration_time_verified": False,
+        "strategy_promotion_authorized": False,
+        "live_trading_authorized": False,
+        "broker_orders_transmitted": 0,
+    }
+    return {**body, "registration_id": _digest(body)}
+
+
+def compare_registered(discovery, validation, registration):
+    expected = build_registration(discovery, registration["validation_sessions"])
+    # Canonical bytes reject bool/int substitutions and all unexpected fields.
+    if _digest(expected) != _digest(registration):
+        raise ValueError("registration content or hypothesis lineage mismatch")
+    actual, _ = _cohort(validation)
+    wanted = {(r["underlying"], iso_date(r["session_date"]))
+              for r in expected["validation_sessions"]}
+    if actual != wanted:
+        raise ValueError("validation sessions do not match registration")
+    result = compare_hypotheses(discovery, validation)
+    return {**result, "registration_id": expected["registration_id"],
+            "registration_content_matches": True,
+            "independent_registration_time_verified": False,
+            "automatic_learning_authorized": False}
+
+
+def run_registered_review(root, *, discovery_directory, discovery_sha256,
+                          registration_name, registration_sha256,
+                          validation_directory=None, validation_sha256=None):
+    root = _root(root)
+    path = _safe_child(root, registration_name)
+    declared, pin = read_manifest(path)
+    if pin != _hash(registration_sha256):
+        raise ValueError("registration input bytes mismatch")
+    first = _safe_child(root, discovery_directory)
+    discovery_sha256 = _hash(discovery_sha256)
+    discovery = inspect_historical_coverage(first, expected_sha256=discovery_sha256)
+    if validation_directory is None and validation_sha256 is None:
+        require_fields(declared, ("schema", "validation_sessions"))
+        if declared["schema"] != "titan.fo.registration-schedule.v1":
+            raise ValueError("unsupported schedule schema")
+        result = build_registration(discovery, declared["validation_sessions"])
+    else:
+        if validation_directory is None or validation_sha256 is None:
+            raise ValueError("both validation inputs required")
+        second = _safe_child(root, validation_directory)
+        if second == first:
+            raise ValueError("distinct cohorts required")
+        validation_sha256 = _hash(validation_sha256)
+        validation = inspect_historical_coverage(second, expected_sha256=validation_sha256)
+        result = compare_registered(discovery, validation, declared)
+        if inspect_historical_coverage(second, expected_sha256=validation_sha256) != validation:
+            raise ValueError("validation changed during registered review")
+    if (inspect_historical_coverage(first, expected_sha256=discovery_sha256) != discovery
+            or read_manifest(_safe_child(root, registration_name))[1] != pin):
+        raise ValueError("registration inputs changed during review")
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
@@ -176,12 +259,19 @@ def main(argv=None):
     parser.add_argument("--discovery-sha256", required=True)
     parser.add_argument("--validation-directory")
     parser.add_argument("--validation-sha256")
+    parser.add_argument("--registration-name", help="pinned schedule (discovery only) or registration (validation)")
+    parser.add_argument("--registration-sha256")
     args = parser.parse_args(argv)
     try:
-        result = run_review(args.root, discovery_directory=args.discovery_directory,
-                            discovery_sha256=args.discovery_sha256,
-                            validation_directory=args.validation_directory,
-                            validation_sha256=args.validation_sha256)
+        common = dict(discovery_directory=args.discovery_directory, discovery_sha256=args.discovery_sha256,
+                      validation_directory=args.validation_directory, validation_sha256=args.validation_sha256)
+        if args.registration_name is not None or args.registration_sha256 is not None:
+            if args.registration_name is None or args.registration_sha256 is None:
+                raise ValueError("both registration inputs required")
+            result = run_registered_review(args.root, registration_name=args.registration_name,
+                                           registration_sha256=args.registration_sha256, **common)
+        else:
+            result = run_review(args.root, **common)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RuntimeError, RecursionError) as exc:
         print(json.dumps({"status": "BLOCKED", "failure_type": type(exc).__name__,
