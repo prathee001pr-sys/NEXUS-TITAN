@@ -141,3 +141,43 @@ class FOClosedTradePipeline:
             'paper_controls': asdict(self.access), 'live_trading_enabled': False,
             'real_market_shadow_validated': False, 'broker_orders_transmitted': 0,
         }
+
+    def record_closed_experience(self, store):
+        """Project finalized synthetic order economics into a separately supplied research store."""
+        import json
+        from datetime import datetime, timezone
+        from nexus_titan.operations.stage96_accounting_review import reconcile_fo_snapshot
+        from nexus_titan.research.fo_regime_review import _digest
+        from nexus_titan.self_improvement.engine import LearningRecord
+
+        snapshot = self.gateway.snapshot()
+        review = reconcile_fo_snapshot(snapshot)
+        scope = "fo-synthetic-closed-order-v1"
+        records = []
+        timestamp = datetime.now(timezone.utc).isoformat()
+        for order in snapshot.orders:
+            if order.open_quantity or order.open_hold_cents or not order.closed_quantity:
+                continue
+            if order.closed_quantity != order.filled_quantity:
+                raise PaperOperationBlocked("Closed quantity does not reconcile")
+            fees = order.entry_fees_cents + order.exit_fees_cents
+            gross, net = order.realized_gross_pnl_cents, order.realized_net_pnl_cents
+            if gross - fees != net:
+                raise PaperOperationBlocked("Closed order fees do not reconcile")
+            identity = _digest([scope, snapshot.ledger_scope_sha256, order.order_id])
+            content = {"scope": scope, "contract_sha256": order.contract_sha256,
+                       "closed_quantity": order.closed_quantity, "gross_paise": gross,
+                       "fees_paise": fees, "net_paise": net, "net_loss": net < 0,
+                       "fees_turned_gain_into_loss": gross > 0 and net < 0,
+                       "order_evidence_sha256": _digest(asdict(order)),
+                       "simulated": True, "strategy_promotion_authorized": False}
+            records.append(LearningRecord(identity, scope, json.dumps(content, sort_keys=True),
+                                          _digest(content), timestamp, 0.0,
+                                          "Signed local simulation; realized fees and cash reconciled.",
+                                          ("INDIAN_FO", "synthetic", "closed-order", "no-promotion")))
+        if len(records) != review.closed_position_count:
+            raise PaperOperationBlocked("Closed order inventory does not reconcile")
+        return {"eligible": len(records), "added": store.add_learnings_once(records),
+                "learning_ids": [r.learning_id for r in records],
+                "source_journal_revision": review.journal_revision,
+                "source_journal_sha256": review.journal_sha256}

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The bundled scripts are the same entry points used from a source checkout.
 sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "scripts")]
 
-from scripts import research_fo_contract_minutes
+from scripts import research_fo_contract_minutes, run_fo_agent_study
 from scripts import prepare_fo_intake, run_fo_local_intake, verify_fo_cash_sequence
 from scripts import verify_fo_replay_batch, verify_prepared_fo_replay, compare_fo_reference, compare_prepared_fo_reference, compare_fo_reference_batch, inspect_fo_forward_progress
 from scripts import screen_fo_vendor_sample, screen_fo_vendor_rows, audit_fo_session_pair, inspect_fo_historical_coverage, review_fo_weakness_hypotheses, inspect_fo_research_memory
@@ -61,6 +61,7 @@ def demo(argv):
 
 
 COMMANDS = {
+    "agent-study": (run_fo_agent_study.main, "fit and review the historical market analyst in private SQLite"),
     "contract-minutes": (research_fo_contract_minutes.main, "evaluate historical contract minute observations"),
     "demo": (demo, "run the bundled fabricated NIFTY trade"),
     "screen-header": (screen_fo_vendor_sample.main, "screen private vendor header coverage"),

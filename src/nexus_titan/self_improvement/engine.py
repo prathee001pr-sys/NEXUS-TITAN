@@ -175,21 +175,48 @@ class LearningStore:
         """Atomically checkpoint a small research batch. Reject rewritten evidence."""
         if len(records) > 1000:
             raise ValueError("Observation batch exceeds budget")
-        added = 0
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            for record in records:
-                previous = db.execute("SELECT * FROM learnings WHERE learning_id=?",
-                                      (record.learning_id,)).fetchone()
-                if previous is None:
-                    self._insert_learning(db, record)
-                    added += 1
-                elif (previous["topic"], previous["content"], previous["source"],
-                      previous["confidence"], previous["evidence"], json.loads(previous["tags_json"])) != (
-                        record.topic, record.content, record.source, record.confidence,
-                        record.evidence, list(record.tags)):
-                    raise ValueError("Research identity already contains different evidence")
+            return self._checkpoint_records(db, records)
+
+    def _checkpoint_records(self, db, records):
+        added = 0
+        for record in records:
+            previous = db.execute("SELECT * FROM learnings WHERE learning_id=?",
+                                  (record.learning_id,)).fetchone()
+            if previous is None:
+                self._insert_learning(db, record)
+                added += 1
+            elif (previous["topic"], previous["content"], previous["source"],
+                  previous["confidence"], previous["evidence"], json.loads(previous["tags_json"])) != (
+                    record.topic, record.content, record.source, record.confidence,
+                    record.evidence, list(record.tags)):
+                raise ValueError("Research identity already contains different evidence")
         return added
+
+    def record_cohort_use(self, record: LearningRecord, cohort_sha256: str):
+        """Commit one research receipt and its repeat-use count together."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            added = self._checkpoint_records(db, [record])
+            db.execute("""CREATE TABLE IF NOT EXISTS research_cohort_use(
+                cohort_sha256 TEXT NOT NULL, learning_id TEXT NOT NULL REFERENCES learnings(learning_id),
+                runs INTEGER NOT NULL CHECK(runs > 0), PRIMARY KEY(cohort_sha256, learning_id))""")
+            prior = db.execute("SELECT COALESCE(SUM(runs),0), COUNT(*) FROM research_cohort_use "
+                               "WHERE cohort_sha256=?", (cohort_sha256,)).fetchone()
+            db.execute("INSERT INTO research_cohort_use VALUES(?,?,1) "
+                       "ON CONFLICT(cohort_sha256,learning_id) DO UPDATE SET runs=runs+1",
+                       (cohort_sha256, record.learning_id))
+            return added, prior[0], prior[1]
+
+    def get_learning(self, learning_id: str) -> LearningRecord | None:
+        """Retrieve one exact observation without a relevance or recency cutoff."""
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (learning_id,)).fetchone()
+        if row is None:
+            return None
+        return LearningRecord(row["learning_id"], row["topic"], row["content"], row["source"],
+                              row["learned_at"], row["confidence"], row["evidence"], tuple(json.loads(row["tags_json"])))
 
     def list_learnings(self, topic: str | None = None, limit: int = 100) -> list[LearningRecord]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:

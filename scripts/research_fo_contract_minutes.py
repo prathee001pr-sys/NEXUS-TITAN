@@ -92,6 +92,7 @@ def main(argv=None):
                    help="rerun nonoverlapping option windows with one carried model cash account")
     p.add_argument("--volume-stress", action="store_true",
                    help="hypothetical entry cap at 1% and 5% of previous completed raw bar volume")
+    p.add_argument("--excursions", action="store_true", help="report lower-bound long-option model MAE/MFE")
     args = p.parse_args(argv)
     try:
         if args.daily_dir and (args.csv_sha256 or args.profile == "nse-trades"):
@@ -102,7 +103,7 @@ def main(argv=None):
             fetch_sample(args.input, args.profile)
         report = evaluate(args.input, args.profile, csv_sha256=args.csv_sha256,
                           spread_stress=args.spread_stress, serial_capital=args.serial_capital,
-                          volume_stress=args.volume_stress)
+                          volume_stress=args.volume_stress, excursion_review=args.excursions)
         if args.daily_dir:
             if args.fetch:
                 for name, pin in DAILY_PINS.items():

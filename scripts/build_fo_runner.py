@@ -13,11 +13,12 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
-    "scripts": ("fo_runner", "research_fo_contract_minutes", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
+    "scripts": ("fo_runner", "run_fo_agent_study", "research_fo_contract_minutes", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
                 "screen_fo_vendor_rows", "compare_fo_reference", "compare_prepared_fo_reference", "compare_fo_reference_batch", "inspect_fo_forward_progress", "inspect_fo_historical_coverage", "review_fo_weakness_hypotheses", "inspect_fo_research_memory",
                 "run_fo_local_intake", "run_stage26_fo_bundle_preflight", "run_stage44_historical_fo_catalog",
                 "verify_prepared_fo_replay", "verify_fo_replay_batch", "verify_fo_cash_sequence"),
     "src/nexus_titan": ("__init__",),
+    "src/nexus_titan/ai_agents": ("__init__", "agent_system"),
     "src/nexus_titan/cost": ("__init__", "charges"),
     "src/nexus_titan/data": ("__init__", "bounded_source", "fo_pilot", "canonical", "fo_manifest", "fo_prepare_intake",
                             "fo_session_pair_audit", "fo_vendor_row_screen", "fo_vendor_sample_screen",
@@ -26,7 +27,7 @@ MODULES = {
                             "stage59_futures_history", "stage71_fo_asof_alignment",
                             "stage201_fo_catalog_inventory", "stage202_fo_contract_master_review"),
     "src/nexus_titan/derivatives": ("__init__", "chain_and_settlement", "chain_integrity", "options_engine"),
-    "src/nexus_titan/research": ("__init__", "fo_quote_replay", "fo_regime_review", "fo_pilot", "backtest", "stage60_purged_oos", "stage61_evidence_scorecard"),
+    "src/nexus_titan/research": ("__init__", "fo_quote_replay", "indicators", "fo_agent_study", "fo_regime_review", "fo_pilot", "backtest", "stage60_purged_oos", "stage61_evidence_scorecard"),
     "src/nexus_titan/self_improvement": ("engine",),
     "src/nexus_titan/risk": ("__init__", "authoritative_risk", "portfolio_risk"),
     "src/nexus_titan/simulation": ("__init__", "options_order_reconciliation", "options_research_execution",
@@ -140,6 +141,16 @@ def write_notebook(app: Path, output: Path):
             "        (base/(profile+'-research.json')).write_text(run.stdout)\n",
         ]},
     ])
+    cells.append({"id": "agent-study", "cell_type": "code", "execution_count": None, "outputs": [],
+                  "metadata": {}, "source": [
+                      "# Use privately mounted, pinned January option files after the historical cell.\n",
+                      "RUN_AGENT_STUDY = False\n",
+                      "if RUN_AGENT_STUDY:\n",
+                      "    for market in ('NIFTY', 'BANKNIFTY'):\n",
+                      "        for phase in ('fit', 'validate', 'audit'):\n",
+                      "            args = [sys.executable, '-I', str(runner), 'agent-study', '--profile', market, '--phase', phase, '--input', str(data_dir/(market+'.parquet')), '--memory', str(base/'titan-private-research.sqlite')]\n",
+                      "            report = json.loads(subprocess.check_output(args, text=True, timeout=240))\n",
+                      "            print(market, phase, report.get('disposition', ''), report.get('comparison', report.get('fit')), 'prior runs', report['prior_scored_runs_in_this_store'])\n"]})
     notebook = {"nbformat": 4, "nbformat_minor": 5, "metadata": {
         "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
         "language_info": {"name": "python"},

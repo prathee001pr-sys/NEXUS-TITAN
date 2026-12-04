@@ -16,7 +16,7 @@ def _base(status):
         "schema":"titan.dashboard.selected-fo.v1",
         "status":status,"market":"INDIAN_FO","currency":"INR",
         "source":"SELECTED_SYNTHETIC_SQLITE_ONLY",
-        "journal_revision":None,"account":None,"risk":None,
+        "journal_revision":None,"account":None,"risk":None,"closed_order_diagnostics":None,
         "combined_legacy_account_cash_cents":None,
         "global_capital_authority_verified":False,
         "global_risk_veto_verified":False,
@@ -73,6 +73,13 @@ class SelectedFOReadModel:
                 "closed_positions":review.closed_position_count,
                 "synthetic_equity_cents":review.synthetic_equity_cents,
                 "unrealized_net_pnl_cents":review.unrealized_net_pnl_cents,
+            }
+            closed = [o for o in s.orders if o.filled_quantity and not o.open_quantity and not o.open_hold_cents]
+            result["closed_order_diagnostics"] = {
+                "closed_orders": len(closed),
+                "net_losses": sum(o.realized_net_pnl_cents < 0 for o in closed),
+                "fees_turned_gain_into_loss": sum(o.realized_gross_pnl_cents > 0 > o.realized_net_pnl_cents
+                                                  for o in closed),
             }
             result["risk"]={"kill_switch_active":s.kill_switch_active,
                             "risk_revision":s.risk_revision,

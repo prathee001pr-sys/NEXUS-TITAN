@@ -1,0 +1,132 @@
+"""Synthetic operator evidence for the research workflow. No market data in CI."""
+import csv
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from nexus_titan.ai_agents import MarketAnalystAgent
+from nexus_titan.data.fo_pilot import COLUMNS, JAN_DAYS
+from nexus_titan.research.fo_agent_study import _fit, _score, run_study
+from nexus_titan.research.fo_pilot import _trade_excursion
+from nexus_titan.self_improvement.engine import LearningStore, TitanEvolveEngine
+from nexus_titan.self_improvement.agents import EvolutionAgentCoordinator, SpecialistAgent
+
+HERE = Path(__file__).parent
+bar = runpy.run_path(str(HERE/"test_fo_contract_minutes.py"))["bar"]
+
+
+def tape(path, *, reverse=False, gap=False):
+    rows = [bar(i, side=side, day=day, close=110+i if side == "CE" else 210-i)
+            for day in JAN_DAYS for side in ("CE", "PE") for i in range(65)
+            if not (gap and i == 40)]
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, COLUMNS)
+        writer.writeheader()
+        writer.writerows(reversed(rows) if reverse else rows)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_study_restart_freezes_fit_and_counts_alias_reuse(tmp_path):
+    path, db = tmp_path/"source.csv", tmp_path/"memory.sqlite"
+    pin = tape(path)
+    def invoke(phase):
+        return run_study(path, "NIFTY", db, phase, csv_sha256=pin)
+    with pytest.raises(ValueError, match="prerequisite"):
+        invoke("validate")
+    fit, review, audit = (invoke(phase) for phase in ("fit", "validate", "audit"))
+    assert fit["dates"][-1] < review["dates"][0] <= review["dates"][-1] < audit["dates"][0]
+    assert audit["retrieved_and_revalidated"] == [fit["record_id"], review["record_id"]]
+    assert audit["comparison"]["baseline_hits"] == audit["comparison"]["baseline_calls"] == 180
+    assert audit["comparison"]["fitted_brier_matched"] < audit["comparison"]["rule_brier_matched"]
+    assert not audit["strategy_promotion_authorized"]
+    replay = invoke("audit")
+    assert replay["added"] == 0 and replay["prior_scored_runs_in_this_store"] == 1
+    pin = tape(path, reverse=True)
+    alias = invoke("fit")
+    assert alias["source_sha256"] != fit["source_sha256"] and alias["cohort_sha256"] == fit["cohort_sha256"]
+    assert alias["prior_distinct_registrations_in_this_store"] == 1
+
+
+def test_changed_lesson_cannot_score_later_cohort(tmp_path):
+    path, db = tmp_path/"a.csv", tmp_path/"m.sqlite"
+    pin = tape(path)
+    fit = run_study(path, "NIFTY", db, "fit", csv_sha256=pin)
+    from contextlib import closing
+    with closing(sqlite3.connect(db)) as c, c:
+        c.execute("UPDATE learnings SET content='{}' WHERE learning_id=?", (fit["record_id"],))
+    with pytest.raises(ValueError, match="changed"):
+        run_study(path, "NIFTY", db, "validate", csv_sha256=pin)
+    assert len(LearningStore(db).list_learnings()) == 1
+
+
+def test_gap_restarts_lookback_and_no_overnight_label(tmp_path):
+    p = tmp_path/"gaps.csv"
+    fit = run_study(p, "NIFTY", tmp_path/"m.sqlite", "fit", csv_sha256=tape(p, gap=True))
+    assert all(row["labels"] == 24 for row in fit["sessions"].values())
+
+
+def test_candidate_rejection_and_unseen_calibration_bucket():
+    discovery = {"weak": {"n": 100, "hits": 30}, "strong": {"n": 100, "hits": 65}}
+    fit = _fit(discovery)
+    assert fit["abstain_regime"] == "weak"
+    counts = {k: {"n": n, "hits": w, "rule_squared_error": 0}
+              for k, n, w in [("weak", 50, 45), ("strong", 55, 22), ("unseen", 12, 6)]}
+    review = _score(counts, fit)
+    assert review["candidate_result"] == "REJECT"
+    assert review["unsupported_calibration_calls"] == 12 and review["retained_calls"] == 67
+
+
+@pytest.mark.parametrize("invalid", [{"low": 0}, {"high": float("nan")}, {"close": False}, {"volume": -1}])
+def test_analyst_abstains_on_flat_or_corrupt_bars(invalid):
+    flat = [{"open": 100, "low": 99, "high": 101, "close": 100, "volume": 1} for _ in range(20)]
+    assert MarketAnalystAgent().analyze(flat).decision == "HOLD"
+    flat[-1].update(invalid)
+    assert MarketAnalystAgent().analyze(flat).decision == "HOLD"
+
+
+def test_single_role_and_conflict_trace():
+    from nexus_titan.intelligence.consensus import ConsensusEngine, Decision
+    fixture = runpy.run_path(str(HERE/"test_signal_consensus.py"))
+    buy, sell = fixture["proposal"]("A", "BUY"), fixture["proposal"]("B", "SELL")
+    engine, state = ConsensusEngine(), fixture["state"]()
+    assert engine.evaluate(state, [buy]).decision == Decision.WAIT_FOR_CONFIRMATION
+    conflict = engine.evaluate(state, [buy, sell])
+    assert conflict.supporting_roles == ("A",) and conflict.opposing_roles == ("B",)
+    assert conflict.action is None
+
+
+def test_failed_review_cannot_promote_or_log_exception_payload(tmp_path):
+    engine = TitanEvolveEngine(LearningStore(tmp_path/"memory.sqlite"))
+    proposal = engine.propose_improvement("a", "b", "c", "d")
+    engine.record_experiment(proposal.proposal_id, 1, 2, "score", 40, True, True)
+    class Broken(SpecialistAgent):
+        agent_id = "RESEARCH_PROBE"
+        def run(self, context):
+            raise RuntimeError("private-example-text")
+    c = EvolutionAgentCoordinator(engine, llm_enabled=False)
+    c.agents = (Broken(), *c.agents)
+    src = tmp_path/"src"
+    src.mkdir()
+    (src/"fixture.py").write_text("x = 1\n")
+    outcomes = c.run_cycle({"test_summary": {"passed": True}, "human_approved": True,
+                            "promote_skill": {"proposal_id": proposal.proposal_id, "name": "x",
+                            "description": "x", "instructions": "x", "approved_by": "operator"}}, tmp_path)
+    assert outcomes[0].status == "ERROR" and outcomes[-1].status == "BLOCKED"
+    assert not engine.list_active_skills()
+    with engine.store._connect() as db:
+        assert all("private-example-text" not in row[0] for row in db.execute("SELECT details_json FROM audit_log"))
+
+
+def test_excursions_exclude_path_after_intrabar_exit():
+    bars = [SimpleNamespace(low=Decimal(98), high=Decimal(104)),
+            SimpleNamespace(low=Decimal(20), high=Decimal(150))]
+    trade = dict(side="LONG", entry_index=0, exit_index=1, entry_price=100, exit_price=95, exit_reason="STOP_LOSS")
+    e = _trade_excursion(bars, trade)
+    assert (e["mae_bps"], e["mfe_bps"], e["full_bars"]) == (500, 400, 1)
+    assert _trade_excursion(bars, trade | {"exit_reason": "FINAL_CLOSE"})["mfe_bps"] == 5000

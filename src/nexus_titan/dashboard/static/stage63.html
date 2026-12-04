@@ -31,7 +31,7 @@
         <div>
           <div class="eyebrow">NEXUS TITAN / GOVERNANCE / STAGE 63</div>
           <h1>Operator audit overview</h1>
-          <p class="lead">Two independent, untrusted local exports · no live monitoring</p>
+          <p class="lead">Local research and governance reports</p>
         </div>
         <div class="top-right">
           <span class="pill muted">RELEASE NO-GO</span>
@@ -46,7 +46,7 @@
              A file loaded here is not an authenticated GitHub or NSE source. No server, refresh,
              credential, market data, order, approval or strategy promotion is available.</p>
         </div>
-        <button type="button" class="quiet" id="clearAll">Clear both reports</button>
+        <button type="button" class="quiet" id="clearAll">Clear all reports</button>
       </section>
       <div class="warning-copy operator-warning">
         PRODUCTION AND LIVE TRADING BLOCKED · A green-looking local structural check cannot
@@ -152,6 +152,23 @@
           </article>
         </div>
         <p class="fine">Stage61's synthetic execution fee reserve is separate from future-direction predictions. It cannot be converted to net ₹ profit.</p>
+      </section>
+      <section class="operator-evidence card" aria-labelledby="agentHeading">
+        <h2 id="agentHeading">Market Analyst calibration</h2>
+        <div class="upload-row mini-upload">
+          <div><p>Open a private agent-study audit receipt. These dates were previously inspected. A lower Brier score means probability estimates were closer to observed outcomes.</p></div>
+          <div class="actions">
+            <label for="agentFile" class="file-label">Choose audit JSON</label>
+            <input type="file" id="agentFile" accept=".json,application/json" aria-label="Select a Market Analyst audit receipt">
+            <button type="button" id="clearAgent" class="quiet">Clear</button>
+          </div>
+        </div>
+        <div id="agentError" class="error" role="alert" hidden></div>
+        <div class="data-line"><span>Market</span><strong id="agentMarket">—</strong></div>
+        <div class="data-line"><span>Scored predictions</span><strong id="agentCount">—</strong></div>
+        <div class="data-line"><span>Brier score, rule / fitted</span><strong id="agentScores">—</strong></div>
+        <div class="data-line"><span>Abstention review</span><strong id="agentVerdict">—</strong></div>
+        <div class="data-line"><span>Earlier scores of this cohort in the same store</span><strong id="agentUses">—</strong></div>
       </section>
       <section class="bottom-grid" aria-label="Local audit findings">
         <article class="card">

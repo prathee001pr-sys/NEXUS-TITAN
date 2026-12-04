@@ -18,6 +18,14 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 # Pin each scenario, including its pytest parameter ID, in the offline receipt.
 GROUPS = (
+    ("tests/test_fo_governed_agent_study.py", "test_study_restart_freezes_fit_and_counts_alias_reuse", ()),
+    ("tests/test_fo_governed_agent_study.py", "test_changed_lesson_cannot_score_later_cohort", ()),
+    ("tests/test_fo_governed_agent_study.py", "test_gap_restarts_lookback_and_no_overnight_label", ()),
+    ("tests/test_fo_governed_agent_study.py", "test_candidate_rejection_and_unseen_calibration_bucket", ()),
+    ("tests/test_fo_governed_agent_study.py", "test_single_role_and_conflict_trace", ()),
+    ("tests/test_fo_governed_agent_study.py", "test_failed_review_cannot_promote_or_log_exception_payload", ()),
+    ("tests/test_fo_governed_agent_study.py", "test_excursions_exclude_path_after_intrabar_exit", ()),
+    ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_closed_order_evolve_lesson_survives_reopen", ()),
     ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_closed_trade_complete_pipeline_partial_fills_charges_dashboard_and_restart",
      ("CE-NIFTY", "CE-BANKNIFTY", "PE-NIFTY", "PE-BANKNIFTY")),
     ("tests/test_stage95_fo_closed_trade_pipeline.py", "test_denied_permission_never_reserves_capital",

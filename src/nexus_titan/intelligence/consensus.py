@@ -81,13 +81,16 @@ class ConsensusEngine:
         if len(directions) > 1:
             return ConsensusResult(
                 Decision.WAIT_FOR_CONFIRMATION, None,
-                tuple(x.specialist_id for x in items if x.action in directions),
-                tuple(x.specialist_id for x in items if x.action == "HOLD"),
-                ("Specialist directions conflict; require more evidence.",),
+                tuple(x.specialist_id for x in items if x.action == "BUY"),
+                tuple(x.specialist_id for x in items if x.action == "SELL"),
+                ("BUY and SELL specialists disagree; require more evidence.",),
             )
         action = next(iter(directions))
         supporters = tuple(x.specialist_id for x in items if x.action == action)
         holders = tuple(x.specialist_id for x in items if x.action == "HOLD")
+        if len(supporters) < 2:
+            return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, supporters, holders,
+                                   ("Two distinct directional evidence sources are required.",))
         if holders:
             return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, supporters, holders,
                                    ("One or more specialists withheld confirmation.",))

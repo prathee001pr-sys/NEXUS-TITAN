@@ -470,6 +470,13 @@ class ValidationPromotionAgent(SpecialistAgent):
         required = ("proposal_id", "name", "description", "instructions", "approved_by")
         if any(not draft.get(key) for key in required) or context.get("human_approved") is not True:
             return self.outcome("BLOCKED", "Promotion requires explicit human_approved=true and a named approver.")
+        reviews = context.shared.get("agent_outcomes", [])
+        statuses = {item["agent_id"]: item["status"] for item in reviews}
+        if (statuses.get("QUALITY_ASSURANCE") != "PASS"
+                or statuses.get("ADVERSARIAL_RED_TEAM") != "CLEAR_WITHIN_CHECKED_SCOPE"
+                or any(status in {"ERROR", "PROVIDER_ERROR", "BLOCKED", "PROMOTION_BLOCKED"}
+                       for status in statuses.values())):
+            return self.outcome("BLOCKED", "Current specialist reviews failed or are incomplete.")
         skill = context.engine.approve_and_promote_skill(
             proposal_id=str(draft["proposal_id"]), name=str(draft["name"]),
             description=str(draft["description"]), instructions=str(draft["instructions"]),
@@ -515,7 +522,7 @@ class EvolutionAgentCoordinator:
                                        raw.artifacts, round((time.perf_counter() - started) * 1000, 3))
             except Exception as exc:
                 outcome = AgentOutcome(agent.agent_id, "ERROR",
-                    f"Agent failed safely: {type(exc).__name__}: {exc}",
+                    f"Agent failed safely: {type(exc).__name__}",
                     duration_ms=round((time.perf_counter() - started) * 1000, 3))
             outcomes.append(outcome)
             context.shared.setdefault("agent_outcomes", []).append(outcome.to_dict())

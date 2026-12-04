@@ -31,7 +31,7 @@ SPREAD_STRESS_BPS = (10, 50)
 VOLUME_STRESS_BPS = (100, 500)
 
 
-def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50000, entry_volume_cap_bps=None):
+def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50000, entry_volume_cap_bps=None, excursions=None):
     # Each fold is a fully funded long-premium model; default is isolated cash.
     # First four bars provide MA context; first decision is on the fifth close.
     historical = day in JAN_DAYS
@@ -98,10 +98,28 @@ def _option_fold(contract, day, rows, fast, *, spread_bps=0, starting_capital=50
         exposure_pct=result.average_exposure_percent,
         trade_net=[t["pnl"] for t in result.trade_log],
     )
+    if excursions is not None:
+        for trade in result.trade_log:
+            excursions.append(_trade_excursion(rows, trade))
     if entry_volume_cap_bps is not None:
         report["volume_cap_rejections"] = result.rejected_for_volume_cap_count
         report["volume_cap_reductions"] = result.reduced_for_volume_cap_count
     return report
+
+
+def _trade_excursion(rows, trade):
+    """Long premium excursions from fully held bars and modeled endpoints only."""
+    start, end = trade["entry_index"], trade["exit_index"]
+    if trade["side"] != "LONG" or not 0 <= start <= end < len(rows):
+        raise ValueError("Invalid long-option trade interval")
+    entry, exit_price = (Decimal(str(trade[k])) for k in ("entry_price", "exit_price"))
+    # Next-open and stop exits cannot use subsequent extremes from the exit bar.
+    final_close = trade["exit_reason"] == "FINAL_CLOSE"
+    held = rows[start:end + int(final_close)]
+    low = min([entry, exit_price] + [bar.low for bar in held])
+    high = max([entry, exit_price] + [bar.high for bar in held])
+    return {"mae_bps": float((entry-low)*10000/entry), "mfe_bps": float((high-entry)*10000/entry),
+            "full_bars": len(held), "exit_bar_included": final_close}
 
 
 def _model_summary(folds):
@@ -169,7 +187,7 @@ def _robustness(sessions):
     return output
 
 
-def _session(contract, day, observed, *, stress_folds=None, serial_windows=None, volume_folds=None):
+def _session(contract, day, observed, *, stress_folds=None, serial_windows=None, volume_folds=None, excursions=None):
     series = sorted(observed, key=lambda item: item[0].timestamp)
     regimes = {k: dict.fromkeys(FIELDS, 0) for k in REGIME_NAMES}
     model_folds = []
@@ -197,7 +215,7 @@ def _session(contract, day, observed, *, stress_folds=None, serial_windows=None,
                 window = rows[first - 4 : last + 1]
                 if serial_windows is not None:
                     serial_windows.append((contract, day, window))
-                baseline = _option_fold(contract, day, window, fast=3)
+                baseline = _option_fold(contract, day, window, fast=3, excursions=excursions)
                 sensitivity = _option_fold(contract, day, window, fast=2)
                 baseline["fast_2_net_same_window_inr"] = sensitivity["net"]
                 model_folds.append(baseline)
@@ -325,8 +343,8 @@ def _serial_capital(windows):
     }
 
 
-def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capital=False, volume_stress=False):
-    if any(type(flag) is not bool for flag in (spread_stress, serial_capital, volume_stress)):
+def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capital=False, volume_stress=False, excursion_review=False):
+    if any(type(flag) is not bool for flag in (spread_stress, serial_capital, volume_stress, excursion_review)):
         raise ValueError("optional research diagnostics require explicit booleans")
     contracts, bars, stats, pin = read_pilot(path, profile, csv_sha256=csv_sha256)
     days = (NSE_DAY,) if profile == "nse-trades" else JAN_DAYS
@@ -337,10 +355,11 @@ def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capi
               for market in sorted({c.market for c in contracts})} if spread_stress else None
     volume = {market: {bps: [] for bps in VOLUME_STRESS_BPS}
               for market in sorted({c.market for c in contracts})} if volume_stress else None
+    excursions = defaultdict(list) if excursion_review else None
     windows = [] if serial_capital else None
     with localcontext(Context(prec=40)):
         sessions = [_session(c, d, grouped[c, d], stress_folds=stress[c.market] if stress is not None else None,
-                             serial_windows=windows, volume_folds=volume[c.market] if volume is not None else None)
+                             serial_windows=windows, excursions=excursions[c.market] if excursion_review else None, volume_folds=volume[c.market] if volume is not None else None)
                     for c in contracts for d in days]
         serial = _serial_capital(windows) if windows is not None else None
     markets = {}
@@ -446,6 +465,15 @@ def evaluate(path, profile, *, csv_sha256=None, spread_stress=False, serial_capi
             "strategy_promotion_authorized": False, "live_trading_authorized": False,
             "broker_orders_transmitted": 0,
         }
+    if excursions is not None:
+        report["excursion_review"] = {
+            "scope": "LONG_OPTION_MODEL_COMPLETED_BARS_AND_MODELED_ENDPOINTS",
+            "unknown_intrabar_path": True, "observed_fills": False,
+            "by_market": {market: {
+                "closed_trades": len(trades), "with_full_bars": sum(t["full_bars"] > 0 for t in trades),
+                "mean_mae_lower_bound_bps": sum(t["mae_bps"] for t in trades)/len(trades) if trades else None,
+                "mean_mfe_lower_bound_bps": sum(t["mfe_bps"] for t in trades)/len(trades) if trades else None,
+            } for market, trades in excursions.items()}}
     if serial is not None:
         report["serial_capital"] = serial
     return report
