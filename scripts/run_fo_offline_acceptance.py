@@ -215,6 +215,10 @@ GROUPS = (
     ("tests/test_fo_contract_minutes.py", "test_quantity_diagnostics_zero_and_missing_regular_labels_are_not_proof", ()),
     ("tests/test_fo_contract_minutes.py", "test_spread_stress_replays_same_windows_without_mutating_baseline", ()),
     ("tests/test_fo_contract_minutes.py", "test_spread_stress_preserves_risk_denial", ()),
+    ("tests/test_fo_contract_minutes.py", "test_serial_capital_carries_cash_and_skips_overlapping_contracts", ()),
+    ("tests/test_fo_contract_minutes.py", "test_serial_capital_window_boundary_loss_limits", ()),
+    ("tests/test_fo_contract_minutes.py", "test_serial_capital_uses_existing_risk_veto", ()),
+    ("tests/test_fo_contract_minutes.py", "test_serial_capital_empty_window_is_not_trading_evidence", ()),
 )
 EXPECTED_IDENTITIES = frozenset(
     (".".join(Path(path).with_suffix("").parts), f"{name}[{param}]" if param else name)

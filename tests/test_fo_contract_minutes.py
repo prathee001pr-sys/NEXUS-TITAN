@@ -304,3 +304,76 @@ def test_spread_stress_preserves_risk_denial(tmp_path, monkeypatch):
         assert row["risk_rejections"] > 0
         assert row["net_after_modeled_fees_inr"] == 0
     assert report["broker_orders_transmitted"] == 0
+
+
+def test_serial_capital_carries_cash_and_skips_overlapping_contracts(tmp_path):
+    path = tmp_path / "s.csv"
+    rows = [bar(i, side=side, day=day) for side in ("CE", "PE")
+            for day in JAN_DAYS[:2] for i in range(42)]
+    baseline = evaluate_csv(path, rows)
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    report = evaluate(path, "NIFTY", csv_sha256=pin, serial_capital=True)
+    serial = report["serial_capital"]
+    assert {k: v for k, v in report.items() if k != "serial_capital"} == baseline
+    assert serial["candidate_windows"] == baseline["markets"]["NIFTY"]["option_bar_model"]["isolated_fold_accounts"]
+    assert serial["skipped_windows"]["overlap"] > 0
+    assert serial["evaluated_windows"] > 1
+    records = serial["records"]
+    assert records[0]["starting_cash_paise"] == 5_000_000
+    for a, b in zip(records, records[1:]):
+        assert a["ending_cash_paise"] == b["starting_cash_paise"]
+        assert a["last_window_label"] < b["first_decision_label"]
+    assert sum(r["net_paise"] for r in records) == serial["ending_cash_paise"] - 5_000_000
+    assert serial["continuous_portfolio_risk_verified"] is False
+    assert serial["broker_orders_transmitted"] == 0
+    store = LearningStore(tmp_path / "m.db")
+    assert persist_study(baseline, store) == 5
+    assert persist_study(report, store) == 0
+
+
+def test_serial_capital_window_boundary_loss_limits(monkeypatch):
+    from types import SimpleNamespace
+    from nexus_titan.research import fo_pilot
+    contract = contracts("NIFTY")[0]
+    windows = []
+    for day in JAN_DAYS[:3]:
+        for start in (0, 20):
+            stamps = [SimpleNamespace(timestamp=datetime.combine(day, datetime.min.time(), IST)
+                      .replace(hour=9, minute=15) + timedelta(minutes=start+i)) for i in range(12)]
+            windows.append((contract, day, stamps))
+    called = []
+    def fake(c, day, window, fast, *, starting_capital):
+        called.append(starting_capital)
+        return {"net": -3000, "closed_trades": 1, "risk_rejections": 0, "fees": 20}
+    monkeypatch.setattr(fo_pilot, "_option_fold", fake)
+    report = fo_pilot._serial_capital(windows)
+    assert called == [50000, 47000]
+    assert report["ending_cash_paise"] == 4_400_000
+    assert report["skipped_windows"]["daily_cash_loss"] == 1
+    assert report["skipped_windows"]["peak_cash_loss"] == 3
+    assert report["max_window_close_drawdown_bps_floor"] == 1200
+
+
+def test_serial_capital_uses_existing_risk_veto(tmp_path, monkeypatch):
+    from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
+    from nexus_titan.risk.portfolio_risk import PreTradeRiskResult
+    path = tmp_path / "s.csv"
+    evaluate_csv(path, [bar(i) for i in range(42)])
+    monkeypatch.setattr(AuthoritativeRiskEngine, "size_and_validate",
+                        lambda *a, **k: PreTradeRiskResult(False, 0, 0, 0, 0, "test veto"))
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    serial = evaluate(path, "NIFTY", csv_sha256=pin, serial_capital=True)["serial_capital"]
+    assert serial["evaluated_windows"] > 0 and serial["closed_trades"] == 0
+    assert sum(r["risk_rejections"] for r in serial["records"]) > 0
+    assert serial["starting_cash_paise"] == serial["ending_cash_paise"]
+    assert serial["live_trading_authorized"] is False
+
+
+def test_serial_capital_empty_window_is_not_trading_evidence(tmp_path):
+    path = tmp_path / "s.csv"
+    evaluate_csv(path, [bar(0)])
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    report = evaluate(path, "NIFTY", csv_sha256=pin, serial_capital=True)
+    assert report["status"] == "INSUFFICIENT_COVERAGE"
+    assert report["serial_capital"]["evaluated_windows"] == 0
+    assert report["serial_capital"]["actual_fills_verified"] is False
