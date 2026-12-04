@@ -349,3 +349,124 @@ class Stage73FOExperienceMemory:
             journal_head_sha256=self.journal_head_sha256,
             review_sha256=audit, blockers=tuple(blockers),
         )
+
+
+    def review_drift(
+        self, *, model_id: str, underlying: str, reference_start: datetime,
+        reference_end: datetime, recent_start: datetime, as_of: datetime,
+        min_samples: int = 30, store=None,
+    ) -> dict:
+        """Monitor a frozen model on resolved, non-overlapping forecast windows.
+
+        Thresholds are descriptive research triggers, not significance tests.
+        Unresolved observations count against coverage. Historical as-of reviews
+        exclude later labels; model training cutoff and horizon must be constant.
+        Optional SQLite checkpoint is evidence only and never updates weights.
+        """
+        from collections import Counter
+        from nexus_titan.self_improvement.engine import LearningRecord
+
+        if not self.verify_local_integrity():
+            raise Stage73Blocked("Local research journal integrity failed")
+        model = _id(model_id, "model_id")
+        if underlying not in ("NIFTY", "BANKNIFTY"):
+            raise Stage73Blocked("Unsupported F&O underlying")
+        start, end, recent, now = (
+            _aware(v, name) for v, name in (
+                (reference_start, "Reference start"), (reference_end, "Reference end"),
+                (recent_start, "Recent start"), (as_of, "As of"))
+        )
+        if not start < end <= recent < now or now-start > timedelta(days=366):
+            raise Stage73Blocked("Invalid chronological drift windows")
+        if type(min_samples) is not int or not 30 <= min_samples <= 10000:
+            raise Stage73Blocked("Invalid drift sample floor")
+        ist = timezone(timedelta(hours=5, minutes=30))
+        policy = {"min_samples": min_samples, "min_days": 3, "min_coverage": 0.9,
+                  "brier_increase": 0.05, "outcome_rate_shift": 0.15,
+                  "mean_probability_shift": 0.15, "regime_total_variation": 0.25}
+        signatures = set()
+        snapshot = {}
+
+        def window(left, right, key):
+            eligible = sorted((f for f in self._forecasts.values()
+                               if f.model_id == model and f.underlying == underlying
+                               and left <= f.predicted_at < right and f.horizon_at <= right),
+                              key=lambda f: (f.predicted_at, f.episode_id))
+            last_horizon = None
+            selected = []
+            rows = []
+            for f in eligible:
+                signatures.add((f.model_training_cutoff, f.horizon_at-f.predicted_at))
+                o = self._outcomes.get(f.episode_id)
+                if o is not None and o.resolved_at > right:
+                    o = None
+                take = last_horizon is None or f.predicted_at >= last_horizon
+                rows.append([_serialized(f), _serialized(o) if o is not None else None, take])
+                if take:
+                    selected.append((f, o))
+                    last_horizon = f.horizon_at
+            snapshot[key] = rows
+            resolved = [(f, o) for f, o in selected if o is not None]
+            n = len(resolved)
+            days = len({f.predicted_at.astimezone(ist).date() for f, _ in resolved})
+            coverage = n/len(selected) if selected else 0.0
+            regimes = Counter(f.regime for f, _ in resolved)
+            return {
+                "eligible": len(eligible), "overlap_excluded": len(eligible)-len(selected),
+                "selected": len(selected), "resolved": n, "unresolved": len(selected)-n,
+                "trading_dates": days, "coverage": coverage,
+                "brier": math.fsum((f.probability_up-float(o.up))**2 for f, o in resolved)/n if n else None,
+                "outcome_rate": sum(o.up for _, o in resolved)/n if n else None,
+                "mean_probability": math.fsum(f.probability_up for f, _ in resolved)/n if n else None,
+                "regime_distribution": {r: regimes[r]/n for r in _REGIMES} if n else {},
+                "adequate": n >= min_samples and days >= policy["min_days"] and coverage >= policy["min_coverage"],
+            }
+
+        reference = window(start, end, "reference")
+        current = window(recent, now, "recent")
+        if len(signatures) > 1:
+            raise Stage73Blocked("Drift requires a frozen training cutoff and forecast horizon")
+        changes = {}
+        triggers = []
+        if reference["adequate"] and current["adequate"]:
+            changes = {
+                "brier_increase": round(current["brier"]-reference["brier"], 10),
+                "outcome_rate_shift": round(abs(current["outcome_rate"]-reference["outcome_rate"]), 10),
+                "mean_probability_shift": round(abs(current["mean_probability"]-reference["mean_probability"]), 10),
+                "regime_total_variation": round(math.fsum(abs(current["regime_distribution"][r]-
+                    reference["regime_distribution"][r]) for r in _REGIMES)/2, 10),
+            }
+            triggers = [key for key, value in changes.items() if value >= policy[key]]
+        sufficient = reference["adequate"] and current["adequate"]
+        disposition = ("INSUFFICIENT_EVIDENCE" if not sufficient else
+                       "RECALIBRATION_RESEARCH_SUGGESTED" if "brier_increase" in triggers else
+                       "DISTRIBUTION_SHIFT_REVIEW" if triggers else "NO_THRESHOLD_TRIGGERED")
+        scope = {"model_id": model, "underlying": underlying, "reference_start": start.isoformat(),
+                 "reference_end": end.isoformat(), "recent_start": recent.isoformat(),
+                 "as_of": now.isoformat(), "policy": policy}
+        digest = _hash(json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        report = {
+            "schema": "titan.fo.adaptive-drift-review.v1", "scope": scope, "snapshot_sha256": digest,
+            "reference": reference, "recent": current, "changes": changes, "triggers": triggers,
+            "disposition": disposition,
+            "retraining_proposal": ({"kind": "FROZEN_MODEL_RECALIBRATION_RESEARCH",
+                "requires_new_untouched_validation": True, "automatic_training_authorized": False}
+                if disposition == "RECALIBRATION_RESEARCH_SUGGESTED" else None),
+            "independent_test_verified": False, "model_weights_updated": False,
+            "strategy_promotion_authorized": False, "paper_order_authorized": False,
+            "live_trading_authorized": False, "broker_orders_transmitted": 0,
+        }
+        encoded = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        identity = _hash(json.dumps([report["schema"], scope, digest], sort_keys=True, separators=(",", ":")))
+        if store is not None:
+            row = LearningRecord(identity, "fo-adaptive-drift-review", encoded, _hash(encoded),
+                                 datetime.now(timezone.utc).isoformat(), 0.0,
+                                 "Descriptive drift review; labels and timestamps not independently verified.",
+                                 ("research-only", underlying, model, disposition))
+            added = store.add_learnings_once([row])
+            stored = store.get_learning(identity)
+            if stored is None or stored.content != encoded or stored.source != row.source:
+                raise Stage73Blocked("Drift memory checkpoint integrity failed")
+        else:
+            added = None
+        return {**report, "review_id": identity, "review_sha256": _hash(encoded), "added": added}
