@@ -377,3 +377,63 @@ def test_serial_capital_empty_window_is_not_trading_evidence(tmp_path):
     assert report["status"] == "INSUFFICIENT_COVERAGE"
     assert report["serial_capital"]["evaluated_windows"] == 0
     assert report["serial_capital"]["actual_fills_verified"] is False
+
+
+def test_volume_stress_zero_volume_blocks_entries_without_memory_changes(tmp_path):
+    path = tmp_path / "s.csv"
+    baseline = evaluate_csv(path, [bar(i) | {"volume": 0} for i in range(42)])
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    report = evaluate(path, "NIFTY", csv_sha256=pin, volume_stress=True)
+    assert {k: v for k, v in report.items() if k != "volume_stress"} == baseline
+    stress = report["volume_stress"]
+    assert stress["displayed_depth_verified"] is False
+    assert stress["volume_units_verified"] is False
+    assert stress["partial_fills_verified"] is False
+    assert stress["exit_liquidity_constrained"] is False
+    for row in stress["by_market"]["NIFTY"].values():
+        assert row["closed_trades"] == 0
+        assert row["volume_cap_rejections"] > 0
+        assert row["net_after_modeled_fees_inr"] == 0
+    store = LearningStore(tmp_path / "m.db")
+    assert persist_study(baseline, store) == 2
+    assert persist_study(report, store) == 0
+
+
+def test_entry_volume_cap_uses_previous_completed_bar_and_whole_lots():
+    from nexus_titan.research.backtest import run_backtest
+    from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    bars = [{"open": 100, "high": 102, "low": 99, "close": 101, "volume": v}
+            for v in (2500, 100000, 100000)]
+    with patch.object(AuthoritativeRiskEngine, "size_and_validate",
+                      return_value=SimpleNamespace(approved=True, quantity=200)):
+        model = run_backtest(bars, instrument_type="OPTIONS", instrument_lot_size=50,
+                             sizing_mode="capital_risk", signal=lambda i, visible: 1,
+                             stop_loss_pct=5.0, entry_volume_cap_bps=500)
+    assert model.total_trades == 1
+    assert model.trade_log[0]["quantity"] == 100
+    assert model.reduced_for_volume_cap_count == 1
+    assert model.rejected_for_volume_cap_count == 0
+
+
+def test_volume_cap_never_overrides_risk_denial(tmp_path, monkeypatch):
+    from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
+    from nexus_titan.risk.portfolio_risk import PreTradeRiskResult
+    path = tmp_path / "s.csv"
+    evaluate_csv(path, [bar(i) for i in range(42)])
+    monkeypatch.setattr(AuthoritativeRiskEngine, "size_and_validate",
+                        lambda *a, **k: PreTradeRiskResult(False, 0, 0, 0, 0, "test veto"))
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    for row in evaluate(path, "NIFTY", csv_sha256=pin, volume_stress=True)["volume_stress"]["by_market"]["NIFTY"].values():
+        assert row["risk_rejections"] > 0
+        assert row["volume_cap_rejections"] == row["volume_cap_reductions"] == 0
+        assert row["closed_trades"] == 0
+
+
+@pytest.mark.parametrize("cap", [True, 0, 10001, 1.5])
+def test_invalid_volume_cap_rejected(cap):
+    from nexus_titan.research.backtest import run_backtest
+    with pytest.raises(ValueError, match="Volume cap"):
+        run_backtest([], instrument_type="OPTIONS", sizing_mode="capital_risk",
+                     entry_volume_cap_bps=cap)
