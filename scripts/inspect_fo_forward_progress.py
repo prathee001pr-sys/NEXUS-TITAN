@@ -72,8 +72,10 @@ def _load_plan(root, pin):
     return plan, schedule, starting
 
 
-def _load_index(root, pin, plan_pin, schedule):
-    index = _pinned(root / "forward-index.json", pin)
+def _load_index(root, pin, plan_pin, schedule, *, filename="forward-index.json"):
+    if filename not in ("forward-index.json", "forward-previous-index.json"):
+        raise ValueError("unsupported index filename")
+    index = _pinned(root / filename, pin)
     require_fields(index, ("schema", "plan_sha256", "records"))
     records = index["records"]
     if (index["schema"] != INDEX or index["plan_sha256"] != plan_pin
@@ -131,7 +133,7 @@ def _claim(root, day, pin, plan, plan_pin, close, as_of, seen):
             "record_sha256": pin, "source_document_sha256": source}
 
 
-def inspect_progress(root, *, plan_sha256, index_sha256, as_of):
+def inspect_progress(root, *, plan_sha256, index_sha256, as_of, _index_filename="forward-index.json"):
     """Read a pinned plan/index and daily evidence without trusting time or provenance."""
     root = Path(root)
     if not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)):
@@ -141,7 +143,7 @@ def inspect_progress(root, *, plan_sha256, index_sha256, as_of):
     plan, schedule, starting = _load_plan(root, plan_sha256)
     if now < aware_time(plan["declared_at"]):
         raise ValueError("inspection precedes plan declaration")
-    pins, seen = _load_index(root, index_sha256, plan_sha256, schedule)
+    pins, seen = _load_index(root, index_sha256, plan_sha256, schedule, filename=_index_filename)
     claims = {day: _claim(root, day, pin, plan, plan_sha256, schedule[day][1], now, seen)
               for day, pin in pins.items()}
     days = []
@@ -180,7 +182,7 @@ def inspect_progress(root, *, plan_sha256, index_sha256, as_of):
                      "cash_continuity_checked": continuity})
     # Re-read the same pins and evidence after inspection. No claim of filesystem lock.
     _pinned(root / "forward-plan.json", plan_sha256)
-    _pinned(root / "forward-index.json", index_sha256)
+    _pinned(root / _index_filename, index_sha256)
     for day, row in claims.items():
         _pinned(root / day.isoformat() / "claim.json", row["record_sha256"])
         if not hmac.compare_digest(_document_digest(root / day.isoformat() / "source.bin"),
@@ -204,16 +206,77 @@ def inspect_progress(root, *, plan_sha256, index_sha256, as_of):
             "forward_paper_performance_verified": False, "strategy_promotion_authorized": False}
 
 
+def inspect_extension(root, *, plan_sha256, index_sha256, as_of,
+                      previous_index_sha256, previous_as_of):
+    """Verify a strict append-only extension of an explicitly pinned local index."""
+    earlier, later = aware_time(previous_as_of), aware_time(as_of)
+    if earlier >= later:
+        raise ValueError("inspection time must advance")
+    previous = inspect_progress(root, plan_sha256=plan_sha256,
+                                index_sha256=previous_index_sha256,
+                                as_of=previous_as_of,
+                                _index_filename="forward-previous-index.json")
+    current = inspect_progress(root, plan_sha256=plan_sha256,
+                               index_sha256=index_sha256, as_of=as_of)
+    root = Path(root).resolve(strict=True)
+    plan, schedule, _ = _load_plan(root, plan_sha256)
+    old, _ = _load_index(root, previous_index_sha256, plan_sha256, schedule,
+                         filename="forward-previous-index.json")
+    new, _ = _load_index(root, index_sha256, plan_sha256, schedule)
+    old_rows, new_rows = list(old.items()), list(new.items())
+    if new_rows[:len(old_rows)] != old_rows:
+        raise ValueError("previous index is not an unchanged prefix")
+    appended = []
+    for day, pin in new_rows[len(old_rows):]:
+        claim = _pinned(root / day.isoformat() / "claim.json", pin)
+        if aware_time(claim["observed_at"]) <= earlier:
+            raise ValueError("new claim predates or equals previous inspection")
+        appended.append(day.isoformat())
+    # Repeat evidence inspection; a digest is not trusted chronology or a lock.
+    if (previous != inspect_progress(root, plan_sha256=plan_sha256,
+                                     index_sha256=previous_index_sha256,
+                                     as_of=previous_as_of,
+                                     _index_filename="forward-previous-index.json")
+            or current != inspect_progress(root, plan_sha256=plan_sha256,
+                                           index_sha256=index_sha256, as_of=as_of)):
+        raise ValueError("forward evidence changed during extension verification")
+    current["index_extension"] = {
+        "schema": "titan.fo.forward-index-extension.v1",
+        "previous_index_sha256": previous_index_sha256,
+        "previous_claimed_as_of": earlier.isoformat(),
+        "current_claimed_as_of": later.isoformat(),
+        "previous_recorded_sessions": len(old_rows),
+        "appended_sessions": len(appended),
+        "appended_dates": appended,
+        "previous_records_unchanged": True,
+        "previous_due_missing_dates": previous["missing_due_dates"],
+        "independent_chronology_verified": False,
+        "forward_paper_performance_verified": False,
+        "strategy_promotion_authorized": False,
+        "live_trading_authorized": False,
+        "broker_orders_transmitted": 0,
+    }
+    return current
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, required=True)
     p.add_argument("--plan-sha256", required=True)
     p.add_argument("--index-sha256", required=True)
     p.add_argument("--as-of", required=True, help="explicit operator-claimed timezone-aware instant")
+    p.add_argument("--previous-index-sha256", help="pin of forward-previous-index.json")
+    p.add_argument("--previous-as-of", help="earlier operator-claimed inspection instant")
     a = p.parse_args(argv)
     try:
-        result = inspect_progress(a.root, plan_sha256=a.plan_sha256,
-                                  index_sha256=a.index_sha256, as_of=a.as_of)
+        if (a.previous_index_sha256 is None) != (a.previous_as_of is None):
+            raise ValueError("both previous inspection arguments required")
+        kwargs = dict(plan_sha256=a.plan_sha256, index_sha256=a.index_sha256, as_of=a.as_of)
+        if a.previous_index_sha256 is None:
+            result = inspect_progress(a.root, **kwargs)
+        else:
+            result = inspect_extension(a.root, **kwargs,
+                previous_index_sha256=a.previous_index_sha256, previous_as_of=a.previous_as_of)
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError, RuntimeError):
         print(json.dumps({**_scope(), "schema": REPORT, "status": "BLOCKED",
                           "forward_paper_performance_verified": False,

@@ -175,3 +175,69 @@ def test_no_data_requires_review(tmp_path):
     assert r["status"] == "REVIEW_REQUIRED"
     assert r["contiguous_flat_clean_sessions"] == 0
     assert r["contiguous_claimed_net_pnl_paise"] is None
+
+
+def _extension_fixture(root):
+    plan, pin = setup(root)
+    a = claim(root, plan, pin, "2026-12-04")
+    prior = index(root, pin, [a])
+    (root / "forward-previous-index.json").write_bytes((root / "forward-index.json").read_bytes())
+    b = claim(root, plan, pin, "2026-12-07", opening=9900)
+    current = index(root, pin, [a, b])
+    return plan, pin, a, b, prior, current
+
+
+def test_forward_extension_replays_previous_and_current_claims(tmp_path):
+    _, pin, a, b, prior, current = _extension_fixture(tmp_path)
+    kwargs = dict(plan_sha256=pin, index_sha256=current, as_of="2026-12-07T18:00:00+05:30",
+                  previous_index_sha256=prior, previous_as_of="2026-12-04T18:00:00+05:30")
+    report = runner.inspect_extension(tmp_path, **kwargs)
+    assert report == runner.inspect_extension(tmp_path, **kwargs)
+    assert report["contiguous_flat_clean_sessions"] == 2
+    ext = report["index_extension"]
+    assert ext["previous_records_unchanged"] is True
+    assert ext["previous_recorded_sessions"] == ext["appended_sessions"] == 1
+    assert ext["appended_dates"] == ["2026-12-07"]
+    assert ext["independent_chronology_verified"] is False
+    assert ext["forward_paper_performance_verified"] is False
+    assert ext["live_trading_authorized"] is False
+    assert ext["broker_orders_transmitted"] == 0
+
+
+@pytest.mark.parametrize("fault", ["removed", "changed-claim", "wrong-pin", "time-reversal", "old-observation"])
+def test_forward_extension_blocks_invalid_history(tmp_path, fault):
+    _, pin, a, b, prior, current = _extension_fixture(tmp_path)
+    earlier = "2026-12-04T18:00:00+05:30"
+    later = "2026-12-07T18:00:00+05:30"
+    if fault == "removed":
+        current = index(tmp_path, pin, [b])
+    elif fault == "changed-claim":
+        path = tmp_path / "2026-12-04/claim.json"
+        row = json.loads(path.read_bytes())
+        row["source_class"] = "OPERATOR_DECLARED_PAPER"
+        a["record_sha256"] = write(path, row)
+        current = index(tmp_path, pin, [a, b])
+    elif fault == "wrong-pin":
+        prior = "0"*64
+    elif fault == "time-reversal":
+        earlier = later
+    else:
+        earlier = "2026-12-07T17:00:00+05:30"
+    with pytest.raises(ValueError):
+        runner.inspect_extension(tmp_path, plan_sha256=pin, index_sha256=current, as_of=later,
+                                 previous_index_sha256=prior, previous_as_of=earlier)
+
+
+def test_forward_extension_portable_cli_and_missing_pair(tmp_path):
+    _, pin, _, _, prior, current = _extension_fixture(tmp_path)
+    app = tmp_path / "runner.pyz"
+    build(app)
+    cmd = [sys.executable, "-I", "-S", str(app), "forward-progress", "--root", str(tmp_path),
+           "--plan-sha256", pin, "--index-sha256", current, "--as-of", "2026-12-07T18:00:00+05:30",
+           "--previous-index-sha256", prior]
+    blocked = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert blocked.returncode == 2 and json.loads(blocked.stdout)["status"] == "BLOCKED"
+    result = subprocess.run(cmd + ["--previous-as-of", "2026-12-04T18:00:00+05:30"],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["index_extension"]["appended_sessions"] == 1
