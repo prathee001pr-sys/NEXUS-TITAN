@@ -96,6 +96,55 @@ def _score(groups, fit):
             "candidate_result": verdict}
 
 
+def _calibration_diagnostics(discovery, groups, fit):
+    """Compare frozen regime rates with a pooled fit-only baseline on matched calls.
+
+    Derived diagnostics deliberately leave v1 persisted receipts unchanged.
+    Neither these retrospective comparisons nor their sample counts confer authority.
+    """
+    rates = fit["laplace_rates"]
+    fit_n = sum(discovery[k]["n"] for k in rates)
+    fit_hits = sum(discovery[k]["hits"] for k in rates)
+    pooled = Fraction(fit_hits + 1, fit_n + 2) if fit_n else None
+    matched = 0
+    fitted_error = pooled_error = Fraction()
+    by_regime = {}
+    for regime, counts in sorted(groups.items()):
+        n, hits = counts["n"], counts["hits"]
+        if regime not in rates:
+            by_regime[regime] = {"calls": n, "hits": hits, "supported": False}
+            continue
+        probability = Fraction(*rates[regime])
+        regime_error = hits * (1-probability)**2 + (n-hits) * probability**2
+        constant_error = hits * (1-pooled)**2 + (n-hits) * pooled**2
+        fitted_error += regime_error
+        pooled_error += constant_error
+        matched += n
+        by_regime[regime] = {
+            "calls": n, "hits": hits, "supported": True,
+            "fit_calls": discovery[regime]["n"],
+            "fitted_probability": float(probability),
+            "fitted_brier": float(regime_error/n),
+            "pooled_brier": float(constant_error/n),
+            "rule_brier": counts["rule_squared_error"]/(10000*n),
+        }
+    total = sum(v["n"] for v in groups.values())
+    return {
+        "schema": "titan.fo.calibration-diagnostics.v1",
+        "fit_calls": fit_n,
+        "pooled_fit_probability": float(pooled) if pooled is not None else None,
+        "matched_calls": matched, "unsupported_calls": total-matched,
+        "matched_fraction": matched/total if total else None,
+        "fitted_brier_matched": float(fitted_error/matched) if matched else None,
+        "pooled_brier_matched": float(pooled_error/matched) if matched else None,
+        "neutral_brier_matched": 0.25 if matched else None,
+        "brier_gain_vs_pooled": float((pooled_error-fitted_error)/matched) if matched else None,
+        "by_regime": by_regime,
+        "independent_test_verified": False,
+        "strategy_promotion_authorized": False,
+    }
+
+
 def run_study(path, profile, memory, phase, *, csv_sha256=None):
     if profile not in {"NIFTY", "BANKNIFTY"} or phase not in DATES:
         raise ValueError("Unsupported study scope")
@@ -129,8 +178,10 @@ def run_study(path, profile, memory, phase, *, csv_sha256=None):
                              datetime.now(timezone.utc).isoformat(), 0.0,
                              "Retrospective study on previously inspected dates.", ("research-only", step, profile))
         if step == phase:
+            diagnostics = ({"calibration_diagnostics": _calibration_diagnostics(receipts[0]["by_regime"], groups, fit)}
+                           if step != "fit" else {})
             added, prior_runs, prior_registrations = store.record_cohort_use(row, cohort)
-            return {**record, "record_id": identity, "record_sha256": row.source, "added": added,
+            return {**record, **diagnostics, "record_id": identity, "record_sha256": row.source, "added": added,
                     "retrieved_and_revalidated": list(parents),
                     "replayed_existing_phase": added == 0,
                     "prior_scored_runs_in_this_store": prior_runs,
