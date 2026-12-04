@@ -199,6 +199,9 @@ GROUPS = (
     ("tests/test_fo_historical_coverage.py", "test_registered_review_exact_schedule", ()),
     ("tests/test_fo_historical_coverage.py", "test_registered_review_rejects_changed_lineage", ("hypotheses", "schedule", "authority")),
     ("tests/test_fo_historical_coverage.py", "test_registration_rejects_invalid_schedule", ("same_day", "duplicate")),
+    ("tests/test_fo_historical_coverage.py", "test_research_memory_rebuilds_registered_history", ()),
+    ("tests/test_fo_historical_coverage.py", "test_research_memory_blocks_invalid_history", ("duplicate_registration", "reused_session", "registration_pin")),
+    ("tests/test_fo_historical_coverage.py", "test_research_memory_portable_runner", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )
