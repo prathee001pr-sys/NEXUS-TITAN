@@ -122,3 +122,33 @@ Missing sessions and unsafe claims remain review-required. This comparison
 is not an authenticated clock, append-only storage service, signature,
 calendar or broker receipt; preserve external timestamp evidence separately.
 It grants no paper/live order authority or strategy promotion.
+
+## Market Analyst calibration and supervised simulation
+
+Build the portable runner with Python 3.11 or later. The January option profiles require PyArrow. Use a private working directory, keep the pinned source files there and run the phases in order. The same commands resume after interruption. The audit JSON opens locally in the existing Stage63 operator dashboard.
+
+```bash
+python scripts/build_fo_runner.py --output /tmp/titan.pyz --notebook /tmp/titan.ipynb
+cd ~/titan-private
+for market in NIFTY BANKNIFTY; do
+  for phase in fit validate audit; do
+    python /tmp/titan.pyz agent-study --profile "$market" --input "$market.parquet" \
+      --memory experience.sqlite --phase "$phase" > "$market-$phase.json" || exit 1
+  done
+done
+```
+
+The analyst observes the previous 20 contiguous completed bars of a single option contract. Each label compares the origin close with the next minute close. Flat targets count as misses for directional calls. Discovery fits Laplace-smoothed correctness probabilities in direction and volatility buckets with at least 30 predictions. The first four dates select at most one below-half regime for abstention. The next two dates validate the locked choice. The last two audit it. Each later phase retrieves earlier records and reproduces them from pinned bytes before using their parameters. Brier comparisons include only supported buckets and report their denominator. A challenger needs at least 30 removed and retained predictions, at least half the calls retained, and higher hit rate on both later cohorts. Every date in these partitions was previously inspected. No test on unseen data or deployment follows from a favorable score.
+
+Use the same private SQLite store throughout an experiment. Its cohort ledger counts scored uses across differently encoded files with equivalent observed contract-minute inputs. A different or restored store has its own history. For a consistent backup, use SQLite's online backup API, preserve its SHA-256 independently, and restore to a fresh private filename. Rerun the audit against the restored copy and compare record digests. Repeated reads of a prerequisite and runs in other stores are outside the counter.
+
+The optional `contract-minutes --excursions` diagnostic reports adverse and favorable long-premium price movement in basis points from modeled entry. It uses modeled endpoints and fully held bars. Stop and next-open exits exclude their exit bar's subsequent extremes. Use `--spread-stress --serial-capital --volume-stress` for the pre-existing model scenarios.
+
+To reproduce the signed synthetic order workflow from the checkout, install the dev extras and run:
+
+```bash
+python -m pytest -q tests/test_stage95_fo_closed_trade_pipeline.py
+python scripts/run_fo_offline_acceptance.py
+```
+
+The supervised test supplies fabricated inputs, a distinct confirmation, and per-operation permits. It opens one simulated order, performs two fills and two closes, reconciles cash and fees, reopens the selected book, and retrieves one closed-order experience from EVOLVE memory. In a host that already owns a selected pipeline, call `pipeline.record_closed_experience(store)` after closing or after restart. Its learning IDs identify individual finalized orders. The account remains the source of balances. On Kaggle the bundled notebook also offers a separate one-click fabricated quote replay and optional historical research cells.

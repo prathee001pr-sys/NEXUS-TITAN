@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
 from typing import Any
 
 from nexus_titan.research.indicators import atr, sma
@@ -17,6 +18,8 @@ class AgentAssessment:
     confidence: float
     evidence: str
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    regime: str | None = None
+    confidence_basis: str = "RULE_SCORE"
 
 
 class MarketAnalystAgent:
@@ -26,6 +29,19 @@ class MarketAnalystAgent:
         if len(candles) < 20:
             return AgentAssessment("MARKET_ANALYST", "HOLD", 0.5,
                                    "Insufficient candles (<20) to classify market regime.")
+        try:
+            for candle in candles:
+                low, high, close = (candle[k] for k in ("low", "high", "close"))
+                prices = (low, high, close, candle.get("open", close))
+                if (any(type(p) not in (float, int) or not math.isfinite(p) for p in prices)
+                        or not (0 < low <= close <= high and low <= prices[3] <= high)):
+                    raise ValueError("invalid price")
+                if "volume" in candle:
+                    volume = candle["volume"]
+                    if type(volume) not in (float, int) or not math.isfinite(volume) or volume < 0:
+                        raise ValueError("invalid volume")
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+            return AgentAssessment("MARKET_ANALYST", "HOLD", 0.0, "Invalid candle evidence.")
         closes = [c["close"] for c in candles]
         highs = [c["high"] for c in candles]
         lows = [c["low"] for c in candles]
@@ -36,6 +52,10 @@ class MarketAnalystAgent:
             return AgentAssessment("MARKET_ANALYST", "HOLD", 0.5,
                                    "Indicator calculation returned None.")
         volatility_pct = (atr14 / current_close) * 100
+        if not all(math.isfinite(v) for v in (sma20, volatility_pct)):
+            return AgentAssessment("MARKET_ANALYST", "HOLD", 0.0, "Nonfinite indicators.")
+        if math.isclose(current_close, sma20, rel_tol=1e-12):
+            return AgentAssessment("MARKET_ANALYST", "HOLD", 0.0, "No directional separation from SMA20.")
         is_uptrend = current_close > sma20
         regime = "BULL_TREND" if is_uptrend else "BEAR_TREND"
         regime += "_HIGH_VOL" if volatility_pct > 1.5 else "_NORMAL_VOL"
@@ -44,6 +64,7 @@ class MarketAnalystAgent:
         return AgentAssessment(
             "MARKET_ANALYST", decision, confidence,
             f"Regime: {regime} | Close: {current_close:.2f} vs SMA20: {sma20:.2f} | ATR%: {volatility_pct:.2f}%",
+            regime=regime,
         )
 
 

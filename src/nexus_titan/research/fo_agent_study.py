@@ -1,0 +1,148 @@
+"""Retrospective probability calibration and one-change abstention research.
+
+Each phase reads a hash-pinned partition. Only complete, same-contract minute
+windows inside that phase's dates have labels. The caller supplies no scores.
+"""
+from collections import Counter, defaultdict, deque
+from datetime import datetime, timedelta, timezone
+from fractions import Fraction
+import json
+
+from nexus_titan.ai_agents.agent_system import MarketAnalystAgent
+from nexus_titan.data.fo_pilot import JAN_DAYS, read_pilot
+from nexus_titan.research.fo_regime_review import _digest
+from nexus_titan.self_improvement.engine import LearningRecord, LearningStore
+
+SCHEMA = "titan.fo.market-analyst-study.v1"
+DATES = {"fit": JAN_DAYS[:4], "validate": JAN_DAYS[4:6], "audit": JAN_DAYS[6:]}
+MIN_CALLS = 30
+
+
+def _observe(contracts, bars, dates):
+    analyst = MarketAnalystAgent()
+    groups = defaultdict(Counter)
+    sessions = {}
+    for contract in contracts:
+        for day in dates:
+            rows = sorted((stamp, value[0]) for (c, stamp), value in bars.items()
+                          if c == contract and stamp.date() == day)
+            window = deque(maxlen=20)
+            observed = []
+            labels = holds = 0
+            previous = None
+            for stamp, bar in rows:
+                if previous is not None and stamp - previous != timedelta(minutes=1):
+                    window.clear()
+                if len(window) == 20:
+                    assessment = analyst.analyze(list(window))
+                    labels += 1
+                    if assessment.decision == "HOLD":
+                        holds += 1
+                    else:
+                        delta = float(bar.close) - window[-1]["close"]
+                        hit = (delta > 0 if assessment.decision == "BUY" else delta < 0)
+                        bucket = groups[assessment.regime]
+                        bucket["n"] += 1
+                        bucket["hits"] += int(hit)
+                        # Integer sufficient statistics for the legacy rule-score Brier.
+                        p = round(assessment.confidence * 100)
+                        bucket["rule_squared_error"] += (p - int(hit) * 100) ** 2
+                candle = {k: float(getattr(bar, k)) for k in ("open", "high", "low", "close", "volume")}
+                window.append(candle)
+                observed.append([stamp.isoformat(), *candle.values()])
+                previous = stamp
+            sessions[f"{contract.name}/{day}"] = {"bars": len(rows), "labels": labels, "holds": holds,
+                                               "observation_sha256": _digest(observed)}
+    return {k: dict(v) for k, v in sorted(groups.items())}, sessions
+
+
+def _fit(groups):
+    rates = {k: [v["hits"] + 1, v["n"] + 2] for k, v in groups.items() if v["n"] >= MIN_CALLS}
+    weak = [k for k in rates if 2 * groups[k]["hits"] < groups[k]["n"]]
+    withheld = min(weak, key=lambda k: (Fraction(groups[k]["hits"], groups[k]["n"]), k), default=None)
+    return {"laplace_rates": rates, "abstain_regime": withheld, "baseline": "SMA20_ATR14",
+            "candidate": "ABSTAIN_ONE_DISCOVERY_REGIME",
+            "hypothesis": "Withholding the weakest discovery regime improves next-minute directional hit rate.",
+            "minimum_removed_and_retained": MIN_CALLS, "minimum_retained_fraction": "1/2",
+            "success_rule": "Higher hit rate on both later cohorts with required coverage in each.",
+            "risk": "Lower signal coverage; directional labels do not measure execution or cash."}
+
+
+def _score(groups, fit):
+    n = hits = calibrated_n = rule_error = 0
+    error = Fraction()
+    for regime, counts in groups.items():
+        count, wins = counts["n"], counts["hits"]
+        n += count
+        hits += wins
+        if regime in fit["laplace_rates"]:
+            p = Fraction(*fit["laplace_rates"][regime])
+            error += wins * (1-p)**2 + (count-wins) * p**2
+            rule_error += counts["rule_squared_error"]
+            calibrated_n += count
+    removed = groups.get(fit["abstain_regime"], {})
+    removed_n = removed.get("n", 0)
+    retained = n - removed_n
+    retained_hits = hits - removed.get("hits", 0)
+    supported = min(removed_n, retained) >= MIN_CALLS and retained * 2 >= n
+    verdict = "INSUFFICIENT_COVERAGE"
+    if supported:
+        verdict = "HIGHER_HIT_RATE" if retained_hits*n > hits*retained else "REJECT"
+    return {"baseline_calls": n, "baseline_hits": hits, "retained_calls": retained,
+            "retained_hits": retained_hits, "removed_calls": removed_n,
+            "calibrated_calls": calibrated_n, "unsupported_calibration_calls": n-calibrated_n,
+            "rule_brier_matched": rule_error/(10000*calibrated_n) if calibrated_n else None,
+            "fitted_brier_matched": float(error/calibrated_n) if calibrated_n else None,
+            "candidate_result": verdict}
+
+
+def run_study(path, profile, memory, phase, *, csv_sha256=None):
+    if profile not in {"NIFTY", "BANKNIFTY"} or phase not in DATES:
+        raise ValueError("Unsupported study scope")
+    contracts, bars, _, pin = read_pilot(path, profile, csv_sha256=csv_sha256)
+    store = LearningStore(memory)
+    parents = []
+    receipts = []
+    fit = None
+    for step, dates in DATES.items():
+        groups, sessions = _observe(contracts, bars, dates)
+        if not all(s["labels"] > 0 for s in sessions.values()):
+            raise ValueError("Each expected contract and session needs a labeled window")
+        cohort = _digest({key: row["observation_sha256"] for key, row in sessions.items()})
+        identity = _digest([SCHEMA, profile, pin, step])
+        record = {"schema": SCHEMA, "profile": profile, "source_sha256": pin, "phase": step,
+                  "cohort_sha256": cohort, "parent_ids": list(parents), "dates": [d.isoformat() for d in dates],
+                  "sessions": sessions, "by_regime": groups, "independent_test_verified": False,
+                  "strategy_promotion_authorized": False, "paper_order_authorized": False,
+                  "live_trading_authorized": False, "broker_orders_transmitted": 0}
+        if step == "fit":
+            record["fit"] = _fit(groups)
+        else:
+            record["comparison"] = _score(groups, fit)
+        if step == "audit":
+            outcomes = [receipts[1]["comparison"]["candidate_result"], record["comparison"]["candidate_result"]]
+            record["disposition"] = ("REJECT" if "REJECT" in outcomes else
+                                     "FURTHER_PRIVATE_RESEARCH_ONLY" if outcomes == ["HIGHER_HIT_RATE"]*2
+                                     else "INSUFFICIENT_EVIDENCE")
+        encoded = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        row = LearningRecord(identity, "fo-market-analyst-study", encoded, _digest(record),
+                             datetime.now(timezone.utc).isoformat(), 0.0,
+                             "Retrospective study on previously inspected dates.", ("research-only", step, profile))
+        if step == phase:
+            added, prior_runs, prior_registrations = store.record_cohort_use(row, cohort)
+            return {**record, "record_id": identity, "record_sha256": row.source, "added": added,
+                    "retrieved_and_revalidated": list(parents),
+                    "replayed_existing_phase": added == 0,
+                    "prior_scored_runs_in_this_store": prior_runs,
+                    "prior_distinct_registrations_in_this_store": prior_registrations}
+        stored = store.get_learning(identity)
+        if (stored is None or stored.content != encoded or stored.source != row.source
+                or stored.topic != row.topic or stored.tags != row.tags or stored.evidence != row.evidence
+                or stored.confidence != row.confidence):
+            raise ValueError("Study prerequisite missing or changed")
+        # The retrieved lesson supplies the frozen parameters for the later score.
+        restored = json.loads(stored.content)
+        if step == "fit":
+            fit = restored["fit"]
+        receipts.append(restored)
+        parents.append(identity)

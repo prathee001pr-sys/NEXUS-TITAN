@@ -96,6 +96,19 @@ async function main() {
   assert.ok(created.every(tag => tag === "li"));
   noRelease();
 
+  const study = {schema: "titan.fo.market-analyst-study.v1", phase: "audit", profile: "NIFTY",
+    record_sha256: "a".repeat(64), cohort_sha256: "b".repeat(64), disposition: "REJECT",
+    prior_scored_runs_in_this_store: 1, independent_test_verified: false, strategy_promotion_authorized: false,
+    paper_order_authorized: false, live_trading_authorized: false, broker_orders_transmitted: 0,
+    comparison: {baseline_calls: 42, calibrated_calls: 40, unsupported_calibration_calls: 2,
+      rule_brier_matched: 0.3, fitted_brier_matched: 0.25}};
+  await load("agentFile", study);
+  assert.equal(e("agentScores").textContent, "0.3000 / 0.2500");
+  assert.equal(e("agentVerdict").textContent, "Rejected");
+  await load("agentFile", {...study, independent_test_verified: true});
+  assert.equal(e("agentScores").textContent, "—");
+  assert.equal(e("agentError").hidden, false);
+
   // Source-provided dangerous text must stay literal, without HTML parsing.
   const injection = "<img src=x onerror=alert(1)>";
   const xss = deep(audit);

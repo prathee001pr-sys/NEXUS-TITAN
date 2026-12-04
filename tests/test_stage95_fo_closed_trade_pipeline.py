@@ -247,3 +247,31 @@ def test_selected_assessed_entry_rejects_malformed_pipeline_evidence(tmp_path,ch
         p.open(op,assessment=assessed,risk_permit=helper['issue'](env,op),
                human_approved=True)
     assert p.gateway.snapshot().journal_revision==0
+
+
+def test_closed_order_evolve_lesson_survives_reopen(tmp_path):
+    import json
+    from nexus_titan.self_improvement.engine import LearningStore
+    from nexus_titan.dashboard.selected_fo_read_model import SelectedFOReadModel
+    env, pipeline = setup(tmp_path)
+    memory = tmp_path / 'research.sqlite'
+    store = LearningStore(memory)
+    op, _ = open_order(env, pipeline)
+    fill_order(env, pipeline, op)
+    assert pipeline.record_closed_experience(store)['eligible'] == 0
+    fill_order(env, pipeline, op, fill_id='second')
+    close_order(env, pipeline, op.order_id)
+    assert pipeline.record_closed_experience(store)['eligible'] == 0
+    close_order(env, pipeline, op.order_id, operation_id='final')
+    receipt = pipeline.record_closed_experience(store)
+    assert receipt['eligible'] == receipt['added'] == 1
+    reopened = helper['reopen'](env)
+    next_pipeline = FOClosedTradePipeline(SyntheticFOExecutionGateway(reopened),
+                                         access=pipeline.access, boundary=env['boundary'])
+    assert next_pipeline.record_closed_experience(LearningStore(memory))['added'] == 0
+    record = json.loads(LearningStore(memory).get_learning(receipt['learning_ids'][0]).content)
+    view = SelectedFOReadModel(reopened).snapshot()
+    assert record['closed_quantity'] == 50 and record['simulated']
+    assert record['gross_paise'] - record['fees_paise'] == record['net_paise']
+    assert view['account']['cash_cents'] - view['account']['initial_cents'] == record['net_paise']
+    assert view['closed_order_diagnostics']['net_losses'] == int(record['net_loss'])

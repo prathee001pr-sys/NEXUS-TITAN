@@ -156,11 +156,17 @@
     }
     return d;
   };
+  let agentGeneration = 0;
+  let agentLoaded = false;
   let auditGeneration = 0;
   let researchGeneration = 0;
   let auditLoaded = false;
   let researchLoaded = false;
   const summary = () => {
+    if (agentLoaded) {
+      display("overallStatus", (1 + Number(auditLoaded) + Number(researchLoaded)) + " LOCAL REPORT(S) · RELEASE NO-GO");
+      return;
+    }
     display("overallStatus", auditLoaded && researchLoaded
       ? "TWO LOCAL FILES LOADED · RELEASE NO-GO"
       : auditLoaded || researchLoaded
@@ -282,11 +288,54 @@
     clearResearch, "researchError", {
       next: () => ++researchGeneration, current: () => researchGeneration,
     });
+  const dispositions = {
+    REJECT: "Rejected", FURTHER_PRIVATE_RESEARCH_ONLY: "Further research only",
+    INSUFFICIENT_EVIDENCE: "Insufficient evidence"
+  };
+  const agentValidate = (d) => {
+    check(record(d) && d.schema === "titan.fo.market-analyst-study.v1" && d.phase === "audit" &&
+      ["NIFTY", "BANKNIFTY"].includes(d.profile) && sha(d.record_sha256) && sha(d.cohort_sha256) &&
+      has(dispositions, d.disposition) && integer(d.prior_scored_runs_in_this_store),
+      "A local Market Analyst audit receipt is required.");
+    requireFalse(d, ["independent_test_verified", "strategy_promotion_authorized",
+      "paper_order_authorized", "live_trading_authorized"], "Study");
+    check(d.broker_orders_transmitted === 0, "Unexpected order activity.");
+    const c = d.comparison;
+    check(record(c) && integer(c.baseline_calls) && integer(c.calibrated_calls) &&
+      integer(c.unsupported_calibration_calls) && c.calibrated_calls + c.unsupported_calibration_calls === c.baseline_calls,
+      "Calibration counts disagree.");
+    for (const x of [c.rule_brier_matched, c.fitted_brier_matched]) {
+      check(c.calibrated_calls === 0 ? x === null : Number.isFinite(x) && x >= 0 && x <= 1,
+        "Invalid probability score.");
+    }
+    return d;
+  };
+  const clearAgent = () => {
+    ++agentGeneration;
+    agentLoaded = false;
+    $("agentFile").value = "";
+    $("agentError").hidden = true;
+    for (const id of ["agentMarket", "agentCount", "agentScores", "agentVerdict", "agentUses"]) display(id, "—");
+    summary();
+  };
+  hookFile("agentFile", agentValidate, (d) => {
+    const c = d.comparison;
+    display("agentMarket", d.profile);
+    display("agentCount", c.calibrated_calls + " / " + c.baseline_calls);
+    display("agentScores", c.calibrated_calls ? c.rule_brier_matched.toFixed(4) + " / " + c.fitted_brier_matched.toFixed(4) : "—");
+    display("agentVerdict", dispositions[d.disposition]);
+    display("agentUses", d.prior_scored_runs_in_this_store);
+    $("agentError").hidden = true;
+    agentLoaded = true;
+    summary();
+  }, clearAgent, "agentError", { next: () => ++agentGeneration, current: () => agentGeneration });
+  $("clearAgent").addEventListener("click", clearAgent);
   $("clearAudit").addEventListener("click", clearAudit);
   $("clearResearch").addEventListener("click", clearResearch);
   $("clearAll").addEventListener("click", () => {
     clearAudit();
     clearResearch();
+    clearAgent();
   });
   clearAudit();
   clearResearch();
