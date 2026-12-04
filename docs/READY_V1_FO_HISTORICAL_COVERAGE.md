@@ -51,3 +51,22 @@ coverage tool does not assert complete minute grids, independent data rights,
 actual historical fills, backtest profitability, paper trading, or live readiness.
 
 The included tests use existing fabricated fixtures, not verified real history.
+
+## Optional pinned full-session directional research
+
+Add "research_profile": "session-oos" at the top level of coverage.json and
+recompute its byte digest before invoking the same command. Each supplied
+futures partition must cover 375 one-minute candles across its entire
+declared session. Stage59 validates the grid; Stage60 uses the existing fixed
+60-bar initial window, 5-bar embargo and eight 30-bar holdouts. Stage61
+rechecks evidence. No parameter fitting, cross-session training or options
+P&L is performed. The existing structural profile remains the default.
+
+The report shows candidate labels, neutral labels, directional predictions,
+correct directions and per-market sample-floor counts. The pooled hit rate
+is integer basis points rounded down from total correct / total directional
+predictions; a zero denominator yields null. Missing sessions remain exit 2,
+including when supplied sessions yield a score. Grid checks are local and
+only for inspected futures sessions, not full options coverage or an official
+exchange calendar. These diagnostics cannot promote a strategy or authorize
+orders. The portable historical-coverage command uses the same implementation.
