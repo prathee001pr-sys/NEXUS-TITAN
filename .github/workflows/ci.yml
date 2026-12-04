@@ -84,6 +84,11 @@ jobs:
           "$RUNNER_TEMP/titan-clean/bin/python" -c "from importlib.resources import files; from nexus_titan.core.master_integration import MasterTradingOrchestrator; from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine; root=files('nexus_titan.dashboard'); assert all(root.joinpath('static', name).is_file() for name in ('stage51.html','stage51.css','stage51.js','stage63.html','stage63.css','stage63.js')); print('Clean wheel imports and six local dashboard assets verified')"
       - name: Single-command offline operator acceptance smoke
         run: python scripts/run_titan_offline_readiness.py
+      - name: Validate optional Parquet adapter against CSV
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install ".[parquet]"
+          python -m pytest tests/test_fo_contract_minutes.py
       - name: Upload validation report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

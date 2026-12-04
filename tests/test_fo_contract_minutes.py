@@ -1,0 +1,236 @@
+"""Synthetic contract-minute pilot cases. Exchange files stay outside CI."""
+
+from collections import Counter
+from datetime import timedelta, datetime
+from decimal import Decimal
+import csv
+import hashlib
+import io
+import json
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+from nexus_titan.data.fo_pilot import (
+    COLUMNS,
+    IST,
+    NSE_MEMBER,
+    JAN_DAYS,
+    _nse_minutes,
+    contracts,
+)
+from nexus_titan.research.fo_pilot import evaluate, persist_study
+from nexus_titan.self_improvement.engine import LearningStore
+from scripts.research_fo_contract_minutes import main
+
+
+def bar(i, *, side="CE", day=JAN_DAYS[0], close=None):
+    ts = datetime.combine(day, datetime.min.time(), IST).replace(
+        hour=9, minute=15
+    ) + timedelta(minutes=i)
+    price = 100 + i if close is None else close
+    return dict(
+        timestamp=ts.isoformat(),
+        open=price,
+        high=price + 1,
+        low=price - 1,
+        close=price,
+        volume=100,
+        open_interest=200,
+        trading_day=day.isoformat(),
+        symbol="NIFTY",
+        strike=18000,
+        option_type=side,
+        expiry="2023-01-25",
+    )
+
+
+def evaluate_csv(path, rows):
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, COLUMNS)
+        w.writeheader()
+        w.writerows(rows)
+    return evaluate(
+        path, "NIFTY", csv_sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+
+
+def test_csv_fold_has_no_cross_contract_overnight_or_gap_labels(tmp_path):
+    rows = [bar(i) for i in range(22)]
+    rows.extend(bar(i, side="PE") for i in [*range(15), *range(16, 30)])
+    rows.extend(bar(i, day=JAN_DAYS[1]) for i in range(10))
+    report = evaluate_csv(tmp_path / "s.csv", list(reversed(rows)) + [rows[0]])
+    pooled = report["markets"]["NIFTY"]
+    assert pooled["correct_directions"] == pooled["directional_predictions"] == 7
+    assert pooled["scored_contract_sessions"] == 1
+    assert report["intake"]["identical_rows_collapsed"] == 1
+    assert report["evolve_review"]["status"] == "INCOMPLETE_COHORT"
+    assert pooled["option_bar_model"]["isolated_fold_accounts"] == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"close": 103}, {"open_interest": 99}, {"volume": 101}],
+    ids=["ohlc", "oi", "quantity"],
+)
+def test_conflicting_bars_block(tmp_path, change):
+    r = bar(0)
+    with pytest.raises(ValueError):
+        evaluate_csv(tmp_path / "s.csv", [r, r | change])
+
+
+def test_wrong_pin_blocks_before_memory(tmp_path, capsys):
+    p = tmp_path / "s.csv"
+    p.write_text("private-name")
+    db = tmp_path / "m.db"
+    assert (
+        main(
+            [
+                "--profile",
+                "NIFTY",
+                "--input",
+                str(p),
+                "--csv-sha256",
+                "0" * 64,
+                "--memory",
+                str(db),
+            ]
+        )
+        == 2
+    )
+    assert not db.exists() and str(p) not in capsys.readouterr().out
+
+
+def test_duplicate_trade_ids_and_ambiguous_seconds(tmp_path):
+    def archive(rows):
+        data = io.BytesIO()
+        with ZipFile(data, "w") as z:
+            z.writestr(NSE_MEMBER, "".join(rows))
+        return data.getvalue()
+
+    def trade(i, t, price):
+        return f"{i}|NIFTY|OPTIDX|20250102|CE|0|24000.0|{t}|{price}|75\n"
+
+    a, b, c = trade(1, "09:15:03", 5), trade(2, "09:15:03", 6), trade(3, "09:16:12", 7)
+    stats = Counter()
+    selected = _nse_minutes(archive([c, b, a]), contracts("nse-trades"), stats)
+    assert stats["ambiguous_minutes_excluded"] == 1 and len(selected) == 1
+    assert next(iter(selected.values()))[0].close == 7
+    with pytest.raises(ValueError, match="duplicate trade"):
+        _nse_minutes(archive([c, c]), contracts("nse-trades"), Counter())
+
+
+def test_recovery_idempotent_and_transaction_conflict_rolls_back(tmp_path):
+    path = tmp_path / "s.csv"
+    db = tmp_path / "m.db"
+    report = evaluate_csv(path, [bar(i) for i in range(22)])
+    assert persist_study(report, LearningStore(db)) == 2
+    assert persist_study(report, LearningStore(db)) == 0
+    changed = evaluate_csv(
+        path,
+        [bar(i, day=JAN_DAYS[1]) for i in range(22)]
+        + [bar(i, close=103 + i) for i in range(22)],
+    )
+    changed[
+        "sessions"
+    ].reverse()  # First insert a distinct identity, then encounter conflict.
+    with pytest.raises(ValueError, match="different evidence"):
+        persist_study(changed, LearningStore(db))
+    assert len(LearningStore(db).list_learnings()) == 2
+
+
+def test_real_data_path_uses_veto_and_reconciles_modeled_charges(tmp_path, monkeypatch):
+    from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
+    from nexus_titan.risk.portfolio_risk import PreTradeRiskResult
+
+    rows = [bar(i) for i in range(42)]
+    path = tmp_path / "s.csv"
+    report = evaluate_csv(path, rows)
+    model = report["markets"]["NIFTY"]["option_bar_model"]
+    assert model["closed_trades"] > 0 and model["modeled_costs_inr"] > 0
+    assert model["gross_inr"] == pytest.approx(
+        model["net_after_modeled_fees_inr"] + model["modeled_costs_inr"]
+    )
+    monkeypatch.setattr(
+        AuthoritativeRiskEngine,
+        "size_and_validate",
+        lambda *a, **k: PreTradeRiskResult(False, 0, 0, 0, 0, "test veto"),
+    )
+    denied = evaluate_csv(path, rows)["markets"]["NIFTY"]["option_bar_model"]
+    assert denied["risk_rejections"] > 0 and denied["closed_trades"] == 0
+
+
+def test_later_date_comparison_has_no_authority_and_memory_is_stable(tmp_path):
+    rows = [
+        bar(i, side=s, day=d) for s in ("CE", "PE") for d in JAN_DAYS for i in range(42)
+    ]
+    report = evaluate_csv(tmp_path / "c.csv", rows)
+    stress = report["markets"]["NIFTY"]["sensitivity_and_day_resampling"]
+    assert stress["scored_days"] == 8 and stress["bootstrap"]["draws"] == 1000
+    assert stress["bootstrap"]["p05_sum_inr"] <= stress["bootstrap"]["p95_sum_inr"]
+    review = report["evolve_review"]
+    assert review["discovery_end"] < review["validation_start"]
+    assert review["independent_validation_verified"] is False
+    assert (
+        report["strategy_promotion_authorized"] is False
+        and report["broker_orders_transmitted"] == 0
+    )
+    store = LearningStore(tmp_path / "m.db")
+    assert persist_study(report, store) == 18 and persist_study(report, store) == 0
+
+
+def test_historical_costs_flat_fee_and_dated_rates():
+    from nexus_titan.cost.charges import IndianCostConfig, calculate_indian_trade_costs
+
+    cfg = IndianCostConfig(
+        option_brokerage_flat=20,
+        stt_options_sell_pct=0.05,
+        exchange_turnover_options_pct=0.053,
+    )
+    fee = calculate_indian_trade_costs("SELL", 100, 50, "OPTIONS", cfg)
+    assert (
+        fee.brokerage,
+        fee.stt,
+        fee.exchange_charges,
+        fee.gst,
+        fee.total_charges,
+    ) == (20, 2.5, 2.65, 4.08, 29.24)
+    assert (
+        calculate_indian_trade_costs("BUY", 100, 50, "OPTIONS", cfg).stamp_duty == 0.15
+    )
+
+
+def test_publishers_parquet_and_csv_normalization_agree(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+    from nexus_titan.data.fo_pilot import _vendor_minutes
+
+    rows = [bar(i) for i in range(22)]
+    table = pa.Table.from_pylist(rows)
+    buffer = io.BytesIO()
+    pq.write_table(table, buffer)
+    output = _vendor_minutes(
+        buffer.getvalue(), "parquet", contracts("NIFTY"), Counter()
+    )
+    assert len(output) == 22 and sum(bar.volume for bar, _ in output.values()) == 2200
+    stream = io.StringIO()
+    w = csv.DictWriter(stream, COLUMNS)
+    w.writeheader()
+    w.writerows(rows)
+    assert output == _vendor_minutes(
+        stream.getvalue().encode(), "csv", contracts("NIFTY"), Counter()
+    )
+
+
+def test_incremental_source_adds_only_new_session_and_lineage(tmp_path):
+    baseline = [bar(i) for i in range(22)]
+    path = tmp_path / "s.csv"
+    store = LearningStore(tmp_path / "m.db")
+    assert persist_study(evaluate_csv(path, baseline), store) == 2
+    reported = evaluate_csv(
+        path, baseline + [bar(i, day=JAN_DAYS[1]) for i in range(22)]
+    )
+    assert persist_study(reported, store) == 2
+    assert len(store.list_learnings(topic="fo-historical-directional")) == 2
+    assert len(store.list_learnings(topic="fo-historical-source-version")) == 2
