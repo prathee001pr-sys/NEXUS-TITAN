@@ -70,3 +70,24 @@ including when supplied sessions yield a score. Grid checks are local and
 only for inspected futures sessions, not full options coverage or an official
 exchange calendar. These diagnostics cannot promote a strategy or authorize
 orders. The portable historical-coverage command uses the same implementation.
+
+## Fixed origin-regime weakness review
+
+The session-oos profile includes four diagnostic labels, UP_TREND, DOWN_TREND,
+RANGE and FLAT. Each candidate's regime uses only its five completed closes,
+ending at the prediction origin. Total absolute price movement of zero means
+FLAT; otherwise absolute net movement at least half of total absolute movement
+means directional trend. All other windows are RANGE. Targets are used only
+for the already existing directional correctness score, not classification.
+The fixed five-close and half-efficiency settings are not learned or tuned.
+
+Counts reconcile with the existing Stage60/61 receipt, including neutral
+signals, and aggregate by market. Review labels are NO_PREDICTIONS,
+INSUFFICIENT_DIAGNOSTIC_SAMPLE (fewer than 30 predictions),
+BELOW_HALF_CORRECT_REVIEW (at least 30 predictions and fewer than half correct),
+and NO_BELOW_HALF_FLAG (not an approval). These are descriptive review
+priorities, not statistical significance or proof of profitability. Repeated
+observations can be dependent. This provides evidence for future human or
+TITAN EVOLVE research review, not automatic hypothesis generation or training.
+No policy, parameters, orders or promotion permission changes. No additional
+market data is supplied.
