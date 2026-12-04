@@ -326,6 +326,17 @@ class ExperimentationAgent(SpecialistAgent):
     purpose = "Compare built-in strategies with chronological 3-fold walk-forward validation."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        evolution = context.get("parameter_evolution")
+        if evolution is not None:
+            if (not isinstance(evolution, Mapping) or context.get("research_campaign") is not None
+                    or context.get("candidate_strategy") or context.get("evaluate_all_strategies")
+                    or context.get("promote_skill")):
+                return self.outcome("PROMOTION_BLOCKED", "Parameter evolution requires an isolated research scope.")
+            from .parameter_evolution import run_parameter_evolution
+            result = run_parameter_evolution(context.engine.store, context.get("candles"), **dict(evolution))
+            context.shared["parameter_evolution"] = result
+            return self.outcome("RESEARCH_ONLY", "Bounded parameter evolution checkpointed.",
+                                ("Adaptive selection on reused data is not independent validation.",), result)
         campaign = context.get("research_campaign")
         if campaign is not None:
             if (not isinstance(campaign, Mapping) or context.get("candidate_strategy")
