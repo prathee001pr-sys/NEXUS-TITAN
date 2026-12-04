@@ -191,6 +191,11 @@ GROUPS = (
     ("tests/test_fo_historical_coverage.py", "test_regime_counts_reconcile_with_actual_session", ("False", "True")),
     ("tests/test_fo_historical_coverage.py", "test_regime_weakness_pooled_counts_and_sample_gate", ()),
     ("tests/test_fo_historical_coverage.py", "test_corrupted_regime_receipt_blocks", ("authority",)),
+    ("tests/test_fo_historical_coverage.py", "test_weakness_review_actual_later_cohort", ()),
+    ("tests/test_fo_historical_coverage.py", "test_weakness_review_deterministic_discovery", ()),
+    ("tests/test_fo_historical_coverage.py", "test_weakness_review_empty_predictions_is_data_task", ()),
+    ("tests/test_fo_historical_coverage.py", "test_weakness_review_rejects_invalid_cohort", ("same_day", "reused_source", "authority")),
+    ("tests/test_fo_historical_coverage.py", "test_weakness_review_no_retained_predictions_is_inconclusive", ())
     ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )
