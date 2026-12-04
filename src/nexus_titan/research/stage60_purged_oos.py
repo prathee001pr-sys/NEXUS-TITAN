@@ -350,3 +350,95 @@ def inspect_stage60_purged_oos(
         related_options_snapshot_count=option_count,
         research_config=config,
     )
+
+
+# Fixed diagnostic labels, not a learned regime model or a trading rule.
+REGIME_NAMES = ("UP_TREND", "DOWN_TREND", "RANGE", "FLAT")
+
+
+def classify_origin_regime(closes):
+    """Use five completed closes ending at origin; never inspect its target."""
+    if len(closes) != 5 or any(type(x) is not Decimal or not x.is_finite()
+                               or not 0 < x <= Decimal("1000000000")
+                               or x.as_tuple().exponent < -8
+                               or len(x.as_tuple().digits) > 18 for x in closes):
+        raise ValueError("five bounded origin closes required")
+    with localcontext(Context(prec=28)):
+        movement = sum(abs(b-a) for a, b in zip(closes, closes[1:]))
+        net = closes[-1] - closes[0]
+        if movement == 0:
+            return "FLAT"
+        if abs(net) * 2 >= movement:
+            return "UP_TREND" if net > 0 else "DOWN_TREND"
+        return "RANGE"
+
+
+def summarize_regime_counts(rows):
+    """Pool integer counts; no averaging session hit rates or promotion."""
+    result = {}
+    for regime in REGIME_NAMES:
+        c, n, k = (sum(row[regime][field] for row in rows)
+                   for field in ("candidate_labels", "directional_predictions", "correct_directions"))
+        if not 0 <= k <= n <= c:
+            raise ValueError("inconsistent regime counts")
+        result[regime] = {
+            "candidate_labels": c, "directional_predictions": n,
+            "correct_directions": k, "neutral_labels": c-n,
+            "hit_rate_bps_floor": k*10000//n if n else None,
+            "review_reason": ("NO_PREDICTIONS" if n == 0 else
+                              "INSUFFICIENT_DIAGNOSTIC_SAMPLE" if n < 30 else
+                              "BELOW_HALF_CORRECT_REVIEW" if k*2 < n else
+                              "NO_BELOW_HALF_FLAG"),
+        }
+    return result
+
+
+def inspect_origin_regime_diagnostics(history, report):
+    """Attach to an existing Stage60/61 checked report; no fitting or orders."""
+    rows = history.candles
+    if report.source_file_sha256 != history.file_sha256:
+        raise ValueError("regime source mismatch")
+    indices = {row.timestamp: i for i, row in enumerate(rows)}
+    if len(indices) != len(rows):
+        raise ValueError("duplicate candle origin")
+    counts = {name: dict(candidate_labels=0, directional_predictions=0,
+                         correct_directions=0) for name in REGIME_NAMES}
+    seen = set()
+    for fold in report.folds:
+        first, last = indices[fold.holdout_first_at], indices[fold.holdout_last_at]
+        observations = {o.origin_at: o for o in fold.observations}
+        if (first < 4 or last <= first or last-first != fold.candidate_label_count
+                or len(observations) != len(fold.observations)):
+            raise ValueError("invalid regime holdout")
+        for i in range(first, last):
+            origin = rows[i].timestamp
+            if origin in seen:
+                raise ValueError("overlapping regime labels")
+            seen.add(origin)
+            name = classify_origin_regime(tuple(row.close for row in rows[i-4:i+1]))
+            bucket = counts[name]
+            bucket["candidate_labels"] += 1
+            o = observations.pop(origin, None)
+            if o is not None:
+                if (o.target_at != rows[i+1].timestamp or o.prediction not in (-1, 1)
+                        or type(o.correct) is not bool):
+                    raise ValueError("invalid regime observation")
+                bucket["directional_predictions"] += 1
+                bucket["correct_directions"] += int(o.correct)
+        if observations:
+            raise ValueError("unconsumed regime observations")
+    if tuple(sum(row[field] for row in counts.values()) for field in
+             ("candidate_labels", "directional_predictions", "correct_directions")) != (
+            report.total_candidate_labels, report.total_directional_predictions,
+            report.total_correct_directions):
+        raise ValueError("regime reconciliation mismatch")
+    return {
+        "schema": "titan.fo.origin-regime-diagnostic.v1",
+        "lookback_completed_closes": 5,
+        "trend_efficiency_threshold": "1/2",
+        "by_regime": summarize_regime_counts([counts]),
+        "oos_evidence_sha256": report.local_evidence_digest,
+        "review_only": True,
+        "strategy_promotion_authorized": False,
+        "real_market_performance_verified": False,
+    }
