@@ -6,6 +6,7 @@ change permissions, or deploy changes without explicit human approval.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -147,6 +148,10 @@ class LearningStore:
                     base_sha256 TEXT NOT NULL, candidate_sha256 TEXT NOT NULL, candidate_source TEXT NOT NULL,
                     status TEXT NOT NULL, created_at TEXT NOT NULL, reviewed_by TEXT
                 );
+                CREATE TABLE IF NOT EXISTS skill_drafts (
+                    proposal_id TEXT PRIMARY KEY REFERENCES proposals(proposal_id),
+                    canonical_json TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_learnings_topic ON learnings(topic);
                 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
                 CREATE INDEX IF NOT EXISTS idx_strategy_regime ON strategy_regime_evidence(strategy_key, regime);
@@ -255,6 +260,24 @@ class LearningStore:
         return matches
 
 
+def _skill_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _skill_digest(value):
+    return hashlib.sha256(_skill_json(value).encode("utf-8")).hexdigest()
+
+
+def _skill_evidence(db, ids):
+    snapshots = []
+    for identity in ids:
+        row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (identity,)).fetchone()
+        if row is None:
+            raise ValueError("Skill evidence record is missing.")
+        snapshots.append({"learning_id": identity, "sha256": _skill_digest(dict(row))})
+    return snapshots
+
+
 class TitanEvolveEngine:
     """Orchestrates evidence-based learning, experiments and human-gated promotion."""
 
@@ -308,6 +331,50 @@ class TitanEvolveEngine:
                         json.dumps({"risk_level": risk}), _now()))
         return proposal
 
+    def propose_skill_draft(self, name: str, description: str, instructions: str,
+                            rationale: str, evidence_ids=()) -> tuple[ImprovementProposal, bool]:
+        """Persist a bounded, immutable skill candidate with memory provenance.
+
+        Evidence is context only, not proof of improvement or authorization.
+        Identical drafts reuse a proposal, including rejected/promoted proposals.
+        """
+        fields = {"name": name, "description": description, "instructions": instructions,
+                  "rationale": rationale}
+        limits = {"name": 200, "description": 4000, "instructions": 16000, "rationale": 4000}
+        for key, value in fields.items():
+            if type(value) is not str or len(value) > limits[key]:
+                raise ValueError("Invalid or oversized skill draft field.")
+            fields[key] = _required_text(value, key)
+        if (type(evidence_ids) not in (tuple, list) or len(evidence_ids) > 16
+                or any(type(i) is not str or not i.strip() or len(i) > 128 for i in evidence_ids)):
+            raise ValueError("Skill evidence IDs must be bounded strings.")
+        ids = sorted(set(evidence_ids))
+        with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            body = {"schema": "titan.evolve.skill-draft.v1", **fields,
+                    "evidence": _skill_evidence(db, ids)}
+            encoded = _skill_json(body)
+            identity = "skill-draft:" + _skill_digest(body)
+            row = db.execute("SELECT * FROM proposals WHERE proposal_id=?", (identity,)).fetchone()
+            if row is not None:
+                saved = db.execute("SELECT canonical_json FROM skill_drafts WHERE proposal_id=?",
+                                   (identity,)).fetchone()
+                if saved is None or saved[0] != encoded:
+                    raise ValueError("Existing skill draft evidence has changed.")
+                return ImprovementProposal(*(row[k] for k in (
+                    "proposal_id", "title", "description", "rationale", "expected_benefit",
+                    "risk_level", "status", "created_at"))), False
+            proposal = ImprovementProposal(identity, "Proposed skill: " + fields["name"],
+                fields["description"], fields["rationale"],
+                "Reusable capability after testing and human approval.", "LOW", "PROPOSED", _now())
+            db.execute("INSERT INTO proposals(proposal_id,title,description,rationale,expected_benefit,risk_level,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                       tuple(asdict(proposal).values()))
+            db.execute("INSERT INTO skill_drafts VALUES(?,?)", (identity, encoded))
+            db.execute("INSERT INTO audit_log(event,entity_type,entity_id,details_json,created_at) VALUES(?,?,?,?,?)",
+                       ("SKILL_DRAFT_PROPOSED", "proposal", identity,
+                        _skill_json({"evidence_count": len(ids), "research_only": True}), _now()))
+            return proposal, True
+
     def record_experiment(self, proposal_id: str, baseline_metric: float, candidate_metric: float,
                           metric_name: str, sample_size: int, out_of_sample: bool,
                           safety_checks_passed: bool, metric_direction: str = "higher") -> ExperimentResult:
@@ -355,6 +422,22 @@ class TitanEvolveEngine:
                 raise ValueError("Unknown proposal_id.")
             if proposal["status"] != "VALIDATED":
                 raise PermissionError("Promotion requires a passing out-of-sample experiment and safety checks.")
+            if proposal_id.startswith("skill-draft:"):
+                draft = db.execute("SELECT canonical_json FROM skill_drafts WHERE proposal_id=?",
+                                   (proposal_id,)).fetchone()
+                if draft is None:
+                    raise PermissionError("Skill draft receipt missing.")
+                body = json.loads(draft[0])
+                if ("skill-draft:" + _skill_digest(body) != proposal_id
+                        or (name.strip(), description.strip(), instructions.strip()) !=
+                           (body["name"], body["description"], body["instructions"])):
+                    raise PermissionError("Promotion must match the original skill draft.")
+                try:
+                    current = _skill_evidence(db, [item["learning_id"] for item in body["evidence"]])
+                except ValueError as exc:
+                    raise PermissionError("Skill draft evidence is missing.") from exc
+                if current != body["evidence"]:
+                    raise PermissionError("Skill draft evidence has changed.")
             latest = db.execute("SELECT MAX(version) AS version FROM skills WHERE skill_id=?", (proposal_id,)).fetchone()
             version = (latest["version"] or 0) + 1
             skill = SkillVersion(proposal_id, _required_text(name, "name"), version,

@@ -138,6 +138,8 @@ class LearningMemoryAgent(SpecialistAgent):
             saved_id = record.learning_id
         query = context.get("memory_query")
         found = context.engine.store.search_learnings(query, limit=10) if query else []
+        context.shared["memory_references"] = list(dict.fromkeys(
+            ([saved_id] if saved_id else []) + [r.learning_id for r in found]))
         if saved_id is None and not query:
             return self.outcome("IDLE", "No explicit learning record or retrieval query supplied.")
         return self.outcome("COMPLETED", "Learning memory operation completed.",
@@ -298,17 +300,25 @@ class SkillDevelopmentAgent(SpecialistAgent):
             skill = research.get("skill_draft") if isinstance(research, Mapping) else None
         if not isinstance(skill, Mapping) or not skill.get("name") or not skill.get("instructions"):
             return self.outcome("IDLE", "No explicit or LLM-generated skill draft supplied; no skill was activated.")
-        proposal = context.engine.propose_improvement(
-            title=f"Proposed skill: {skill['name']}",
-            description=str(skill.get("description", "Reusable workflow skill candidate.")),
-            rationale=str(skill.get("rationale", "Generated from an explicitly supplied learning need.")),
-            expected_benefit="Reusable capability after testing and human approval.", risk_level="LOW")
+        ids = skill.get("evidence_ids", ())
+        if type(ids) not in (tuple, list):
+            raise ValueError("Skill evidence IDs must be a sequence.")
+        if skill.get("reuse_memory") is True:
+            ids = list(ids) + context.shared.get("memory_references", [])
+        name = skill["name"]
+        description = skill.get("description", "Reusable workflow skill candidate.")
+        instructions = skill["instructions"]
+        proposal, created = context.engine.propose_skill_draft(
+            name, description, instructions,
+            skill.get("rationale", "Generated from an explicitly supplied learning need."), ids)
         context.shared.setdefault("skill_drafts", []).append({
-            "proposal_id": proposal.proposal_id, "name": str(skill["name"]),
-            "description": str(skill.get("description", "")), "instructions": str(skill["instructions"]),
+            "proposal_id": proposal.proposal_id, "name": name.strip(),
+            "description": description.strip(), "instructions": instructions.strip(),
         })
-        return self.outcome("PROPOSED", "Created a skill proposal; it remains inactive until evidence and human approval.",
-                            artifacts={"proposal_id": proposal.proposal_id, "name": str(skill["name"])})
+        return self.outcome("PROPOSED", "Stored or retrieved a skill draft; no skill was automatically activated.",
+                            artifacts={"proposal_id": proposal.proposal_id, "name": name.strip(),
+                                       "created": created, "proposal_status": proposal.status,
+                                       "evidence_count": len(set(ids))})
 
 
 class ExperimentationAgent(SpecialistAgent):
