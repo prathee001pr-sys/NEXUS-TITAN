@@ -183,6 +183,10 @@ GROUPS = (
     ("tests/test_fo_historical_coverage.py", "test_outer_manifest_mutation_detected", ()),
     ("tests/test_fo_historical_coverage.py", "test_reused_directory_rejected", ()),
     ("tests/test_fo_portable_runner.py", "test_portable_historical_coverage", ()),
+    ("tests/test_fo_historical_coverage.py", "test_full_session_oos_counts", ("False", "True")),
+    ("tests/test_fo_historical_coverage.py", "test_session_oos_rejects_partial_grid", ()),
+    ("tests/test_fo_historical_coverage.py", "test_missing_session_oos_does_not_claim_complete", ()),
+    ("tests/test_fo_historical_coverage.py", "test_oos_aggregation_uses_counts_not_session_average", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_surplus_observations_cannot_cover_another_session", ()),
     ("tests/test_stage64_shadow_trial_governance.py", "test_trial_metrics_independent_of_decimal_context", ()),
 )
