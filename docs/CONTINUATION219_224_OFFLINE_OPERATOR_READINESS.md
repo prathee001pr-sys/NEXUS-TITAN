@@ -239,3 +239,7 @@ inventory and strengthened Stage64 daily observation coverage and exact
 threshold arithmetic. Prior 239-case receipts cannot pass. The plan/calendar,
 clock, evidence and daily performance remain operator declarations, not real
 forward-trial acceptance. No risk-cap changes, broker access or live permission.
+
+## Candidate: 256-case acceptance and historical coverage
+
+The pinned [historical coverage auditor](READY_V1_FO_HISTORICAL_COVERAGE.md) adds declared session inventory and missing-date reporting, source pin checks, a portable CLI, and six selected synthetic acceptance identities. Real history, authenticated calendar, global risk and forward paper acceptance remain outstanding.
