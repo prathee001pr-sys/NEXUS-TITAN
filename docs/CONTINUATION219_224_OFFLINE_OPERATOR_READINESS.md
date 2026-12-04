@@ -243,3 +243,7 @@ forward-trial acceptance. No risk-cap changes, broker access or live permission.
 ## Candidate: 256-case acceptance and historical coverage
 
 The pinned [historical coverage auditor](READY_V1_FO_HISTORICAL_COVERAGE.md) adds declared session inventory and missing-date reporting, source pin checks, a portable CLI, and six selected synthetic acceptance identities. Real history, authenticated calendar, global risk and forward paper acceptance remain outstanding.
+
+## Candidate: 261-case acceptance and full-session OOS coverage
+
+The historical coverage manifest optionally pins a session-oos profile. Existing Stage59/60/61 validate full declared futures minute grids and fixed session-local directional diagnostics. Missing sessions and zero predictions remain explicit; no real P&L, strategy training or promotion is claimed.
