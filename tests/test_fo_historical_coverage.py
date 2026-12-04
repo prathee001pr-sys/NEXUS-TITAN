@@ -155,3 +155,100 @@ def test_cli_bad_manifest_does_not_echo_private_path(tmp_path, capsys):
     assert report["status"] == "BLOCKED"
     assert str(tmp_path) not in str(report)
     assert report["broker_orders_transmitted"] == 0
+
+
+def _full_session(root, plan, rising=False):
+    from datetime import datetime, timedelta
+    folder = root / "session"
+    path = folder / "future/future.csv"
+    lines = path.read_text().splitlines()
+    start = datetime.fromisoformat(lines[1].split(",")[0])
+    rows = [lines[0]]
+    for i in range(375):
+        fields = lines[1].split(",")
+        fields[0] = (start + timedelta(minutes=i)).isoformat()
+        if rising:
+            price = 10000 + 5*i
+            fields[6:10] = [f"{price//100}.{price%100:02d}"] * 4
+        rows.append(",".join(fields))
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    manifest = folder / "future.json"
+    d = json.loads(manifest.read_text())
+    d["declaration"]["expected_last"] = (start + timedelta(minutes=374)).isoformat()
+    d["declaration"]["expected_sha256"] = sha(path)
+    manifest.write_text(json.dumps(d), encoding="utf-8")
+    plan["cases"][0]["manifest_sha256"][0] = sha(manifest)
+    plan["research_profile"] = "session-oos"
+
+
+@pytest.mark.parametrize("rising", [False, True])
+def test_full_session_oos_counts(scenario, rising):
+    root, plan = scenario
+    _full_session(root, plan, rising)
+    report = audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
+    result = report["session_oos"]
+    counts = result["overall"]
+    assert report["all_inspected_futures_minute_grids_structurally_verified"] is True
+    assert counts["candidate_labels"] == 232
+    assert counts["directional_predictions"] == (232 if rising else 0)
+    assert counts["correct_directions"] == (232 if rising else 0)
+    assert counts["hit_rate_bps_floor"] == (10000 if rising else None)
+    assert counts["sessions_meeting_local_sample_floor"] == int(rising)
+    assert result["by_underlying"]["NIFTY"] == counts
+    assert result["by_underlying"]["BANKNIFTY"]["hit_rate_bps_floor"] is None
+    assert result["real_market_performance_verified"] is False
+    assert report["full_session_minute_grid_verified"] is False
+
+
+def test_session_oos_rejects_partial_grid(scenario):
+    root, plan = scenario
+    plan["research_profile"] = "session-oos"
+    with pytest.raises(ValueError, match="375"):
+        audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
+
+
+def test_missing_session_oos_does_not_claim_complete(scenario, capsys):
+    root, plan = scenario
+    _full_session(root, plan, True)
+    plan["expected"].append({"underlying": "BANKNIFTY", "session_date": "2026-11-02"})
+    digest = save(root, plan)
+    assert audit.main(["--root", str(root), "--manifest-sha256", digest]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["session_oos"]["all_declared_sessions_inspected"] is False
+    assert result["session_oos"]["overall"]["sessions"] == 1
+    assert result["live_trading_authorized"] is False
+
+
+@pytest.mark.parametrize("profile", [True, None, "optimized"])
+def test_unknown_research_profile_blocks(scenario, profile):
+    root, plan = scenario
+    plan["research_profile"] = profile
+    with pytest.raises(ValueError, match="profile"):
+        audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
+
+
+def test_oos_aggregation_uses_counts_not_session_average():
+    def row(n, c):
+        return {"directional_oos": {"directional_predictions": n, "correct_directions": c,
+                                    "candidate_labels": 232, "sample_sufficient": n >= 100}}
+    result = audit._summarize_oos([row(200, 100), row(1, 1), row(0, 0)])
+    assert result["directional_predictions"] == 201
+    assert result["correct_directions"] == 101
+    assert result["hit_rate_bps_floor"] == 5024
+    assert result["neutral_labels"] == 495
+    assert result["sessions_meeting_local_sample_floor"] == 1
+
+
+@pytest.mark.parametrize("field,value", [("correct_directions", 233), ("fold_count", True),
+                                          ("live_trading_authorized", True), ("sample_sufficient", False)])
+def test_oos_receipt_inconsistency_blocks(scenario, monkeypatch, field, value):
+    root, plan = scenario
+    _full_session(root, plan, True)
+    original = audit.run_local_intake
+    def changed(*args, **kwargs):
+        report = original(*args, **kwargs)
+        report["directional_oos"][field] = value
+        return report
+    monkeypatch.setattr(audit, "run_local_intake", changed)
+    with pytest.raises(ValueError):
+        audit.inspect_historical_coverage(root, expected_sha256=save(root, plan))
