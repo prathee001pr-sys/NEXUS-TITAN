@@ -12,9 +12,9 @@ import pytest
 
 from nexus_titan.ai_agents import MarketAnalystAgent
 from nexus_titan.data.fo_pilot import COLUMNS, JAN_DAYS
-from nexus_titan.research.fo_agent_study import _calibration_diagnostics, _fit, _score, run_study
+from nexus_titan.research.fo_agent_study import _calibration_diagnostics, _fit, _learning_review, _score, run_study
 from nexus_titan.research.fo_pilot import _trade_excursion
-from nexus_titan.self_improvement.engine import LearningStore, TitanEvolveEngine
+from nexus_titan.self_improvement.engine import LearningRecord, LearningStore, TitanEvolveEngine
 from nexus_titan.self_improvement.agents import EvolutionAgentCoordinator, SpecialistAgent
 
 HERE = Path(__file__).parent
@@ -53,10 +53,21 @@ def test_study_restart_freezes_fit_and_counts_alias_reuse(tmp_path):
     assert replay["calibration_diagnostics"] == diagnostics
     assert replay["record_sha256"] == audit["record_sha256"]
     assert replay["added"] == 0 and replay["prior_scored_runs_in_this_store"] == 1
+    lesson = LearningStore(db).get_learning(audit["learning_review_id"])
+    assert json.loads(lesson.content) == audit["learning_review"]
+    assert lesson.source == audit["learning_review_sha256"]
+    assert replay["learning_review_id"] == lesson.learning_id
+    assert replay["learning_review_sha256"] == lesson.source
+    assert not audit["learning_review"]["strategy_promotion_authorized"]
     pin = tape(path, reverse=True)
     alias = invoke("fit")
     assert alias["source_sha256"] != fit["source_sha256"] and alias["cohort_sha256"] == fit["cohort_sha256"]
     assert alias["prior_distinct_registrations_in_this_store"] == 1
+    invoke("validate")
+    alias_audit = invoke("audit")
+    assert alias_audit["learning_review_id"] == lesson.learning_id
+    assert alias_audit["learning_review_sha256"] == lesson.source
+    assert len(LearningStore(db).list_learnings(topic="fo-market-analyst-learning-review")) == 1
 
 
 def test_changed_lesson_cannot_score_later_cohort(tmp_path):
@@ -155,3 +166,41 @@ def test_calibration_diagnostics_pooled_comparator_and_unsupported_calls():
     assert _calibration_diagnostics(discovery, reversed_counts, fit)["brier_gain_vs_pooled"] < 0
     empty = _calibration_diagnostics({}, counts, _fit({}))
     assert empty["matched_calls"] == 0 and empty["pooled_brier_matched"] is None
+
+
+def test_learning_review_requires_both_cohorts_and_detects_reversal():
+    fit_groups = {"weak": {"n": 100, "hits": 20}, "strong": {"n": 100, "hits": 80}}
+    discovery = {"fit": _fit(fit_groups), "by_regime": fit_groups, "profile": "NIFTY",
+                 "cohort_sha256": "a"*64}
+    def receipt(key, rows):
+        groups = {k: {"n": n, "hits": hits, "rule_squared_error": n*2500}
+                  for k, n, hits in rows}
+        return {"cohort_sha256": key*64, "by_regime": groups,
+                "comparison": _score(groups, discovery["fit"]), "disposition": "REJECT"}
+    good = [("weak", 50, 10), ("strong", 50, 40)]
+    bad = [("weak", 50, 40), ("strong", 50, 10)]
+    thin = [("weak", 2, 0), ("unseen", 100, 50)]
+    validate = receipt("b", good)
+    for rows, expected in [(good, "FURTHER_PRIVATE_RESEARCH_ONLY"), (bad, "REJECT"),
+                           (thin, "INSUFFICIENT_EVIDENCE")]:
+        _, review = _learning_review(discovery, validate, receipt("c", rows))
+        assert review["calibration_disposition"] == expected
+        assert not review["independent_test_verified"] and not review["live_trading_authorized"]
+    _, review = _learning_review(discovery, receipt("b", bad), receipt("c", thin))
+    assert review["calibration_disposition"] == "REJECT"
+
+
+def test_companion_conflict_rolls_back_receipt_and_cohort_use(tmp_path):
+    store = LearningStore(tmp_path/"memory.sqlite")
+    def row(key, content):
+        return LearningRecord(key, "synthetic-test", content, "source", "2026-01-01T00:00:00Z",
+                              0.0, "fixture", ())
+    original = row("lesson", "original")
+    store.add_learnings_once([original])
+    receipt = row("receipt", "observation")
+    with pytest.raises(ValueError, match="different evidence"):
+        store.record_cohort_use(receipt, "a"*64, companions=(row("lesson", "changed"),))
+    assert store.get_learning("receipt") is None
+    assert store.get_learning("lesson") == original
+    assert store.record_cohort_use(receipt, "a"*64, companions=(original,)) == (1, 0, 0)
+    assert store.record_cohort_use(receipt, "a"*64, companions=(original,)) == (0, 1, 1)

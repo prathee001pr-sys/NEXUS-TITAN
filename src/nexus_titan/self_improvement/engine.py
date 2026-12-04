@@ -194,11 +194,14 @@ class LearningStore:
                 raise ValueError("Research identity already contains different evidence")
         return added
 
-    def record_cohort_use(self, record: LearningRecord, cohort_sha256: str):
-        """Commit one research receipt and its repeat-use count together."""
+    def record_cohort_use(self, record: LearningRecord, cohort_sha256: str, *, companions=()):
+        """Commit a research receipt, bounded derived lessons and repeat-use count atomically."""
+        if len(companions) > 16:
+            raise ValueError("Companion learning batch exceeds budget")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             added = self._checkpoint_records(db, [record])
+            self._checkpoint_records(db, companions)
             db.execute("""CREATE TABLE IF NOT EXISTS research_cohort_use(
                 cohort_sha256 TEXT NOT NULL, learning_id TEXT NOT NULL REFERENCES learnings(learning_id),
                 runs INTEGER NOT NULL CHECK(runs > 0), PRIMARY KEY(cohort_sha256, learning_id))""")
