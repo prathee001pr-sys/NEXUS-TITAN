@@ -43,7 +43,7 @@ def _root(path):
     return path.resolve(strict=True)
 
 
-def _assert_report(report, key, case):
+def _assert_report(report, key, case, profile):
     if (report["status"] != "STRUCTURAL_QA_PASSED_ONLY"
             or report["underlying"] != key[0]
             or report["plan_sha256"] != case["intake_sha256"]
@@ -51,7 +51,7 @@ def _assert_report(report, key, case):
             or any(report[k] is not False for k in _FLAGS)
             or type(report["broker_orders_transmitted"]) is not int
             or report["broker_orders_transmitted"] != 0
-            or report["directional_oos"] is not None):
+            or (profile == "structural" and report["directional_oos"] is not None)):
         raise ValueError("intake report identity or scope mismatch")
     zone = ZoneInfo("Asia/Kolkata")
     for field in ("first_option_observed_at", "last_option_observed_at"):
@@ -62,6 +62,49 @@ def _assert_report(report, key, case):
             raise ValueError("positive observed counts required")
     for field in ("futures_sha256", "options_inventory_sha256", "options_source_manifest_sha256", "alignment_sha256"):
         _hash(report[field])
+    if profile == "session-oos":
+        _validate_oos(report)
+
+
+def _validate_oos(report):
+    oos = report["directional_oos"]
+    config = {"initial_train_bars": 60, "holdout_bars": 30, "embargo_bars": 5,
+              "max_folds": 8, "fast_ma_bars": 3, "slow_ma_bars": 5,
+              "minimum_oos_predictions": 100}
+    if (type(oos) is not dict or report["futures_bars"] != 375
+            or oos["scope"] != "FIXED_MA_DIRECTIONAL_OOS_NOT_FO_BACKTEST_PNL"
+            or oos["profile"] != "session" or oos["configuration"] != config
+            or any(type(oos["configuration"][k]) is not int for k in config)
+            or type(oos["fold_count"]) is not int or oos["fold_count"] != 8
+            or type(oos["candidate_labels"]) is not int or oos["candidate_labels"] != 232
+            or any(oos[k] is not False for k in (
+                "execution_or_options_pnl_reconciled", "global_risk_veto_verified",
+                "options_pnl_verified", "actual_fills_verified",
+                "strategy_promotion_authorized", "live_trading_authorized"))):
+        raise ValueError("session OOS scope or configuration mismatch")
+    n, c = oos["directional_predictions"], oos["correct_directions"]
+    if (type(n) is not int or type(c) is not int or not 0 <= c <= n <= 232
+            or oos["sample_sufficient"] is not (n >= 100)):
+        raise ValueError("inconsistent OOS counts")
+    for k in ("evidence_sha256", "replay_scorecard_sha256"):
+        _hash(oos[k])
+
+
+def _summarize_oos(reports):
+    rows = [r["directional_oos"] for r in reports]
+    predictions = sum(r["directional_predictions"] for r in rows)
+    correct = sum(r["correct_directions"] for r in rows)
+    return {
+        "sessions": len(rows),
+        "candidate_labels": sum(r["candidate_labels"] for r in rows),
+        "directional_predictions": predictions,
+        "correct_directions": correct,
+        "neutral_labels": sum(r["candidate_labels"] for r in rows) - predictions,
+        "hit_rate_bps_floor": correct * 10000 // predictions if predictions else None,
+        "sessions_meeting_local_sample_floor": sum(r["sample_sufficient"] for r in rows),
+        "actual_pnl_verified": False,
+        "strategy_promotion_authorized": False,
+    }
 
 
 def inspect_historical_coverage(root, *, manifest_name="coverage.json", expected_sha256):
@@ -71,7 +114,10 @@ def inspect_historical_coverage(root, *, manifest_name="coverage.json", expected
     plan, digest = read_manifest(manifest)
     if digest != expected_sha256:
         raise ValueError("coverage manifest digest mismatch")
-    require_fields(plan, ("schema", "expected", "cases"))
+    require_fields(plan, ("schema", "expected", "cases"), ("research_profile",))
+    profile = plan.get("research_profile", "structural")
+    if type(profile) is not str or profile not in ("structural", "session-oos"):
+        raise ValueError("unknown pinned research profile")
     if plan["schema"] != "titan.fo.historical-coverage.v1":
         raise ValueError("unsupported coverage schema")
     expected, cases = plan["expected"], plan["cases"]
@@ -111,8 +157,8 @@ def inspect_historical_coverage(root, *, manifest_name="coverage.json", expected
     futures_seen = set()
     options_seen = set()
     for key, (directory, case) in sorted(prepared.items()):
-        report = run_local_intake(directory)
-        _assert_report(report, key, case)
+        report = run_local_intake(directory, directional_oos=True, oos_profile="session") if profile == "session-oos" else run_local_intake(directory)
+        _assert_report(report, key, case, profile)
         f, o = report["futures_sha256"], report["options_source_manifest_sha256"]
         if f in futures_seen or o in options_seen:
             raise ValueError("reused source evidence across distinct sessions")
@@ -123,8 +169,8 @@ def inspect_historical_coverage(root, *, manifest_name="coverage.json", expected
     # Re-run bounded source validation after all cases, so a change to an earlier
     # case during a later one cannot leave a stale aggregate receipt.
     for key, (directory, case) in sorted(prepared.items()):
-        again = run_local_intake(directory)
-        _assert_report(again, key, case)
+        again = run_local_intake(directory, directional_oos=True, oos_profile="session") if profile == "session-oos" else run_local_intake(directory)
+        _assert_report(again, key, case, profile)
         if again != reports[key]:
             raise ValueError("case evidence changed during coverage audit")
     if read_manifest(_safe_child(root, manifest_name))[1] != digest:
@@ -141,12 +187,26 @@ def inspect_historical_coverage(root, *, manifest_name="coverage.json", expected
             "alignment_sha256", "plan_sha256", "manifest_sha256")}}
         for key, report in sorted(reports.items())
     ]
+    if profile == "session-oos":
+        for detail, (_, report) in zip(details, sorted(reports.items())):
+            detail["directional_oos"] = report["directional_oos"]
     markets = {}
     for underlying in ("NIFTY", "BANKNIFTY"):
         required = sum(k[0] == underlying for k in wanted)
         observed = sum(k[0] == underlying for k in reports)
         markets[underlying] = {"expected": required, "inspected": observed, "missing": required - observed}
+    research = None
+    if profile == "session-oos":
+        research = {"scope": "FIXED_SESSION_LOCAL_DIRECTIONAL_DIAGNOSTIC_ONLY",
+                    "all_declared_sessions_inspected": not missing,
+                    "overall": _summarize_oos(reports.values()),
+                    "by_underlying": {u: _summarize_oos(r for k, r in reports.items() if k[0] == u)
+                                      for u in ("NIFTY", "BANKNIFTY")},
+                    "cross_session_training_performed": False,
+                    "real_market_performance_verified": False}
     return {
+        **({"session_oos": research, "all_inspected_futures_minute_grids_structurally_verified": bool(reports)}
+           if research is not None else {}),
         "schema": "titan.fo.historical-coverage-report.v1",
         "status": "INCOMPLETE_DECLARED_COVERAGE" if missing else "DECLARED_COVERAGE_STRUCTURAL_ONLY",
         "coverage_manifest_sha256": digest,
