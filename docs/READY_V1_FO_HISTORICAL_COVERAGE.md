@@ -119,3 +119,21 @@ of validation data, multiple hypotheses, and correlated observations can bias
 results. Independently pre-register a future validation plan before inspecting
 its data if using this for real research. No automatic EVOLVE policy mutation,
 strategy promotion, training, risk change, broker or live authority is added.
+
+## Pinned research registration
+
+The weakness-review command now supports a separate local schedule manifest
+with schema titan.fo.registration-schedule.v1 and validation_sessions (1–12
+objects containing underlying and session_date). With discovery arguments,
+--registration-name schedule.json and --registration-sha256 its exact byte
+SHA-256, it outputs a registration JSON containing deterministic candidate
+identities, discovery-plan digest and exact later session schedule. Save that
+output privately before looking at validation data. For validation, provide
+--registration-name registration.json and its new exact byte digest together
+with the existing discovery and validation arguments. Any changed candidate
+lineage, session substitution, authority field or input digest blocks review.
+The code does not establish when a registration was created, whether someone
+already saw the later data, or whether the evidence is independently authentic.
+Keep an independently timestamped registration for real research. No automatic
+training, deployment, strategy promotion, paper order or live trading permission
+is added. Existing unregistered diagnostic commands remain research-only.
