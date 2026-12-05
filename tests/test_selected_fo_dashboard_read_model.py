@@ -104,3 +104,44 @@ def test_unprotected_legacy_book_cannot_attach(tmp_path):
         SelectedFOReadModel(book)
     with pytest.raises(ValueError,match="read model"):
         DashboardBackendService(VirtualAccount("LEGACY",1000),selected_fo_dashboard=object())
+
+
+def test_closed_trade_scorecard_actual_replayed_positions(tmp_path):
+    close_helpers = runpy.run_path(str(Path(__file__).parent/"test_stage89_synthetic_option_close.py"))
+    env = close_helpers["setup"](tmp_path)
+    enter, request, close = (close_helpers[k] for k in ("enter","request","close"))
+    view = SelectedFOReadModel(env["book"])
+    ce = enter(env, "NIFTY")
+    pe = enter(env, "BANKNIFTY")
+    assert view.snapshot()["closed_trade_scorecard"]["overall"]["completed_trades"] == 0
+    close(env, request(env, ce, quantity=25, bid=600, op="partial-ce"))
+    assert view.snapshot()["closed_trade_scorecard"]["overall"]["completed_trades"] == 0
+    close(env, request(env, ce, bid=600, op="final-ce"))
+    close(env, request(env, pe, bid=500, op="final-pe"))
+    snap = env["book"].snapshot_local_synthetic_portfolio()
+    result = view.snapshot()
+    score = result["closed_trade_scorecard"]
+    overall = score["overall"]
+    assert overall["completed_trades"] == 2
+    assert overall["wins"] == overall["losses"] == 1
+    assert overall["win_rate_pct"] == "50.0000"
+    assert overall["net_pnl_cents"] == snap.realized_net_pnl_cents
+    assert score["by_option_type"]["CE"]["wins"] == 1
+    assert score["by_option_type"]["PE"]["losses"] == 1
+    assert score["by_option_type"]["CE"]["closed_trade_profit_factor"] is None
+    assert score["by_option_type"]["PE"]["closed_trade_profit_factor"] == "0.0000"
+    assert score["maximum_marked_equity_drawdown_pct"] is None
+    assert score["actual_market_performance_verified"] is False
+    assert env["book"].snapshot_local_synthetic_portfolio() == snap
+    assert result == SelectedFOReadModel(reopen(env)).snapshot()
+
+
+def test_empty_and_blocked_scorecard_do_not_invent_performance(tmp_path):
+    env = environment(tmp_path)
+    view = SelectedFOReadModel(env["book"])
+    empty = view.snapshot()["closed_trade_scorecard"]["overall"]
+    assert empty["completed_trades"] == 0
+    assert empty["net_pnl_cents"] is empty["win_rate_pct"] is None
+    assert empty["closed_trade_profit_factor"] is empty["closed_trade_expectancy_cents"] is None
+    assert view.snapshot()["live_trading_enabled"] is False
+    assert DashboardBackendService(VirtualAccount("LEGACY",1000)).get_selected_fo_status()["closed_trade_scorecard"] is None
