@@ -73,7 +73,7 @@ def test_nonzero_exit_cannot_pass(monkeypatch,tmp_path):
 def test_success_still_denies_external_authority(monkeypatch,full):
     monkeypatch.setattr(runner,"_run",lambda name,*a:{"check":name,"status":"PASSED"})
     r=runner.run_readiness(full=full)
-    assert r["checks_executed"] == 6 + int(full)
+    assert r["checks_executed"] == 7 + int(full)
     assert r["status"]=="LOCAL_SMOKE_PASSED" and r["full_regression_passed_locally"] is full
     assert all(r[k] is False for k in ("live_trading_authorized","production_ready",
           "licensed_market_data_verified","external_github_ci_verified","owner_only_pwa_verified"))
@@ -107,3 +107,31 @@ def test_specialist_receipt_must_preserve_roles_and_review_gate(fault):
         rows[-1]["status"] = "PROMOTED"
     with pytest.raises(ValueError):
         runner._validate_report(check[0], json.dumps(data).encode(), check[2])
+
+
+@pytest.mark.parametrize("role,status", [
+    ("KNOWLEDGE_DISCOVERY", "SKIPPED"),
+    ("DEEP_RESEARCH", "BLOCKED"),
+    ("EXPERIMENTATION", "UNKNOWN"),
+    ("ADVERSARIAL_RED_TEAM", "COMPLETED"),
+    ("EVOLUTION_MANAGER", "INCOMPLETE"),
+])
+def test_specialist_receipt_rejects_nonaccepted_status(role,status):
+    check = next(c for c in runner.CHECKS if c[0] == "evolve_specialists")
+    data = valid_report(check[0], check[2])
+    next(row for row in data["specialists"] if row["agent_id"] == role)["status"] = status
+    with pytest.raises(ValueError, match="specialist"):
+        runner._validate_report(check[0], json.dumps(data).encode(), check[2])
+
+
+@pytest.mark.parametrize("flag,bad", [
+    ("kill_switch_vetoed", False), ("structural_source_scan_complete", False),
+    ("legacy_entrypoints_still_exposed", False), ("global_risk_enforced", True),
+    ("order_submission_authorized", True), ("live_orders_transmitted", True),
+])
+def test_operator_risk_check_rejects_bad_or_overclaimed_receipt(flag,bad):
+    check = next(c for c in runner.CHECKS if c[0] == "brokerless_risk_boundary")
+    report = valid_report(check[0], check[2])
+    report[flag] = bad
+    with pytest.raises(ValueError, match="scope"):
+        runner._validate_report(check[0], json.dumps(report).encode(), check[2])

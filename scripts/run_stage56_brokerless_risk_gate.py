@@ -117,7 +117,7 @@ def main() -> int:
         data["message"] = "Local caller-supplied screening ONLY; no order authorization"
         print(json.dumps(data, allow_nan=False, sort_keys=True))
         return 0
-    except (UnicodeError, ValueError, TypeError, OverflowError, KeyError, json.JSONDecodeError):
+    except (UnicodeError, ValueError, TypeError, OverflowError, KeyError, RecursionError):
         print(json.dumps(_deny_json("Rejected malformed local research JSON input"),
                          sort_keys=True))
         return 2

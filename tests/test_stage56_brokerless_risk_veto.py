@@ -383,3 +383,12 @@ def test_no_broker_synthetic_cli_demo():
     assert data["live_orders_transmitted"] == 0
     assert not data["global_risk_enforced"]
     assert not data["production_ready"]
+
+
+def test_cli_deeply_nested_json_returns_structured_veto():
+    run, data = _run(payload=b"["*3000+b"0"+b"]"*3000)
+    assert run.returncode == 2
+    assert data["local_synthetic_screen_passed"] is False
+    assert data["order_submission_authorized"] is False
+    assert data["broker_orders_transmitted"] == 0
+    assert data["production_ready"] is False
