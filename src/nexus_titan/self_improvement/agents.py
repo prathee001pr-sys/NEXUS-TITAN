@@ -280,13 +280,27 @@ class SelfCodingAgent(SpecialistAgent):
         if not candidate or not target or context.project_root is None:
             return self.outcome("IDLE", "No candidate source/path/project root or explicit code_target supplied; no code generated or executed.")
         manager = CodeChangeProposalManager(context.engine.store.db_path)
-        proposal = manager.propose(context.project_root, target, candidate,
-                                    context.get("candidate_rationale", "TITAN EVOLVE candidate for human review"))
+        lineage = None
+        if context.get("code_evolution") is True:
+            parent_id = context.get("code_parent_id")
+            feedback = manager.evolution_feedback(parent_id) if parent_id is not None else None
+            proposal, lineage, created = manager.propose_evolution(
+                context.project_root, target, candidate,
+                context.get("candidate_rationale", "TITAN EVOLVE candidate for human review"),
+                parent_id=parent_id)
+            context.shared["code_evolution_feedback"] = feedback
+        else:
+            if context.get("code_parent_id") is not None:
+                return self.outcome("BLOCKED", "A parent requires explicit code evolution mode.")
+            proposal = manager.propose(context.project_root, target, candidate,
+                                        context.get("candidate_rationale", "TITAN EVOLVE candidate for human review"))
         context.shared["code_change_id"] = proposal.change_id
+        artifacts = {"change_id": proposal.change_id, "relative_path": proposal.relative_path,
+                     "candidate_sha256": proposal.candidate_sha256}
+        if lineage is not None:
+            artifacts.update({"lineage": lineage, "created": created, "parent_feedback": feedback})
         return self.outcome("PROPOSED_FOR_REVIEW", "Stored candidate code for manual review only.",
-                            ("Candidate source was syntax/static-policy checked and was not executed.",),
-                            {"change_id": proposal.change_id, "relative_path": proposal.relative_path,
-                             "candidate_sha256": proposal.candidate_sha256})
+                            ("Candidate source was syntax/static-policy checked and was not executed.",), artifacts)
 
 
 class SkillDevelopmentAgent(SpecialistAgent):
