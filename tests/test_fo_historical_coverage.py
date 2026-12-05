@@ -623,17 +623,20 @@ def test_research_memory_portable_runner(weakness_cohorts):
 
 # Multi-session calibration uses genuine local intake fixtures, not supplied scores.
 def _calibration_cohort(root, source, plan, name, dates, mixed=False):
-    from copy import deepcopy
+    from tempfile import TemporaryDirectory
     directory = root / name
     directory.mkdir()
     combined = {"schema": "titan.fo.historical-coverage.v1", "research_profile": "session-oos",
                 "expected": [], "cases": []}
     for i, day in enumerate(dates):
-        child = directory / f"day{i}"
-        _weakness_cohort(source, plan, child, day, mixed=mixed)
-        single = json.loads((child/"coverage.json").read_text())
+        session_name = f"day{i}"
+        with TemporaryDirectory(dir=root) as staging:
+            child = Path(staging) / "single"
+            _weakness_cohort(source, plan, child, day, mixed=mixed)
+            single = json.loads((child / "coverage.json").read_text())
+            (child / "session").rename(directory / session_name)
         case = single["cases"][0]
-        case["directory"] = f"day{i}/session"
+        case["directory"] = session_name
         combined["expected"].extend(single["expected"])
         combined["cases"].append(case)
     return save(directory, combined)
