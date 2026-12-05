@@ -22,6 +22,32 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _mark_price(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Mark prices must be finite positive numbers.")
+    try:
+        price = float(value)
+    except OverflowError as exc:
+        raise ValueError("Mark prices must be finite positive numbers.") from exc
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("Mark prices must be finite positive numbers.")
+    return price
+
+
+def _normalize_marks(prices: dict[str, float]) -> dict[str, float]:
+    if not isinstance(prices, dict):
+        raise ValueError("prices must be a symbol-to-price dictionary.")
+    normalized = {}
+    for symbol, price in prices.items():
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("A mark requires a nonempty symbol.")
+        key = symbol.strip().upper()
+        if key in normalized:
+            raise ValueError("Duplicate symbol in mark batch.")
+        normalized[key] = _mark_price(price)
+    return normalized
+
+
 class OrderSide(str, Enum):
     BUY = "BUY"
     SELL = "SELL"
@@ -751,6 +777,15 @@ class VirtualAccount:
         current = self.positions.get(position.symbol)
         if current is not position or position.quantity < 1:
             raise ValueError("Protective close position no longer matches account")
+        # A crash may leave a persisted protective intent without a fill.
+        # Replace it against the recovered remaining inventory in one snapshot.
+        for prior in self.orders.values():
+            if (prior.is_emergency and prior.symbol == position.symbol
+                    and prior.state in (OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED)):
+                prior.state = OrderState.CANCELLED
+                prior.reject_reason = "Protective exit replaced using current paper inventory."
+                prior.updated_at = _now()
+                self._internal_emergency_order_ids.discard(prior.order_id)
         order = VirtualOrder(
             f"ORD-{uuid4().hex[:8].upper()}", position.symbol, OrderSide.SELL,
             OrderType.MARKET, position.quantity,
@@ -962,21 +997,20 @@ class VirtualAccount:
 
     def mark_to_market(self, prices: dict[str, float], *, trigger_exits: bool = True) -> list[VirtualOrder]:
         self._assert_current_revision()
-        if not isinstance(prices, dict):
-            raise ValueError("prices must be a symbol-to-price dictionary.")
+        if type(trigger_exits) is not bool:
+            raise ValueError("trigger_exits must be an explicit boolean.")
+        marks = _normalize_marks(prices)
         triggered = []
-        for symbol, price in prices.items():
-            if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
-                raise ValueError(f"Invalid mark price for {symbol}.")
-            pos = self.positions.get(symbol.upper())
+        for symbol, price in marks.items():
+            pos = self.positions.get(symbol)
             if not pos:
                 continue
-            pos.current_ltp = float(price)
+            pos.current_ltp = price
             reason = "STOP_LOSS" if trigger_exits and price <= pos.stop_loss else (
                 "TARGET" if trigger_exits and pos.target is not None and price >= pos.target else None)
             if reason:
                 order = self._submit_internal_protective_exit(pos)
-                self.execute_fill(order.order_id, float(price))
+                self.execute_fill(order.order_id, price)
                 order.reject_reason = f"Protective {reason} trigger executed by virtual price monitor."
                 triggered.append(order)
         self.peak_equity = max(self.peak_equity, self.current_equity)
@@ -1000,10 +1034,11 @@ class VirtualAccount:
     def emergency_square_off(self, current_prices: dict[str, float]) -> list[VirtualOrder]:
         self._assert_current_revision()
         self.activate_emergency_kill_switch("Emergency square-off triggered")
+        marks = _normalize_marks(current_prices)
+        closes = [(position, _mark_price(marks.get(symbol, position.current_ltp)))
+                  for symbol, position in self.positions.items()]
         exits = []
-        for symbol in list(self.positions):
-            position = self.positions[symbol]
-            price = current_prices.get(symbol, position.current_ltp)
+        for position, price in closes:
             order = self._submit_internal_protective_exit(position)
             self.execute_fill(order.order_id, price)
             exits.append(order)

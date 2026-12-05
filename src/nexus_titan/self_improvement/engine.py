@@ -286,12 +286,17 @@ class TitanEvolveEngine:
 
     def learn(self, topic: str, content: str, source: str, evidence: str,
               confidence: float, tags: list[str] | tuple[str, ...] = ()) -> LearningRecord:
-        record = LearningRecord(str(uuid.uuid4()), _required_text(topic, "topic"),
-                                _required_text(content, "content"), _required_text(source, "source"),
-                                _now(), _confidence(confidence), _required_text(evidence, "evidence"),
-                                tuple(_required_text(t, "tag") for t in tags))
+        record = self.prepare_learning(topic, content, source, evidence, confidence, tags)
         self.store.add_learning(record)
         return record
+
+    @staticmethod
+    def prepare_learning(topic: str, content: str, source: str, evidence: str,
+                         confidence: float, tags: list[str] | tuple[str, ...] = ()) -> LearningRecord:
+        return LearningRecord(str(uuid.uuid4()), _required_text(topic, "topic"),
+                              _required_text(content, "content"), _required_text(source, "source"),
+                              _now(), _confidence(confidence), _required_text(evidence, "evidence"),
+                              tuple(_required_text(t, "tag") for t in tags))
 
     def capture_post_mortem(self, report: Any) -> LearningRecord:
         """Convert an existing trade post-mortem into a traceable learning memory.

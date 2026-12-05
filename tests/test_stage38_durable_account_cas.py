@@ -13,7 +13,7 @@ import pytest
 from nexus_titan.virtual.durable_store import (
     DurableAccountStore, StaleAccountSnapshotError,
 )
-from nexus_titan.virtual.order_manager import VirtualAccount,TradingMode
+from nexus_titan.virtual.order_manager import OrderState, VirtualAccount,TradingMode
 
 
 def account(tmp_path,*,id="CAS",strict=False):
@@ -195,6 +195,60 @@ def test_failed_snapshot_write_cannot_be_persisted_by_retry(tmp_path, monkeypatc
     assert reopened.cash_balance == 50000
     reopened.adjust_capital(200, "TOP_UP")
     assert account(tmp_path).cash_balance == 50200
+
+
+def _long_positions(tmp_path, *symbols):
+    paper = seed(tmp_path, strict=True)
+    for symbol in symbols:
+        order = paper.submit_order(symbol, "BUY", 1, entry_price=100, stop_price=95)
+        paper.approve_order(order.order_id, "OWNER")
+        paper.execute_fill(order.order_id, 100)
+    return paper
+
+
+@pytest.mark.parametrize("marks", [
+    {"ABC": 90, "XYZ": float("nan")},
+    {"ABC": 90, "abc": 92},
+])
+def test_invalid_mark_batch_cannot_trigger_any_close(tmp_path, marks):
+    paper = _long_positions(tmp_path, "ABC", "XYZ")
+    before = paper._snapshot_revision
+    with pytest.raises(ValueError):
+        paper.mark_to_market(marks)
+    assert paper.positions["ABC"].current_ltp == 100
+    recovered = account(tmp_path)
+    assert recovered._snapshot_revision == before
+    assert set(recovered.positions) == {"ABC", "XYZ"}
+    assert recovered.reconcile().is_reconciled
+
+
+def test_invalid_emergency_marks_keep_kill_switch_and_inventory(tmp_path):
+    paper = _long_positions(tmp_path, "ABC", "XYZ")
+    buy = paper.submit_order("NEW", "BUY", 1, entry_price=100, stop_price=95)
+    with pytest.raises(ValueError, match="finite positive"):
+        paper.emergency_square_off({"ABC": 90, "XYZ": 0})
+    recovered = account(tmp_path)
+    assert recovered.kill_switched and recovered.orders[buy.order_id].state is OrderState.CANCELLED
+    assert set(recovered.positions) == {"ABC", "XYZ"}
+    assert all(not order.is_emergency for order in recovered.orders.values())
+    assert len(recovered.emergency_square_off({"ABC": 90, "XYZ": 91})) == 2
+    assert account(tmp_path).reconcile().is_reconciled
+
+
+def test_restart_replaces_interrupted_protective_intent_once(tmp_path):
+    first = _long_positions(tmp_path, "ABC")
+    first.activate_emergency_kill_switch()
+    interrupted = first._submit_internal_protective_exit(first.positions["ABC"])
+    assert interrupted.state is OrderState.ACCEPTED
+    recovered = account(tmp_path)
+    with pytest.raises(PermissionError, match="provenance"):
+        recovered.execute_fill(interrupted.order_id, 90)
+    (replacement,) = recovered.emergency_square_off({"abc": 90})
+    assert replacement.filled_qty == 1 and replacement.fill_price == 90
+    final = account(tmp_path)
+    assert final.orders[interrupted.order_id].state is OrderState.CANCELLED
+    assert final.emergency_square_off({"ABC": 90}) == []
+    assert final.reconcile().is_reconciled
 
 
 def test_schema_has_durable_revision_not_only_in_memory(tmp_path):

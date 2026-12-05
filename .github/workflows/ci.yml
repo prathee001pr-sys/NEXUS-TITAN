@@ -88,7 +88,7 @@ jobs:
         if: matrix.python-version == '3.12'
         run: |
           python -m pip install ".[parquet]"
-          python -m pytest tests/test_fo_contract_minutes.py
+          python -m pytest tests/test_fo_contract_minutes.py tests/test_stage59_futures_history.py tests/test_fo_historical_coverage.py
       - name: Upload validation report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

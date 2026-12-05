@@ -22,11 +22,17 @@ def _observe(contracts, bars, dates, *, day_groups=None):
     analyst = MarketAnalystAgent()
     groups = defaultdict(Counter)
     sessions = {}
+    by_contract_day = defaultdict(list)
+    included_days = set(dates)
+    included_contracts = set(contracts)
+    for (contract, stamp), value in bars.items():
+        day = stamp.date()
+        if contract in included_contracts and day in included_days:
+            by_contract_day[contract, day].append((stamp, value[0]))
     for contract in contracts:
         for day in dates:
             daily = day_groups.setdefault(day.isoformat(), defaultdict(Counter)) if day_groups is not None else None
-            rows = sorted((stamp, value[0]) for (c, stamp), value in bars.items()
-                          if c == contract and stamp.date() == day)
+            rows = sorted(by_contract_day[contract, day])
             window = deque(maxlen=20)
             observed = []
             labels = holds = 0

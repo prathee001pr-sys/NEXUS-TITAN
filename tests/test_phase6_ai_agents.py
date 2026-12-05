@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import unittest
 
 from nexus_titan.ai_agents.agent_system import (
@@ -44,6 +45,32 @@ class AIAgentSystemTests(unittest.TestCase):
             open_positions=0, daily_loss_pct=0.0, consecutive_losses=0, stop_price=120.0,
         )
         self.assertIn(result["action"], ("BUY", "HOLD", "VETO"))
+
+    def test_analyst_accepts_ordered_aware_candles_and_stress_replay(self):
+        start = datetime(2026, 11, 2, 3, 45, tzinfo=timezone.utc)
+        candles = [
+            row | {"timestamp": (start + timedelta(minutes=i)).isoformat()}
+            for i, row in enumerate(self.candles)
+        ]
+        self.assertEqual(self.coordinator.analyst.analyze(candles).decision, "BUY")
+        stressed = self.coordinator.digital_twin.run_stress_test(candles)
+        self.assertEqual(datetime.fromisoformat(stressed[-1]["timestamp"]),
+                         start + timedelta(minutes=len(candles)))
+        self.assertNotEqual(self.coordinator.analyst.analyze(stressed).evidence, "Invalid candle evidence.")
+
+    def test_invalid_chronology_holds_before_risk_evaluation(self):
+        bad_stamps = ("1", "2026-11-02T10:00:00+05:30", None)
+        for stamp in bad_stamps:
+            with self.subTest(stamp=stamp):
+                broken = [dict(row) for row in self.candles]
+                broken[-1]["timestamp"] = stamp
+                result = self.coordinator.process_cycle(
+                    candles=broken, capital=100000.0, current_exposure=0.0, open_positions=0,
+                    daily_loss_pct=0.0, consecutive_losses=0, stop_price=120.0,
+                )
+                self.assertEqual(result["action"], "HOLD")
+                self.assertEqual(result["analyst_assessment"].confidence, 0.0)
+                self.assertNotIn("risk_result", result)
 
 
 if __name__ == "__main__":

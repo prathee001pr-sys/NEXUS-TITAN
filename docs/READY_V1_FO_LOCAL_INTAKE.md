@@ -1,6 +1,6 @@
 # Ready-to-use v1.0 — Indian F&O local data intake
 
-This first operational integration batch reuses Stage59 futures CSV QA,
+This operational integration reuses Stage59 futures data QA,
 Stage44 options catalog, Stage201 inventory, Stage202 point-in-time contract
 review and Stage71 causal alignment. It does not replace any risk policy,
 enable orders, or introduce a market-data subscription.
@@ -49,6 +49,12 @@ Futures normalized CSV header (exact order):
 ```text
 timestamp,symbol,exchange,segment,expiry_date,lot_size,open,high,low,close,volume,open_interest
 ```
+
+The futures declaration also accepts a flat `.parquet` file with the same
+column names and its own SHA-256. Install `.[parquet]` in the Python
+environment you use to run intake. Parquet timestamps must carry an explicit
+offset, and the same minute-grid, contract, tick, and lot validation applies.
+Options quote snapshots continue to use the normalized CSV format below.
 
 Options manifest `options.json` uses the existing Stage26 schema: dataset_id,
 underlying, provider_reference, licence_reference, calendar_reference,

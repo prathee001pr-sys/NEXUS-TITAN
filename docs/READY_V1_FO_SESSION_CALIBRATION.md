@@ -18,11 +18,16 @@ python scripts/fo_runner.py session-calibration evaluate --root PRIVATE_ROOT --m
 ```
 
 The fit learns Laplace-smoothed probabilities of Stage60 directional-call
-correctness by regime, with at least 30 discovery calls per supported regime.
+correctness by regime, with at least 30 discovery calls spanning at least two
+discovery sessions per supported regime. New fits pin the selected evaluator
+sources and can also pin the exact later coverage manifest through an optional
+`validation_coverage_sha256` field in the schedule. Fit requires the digest
+only. Keep the later session files outside discovery access.
 It does not train the trading decision rule or estimate option profit. Save
 the fit pin independently before reviewing the later dates. Evaluation
 compares Brier error against frozen pooled and neutral baselines, both per day
-and pooled; insufficient matching coverage is not a pass. A rejected result
+and pooled. It also records directional accuracy, signal coverage and regime
+counts. A rejected result
 is retained. Changed schedules or results cannot replace existing local
 receipts. The portable runner supports the same command after rebuilding.
 

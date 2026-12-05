@@ -32,6 +32,7 @@ The example and private-data input format are described in the [Indian F&O intak
 For a separate private closed-trade comparison, see the [reference comparison guide](docs/READY_V1_FO_REFERENCE_COMPARISON.md). A matching transcription is not authenticated broker evidence.
 
 For pinned historical session coverage and missing-date reporting, see the [coverage guide](docs/READY_V1_FO_HISTORICAL_COVERAGE.md). The portable command is `historical-coverage` (structural only).
+For a private multi-session fit and later directional calibration, see the [session calibration guide](docs/READY_V1_FO_SESSION_CALIBRATION.md).
 For private forward-trial session collection and monitoring, see the [forward progress guide](docs/READY_V1_FO_FORWARD_PROGRESS.md). This is not verified forward-paper performance.
 
 ## Historical Phase 6/7 branch status
