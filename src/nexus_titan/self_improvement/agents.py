@@ -340,6 +340,17 @@ class ExperimentationAgent(SpecialistAgent):
     purpose = "Compare built-in strategies with chronological 3-fold walk-forward validation."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        holdout = context.get("frozen_holdout")
+        if holdout is not None:
+            if (not isinstance(holdout, Mapping) or context.get("parameter_evolution") is not None
+                    or context.get("research_campaign") is not None or context.get("candidate_strategy")
+                    or context.get("evaluate_all_strategies") or context.get("promote_skill")):
+                return self.outcome("PROMOTION_BLOCKED", "Holdout requires an isolated research scope.")
+            from .frozen_holdout import evaluate_frozen_holdout
+            result = evaluate_frozen_holdout(context.engine.store, context.get("candles"), **dict(holdout))
+            context.shared["frozen_holdout"] = result
+            return self.outcome("RESEARCH_ONLY", "Frozen candidate holdout review completed.",
+                                ("Temporal separation is not independent source attestation.",), result)
         evolution = context.get("parameter_evolution")
         if evolution is not None:
             if (not isinstance(evolution, Mapping) or context.get("research_campaign") is not None
