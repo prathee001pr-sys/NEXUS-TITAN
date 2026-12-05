@@ -1,0 +1,33 @@
+# Private multi-session F&O calibration
+
+Use the existing vendor header/row screening and private session intake before
+building two separate pinned coverage directories. Each coverage manifest must
+use research_profile session-oos, contain complete declared session coverage,
+and contain one market only. Each phase needs 2–12 distinct sessions.
+Keep files, learning DB, pins and outputs private; never commit them.
+
+Fit schedule (example dates only):
+```json
+{"schema":"titan.fo.calibration-schedule.v1","validation_sessions":[
+ {"underlying":"NIFTY","session_date":"2026-11-04"},
+ {"underlying":"NIFTY","session_date":"2026-11-05"}]}
+```
+```sh
+python scripts/fo_runner.py session-calibration fit --root PRIVATE_ROOT --memory PRIVATE_DB --discovery-directory discovery --discovery-sha256 SHA --schedule-name schedule.json --schedule-sha256 SHA
+python scripts/fo_runner.py session-calibration evaluate --root PRIVATE_ROOT --memory PRIVATE_DB --validation-directory validation --validation-sha256 SHA --fit-id ID --fit-sha256 SHA
+```
+
+The fit learns Laplace-smoothed probabilities of Stage60 directional-call
+correctness by regime, with at least 30 discovery calls per supported regime.
+It does not train the trading decision rule or estimate option profit. Save
+the fit pin independently before reviewing the later dates. Evaluation
+compares Brier error against frozen pooled and neutral baselines, both per day
+and pooled; insufficient matching coverage is not a pass. A rejected result
+is retained. Changed schedules or results cannot replace existing local
+receipts. The portable runner supports the same command after rebuilding.
+
+This is retrospective local research unless a genuinely blind schedule and
+independent external timestamp are provided outside this tool. Local source
+hashes do not authenticate vendors, exchange metadata, licences, label
+correctness or unseen-data status. No real data is bundled or fetched.
+No weights deployed, orders, promotion or release authorization.

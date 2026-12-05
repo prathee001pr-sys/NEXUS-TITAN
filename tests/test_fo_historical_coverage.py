@@ -619,3 +619,94 @@ def test_research_memory_portable_runner(weakness_cohorts):
                                cwd=root, capture_output=True, text=True, timeout=60)
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
     assert json.loads(completed.stdout) == inspect_research_memory(root, expected_sha256=pin)
+
+
+# Multi-session calibration uses genuine local intake fixtures, not supplied scores.
+def _calibration_cohort(root, source, plan, name, dates, mixed=False):
+    from copy import deepcopy
+    directory = root / name
+    directory.mkdir()
+    combined = {"schema": "titan.fo.historical-coverage.v1", "research_profile": "session-oos",
+                "expected": [], "cases": []}
+    for i, day in enumerate(dates):
+        child = directory / f"day{i}"
+        _weakness_cohort(source, plan, child, day, mixed=mixed)
+        single = json.loads((child/"coverage.json").read_text())
+        case = single["cases"][0]
+        case["directory"] = f"day{i}/session"
+        combined["expected"].extend(single["expected"])
+        combined["cases"].append(case)
+    return save(directory, combined)
+
+
+@pytest.fixture
+def calibration_cohorts(scenario):
+    root, plan = scenario
+    _full_session(root, plan)
+    d = _calibration_cohort(root, root, plan, "cal-fit", ["2026-11-02", "2026-11-03"])
+    v = _calibration_cohort(root, root, plan, "cal-validation", ["2026-11-04", "2026-11-05"], mixed=True)
+    schedule = root/"cal-schedule.json"
+    schedule.write_text(json.dumps({"schema": "titan.fo.calibration-schedule.v1",
+        "validation_sessions": [{"underlying": "NIFTY", "session_date": day}
+                                for day in ("2026-11-04", "2026-11-05")]}))
+    return root, d, v, sha(schedule)
+
+
+def test_session_calibration_real_intake_and_restart(calibration_cohorts):
+    from scripts.run_fo_session_calibration import run_fit, run_evaluate
+    root, d, v, s = calibration_cohorts
+    memory = root/"cal.sqlite"
+    args = dict(discovery_directory="cal-fit", discovery_sha256=d,
+                schedule_name="cal-schedule.json", schedule_sha256=s, memory=memory)
+    first = run_fit(root, **args)
+    assert first["added"] and first["plan"]["fit_sessions"] == 2
+    assert first["plan"]["regime_rates"]
+    assert not run_fit(root, **args)["added"]
+    eval_args = dict(validation_directory="cal-validation", validation_sha256=v,
+                     fit_id=first["fit_id"], fit_sha256=first["fit_sha256"], memory=memory)
+    report = run_evaluate(root, **eval_args)
+    assert report["added"] and len(report["daily"]) == 2
+    assert report["pooled"]["matched_calls"] == sum(x["matched_calls"] for x in report["daily"].values())
+    assert not report["strategy_promotion_authorized"] and not report["paper_order_authorized"]
+    replay = run_evaluate(root, **eval_args)
+    assert not replay["added"] and replay["result_sha256"] == report["result_sha256"]
+    with pytest.raises(ValueError, match="pin"):
+        run_evaluate(root, **(eval_args | {"fit_sha256": "0"*64}))
+    with pytest.raises(ValueError, match="schedule"):
+        run_evaluate(root, **(eval_args | {"validation_directory": "cal-fit", "validation_sha256": d}))
+
+
+def test_session_calibration_exact_matched_brier():
+    from scripts.run_fo_session_calibration import _score
+    plan = {"regime_rates": {"RANGE": [1, 10], "UP_TREND": [9, 10]}, "pooled_rate": [1, 2]}
+    result = _score({"RANGE": {"directional_predictions": 30, "correct_directions": 0},
+                     "UP_TREND": {"directional_predictions": 30, "correct_directions": 30}}, plan)
+    assert result["outcome"] == "BEATS_POOLED_AND_NEUTRAL"
+    assert result["fitted_brier"] == pytest.approx(.01)
+    assert result["pooled_brier"] == .25
+    result = _score({"RANGE": {"directional_predictions": 30, "correct_directions": 30}}, plan)
+    assert result["outcome"] == "REJECT"
+    result = _score({"RANGE": {"directional_predictions": 30, "correct_directions": 0},
+                     "FLAT": {"directional_predictions": 31, "correct_directions": 0}}, plan)
+    assert result["outcome"] == "INSUFFICIENT_COVERAGE"
+
+
+def test_session_calibration_frozen_schedule_cannot_change(calibration_cohorts):
+    from scripts.run_fo_session_calibration import run_fit
+    root, d, _, s = calibration_cohorts
+    args = dict(discovery_directory="cal-fit", discovery_sha256=d,
+                schedule_name="cal-schedule.json", schedule_sha256=s, memory=root/"cal.sqlite")
+    run_fit(root, **args)
+    schedule = root/"cal-schedule.json"
+    schedule.write_text(schedule.read_text().replace("2026-11-05", "2026-11-06"))
+    with pytest.raises(ValueError, match="cannot be replaced"):
+        run_fit(root, **(args | {"schedule_sha256": sha(schedule)}))
+
+
+def test_session_calibration_cli_sanitizes_error(tmp_path, capsys):
+    from scripts.run_fo_session_calibration import main
+    assert main(["fit", "--root", str(tmp_path), "--memory", str(tmp_path/"mem.sqlite"),
+                 "--discovery-directory", "../escape", "--discovery-sha256", "0"*64,
+                 "--schedule-name", "schedule.json", "--schedule-sha256", "0"*64]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "BLOCKED" and str(tmp_path) not in str(result)
