@@ -5,6 +5,8 @@ The selected synthetic journal is deliberately separate from the legacy account.
 """
 from __future__ import annotations
 
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
+
 from nexus_titan.operations.isolated_atomic_execution_book import (
     Stage55IsolatedSyntheticExecutionBook, Stage83LocalSyntheticLedgerSnapshot,
 )
@@ -17,6 +19,7 @@ def _base(status):
         "status":status,"market":"INDIAN_FO","currency":"INR",
         "source":"SELECTED_SYNTHETIC_SQLITE_ONLY",
         "journal_revision":None,"account":None,"risk":None,"closed_order_diagnostics":None,
+        "closed_trade_scorecard":None,
         "combined_legacy_account_cash_cents":None,
         "global_capital_authority_verified":False,
         "global_risk_veto_verified":False,
@@ -26,6 +29,31 @@ def _base(status):
         "broker_connected":False,"broker_orders_transmitted":0,
         "production_ready":False,
     }
+
+
+def _ratio(numerator, denominator):
+    if not denominator:
+        return None
+    with localcontext(Context(prec=40, rounding=ROUND_HALF_UP)):
+        return format(Decimal(numerator) / denominator, ".4f")
+
+
+def _closed_scorecard(orders):
+    # Fully closed parent positions only. Partial exits are reflected in the
+    # ledger's realized P&L but are not completed trades in this scorecard.
+    pnls = [o.realized_net_pnl_cents for o in orders]
+    gains = sum(v for v in pnls if v > 0)
+    losses = -sum(v for v in pnls if v < 0)
+    count = len(pnls)
+    wins = sum(v > 0 for v in pnls)
+    return {"completed_trades":count,"wins":wins,"losses":sum(v < 0 for v in pnls),
+            "breakeven":sum(v == 0 for v in pnls),
+            "net_pnl_cents":sum(pnls) if count else None,
+            "winning_net_pnl_cents":gains,"losing_net_pnl_abs_cents":losses,
+            "win_rate_pct":_ratio(wins*100,count),
+            "closed_trade_profit_factor":_ratio(gains,losses),
+            "closed_trade_expectancy_cents":_ratio(sum(pnls),count),
+            "actual_market_performance_verified":False}
 
 
 class SelectedFOReadModel:
@@ -80,6 +108,15 @@ class SelectedFOReadModel:
                 "net_losses": sum(o.realized_net_pnl_cents < 0 for o in closed),
                 "fees_turned_gain_into_loss": sum(o.realized_gross_pnl_cents > 0 > o.realized_net_pnl_cents
                                                   for o in closed),
+            }
+            result["closed_trade_scorecard"]={
+                "scope":"SELECTED_LOCAL_SYNTHETIC_CLOSED_PARENT_POSITIONS_ONLY",
+                "overall":_closed_scorecard(closed),
+                "by_option_type":{kind:_closed_scorecard([o for o in closed if o.option_type==kind])
+                                  for kind in ("CE","PE")},
+                # A snapshot does not contain a complete marked equity path.
+                "maximum_marked_equity_drawdown_pct":None,
+                "actual_market_performance_verified":False,
             }
             result["risk"]={"kill_switch_active":s.kill_switch_active,
                             "risk_revision":s.risk_revision,
