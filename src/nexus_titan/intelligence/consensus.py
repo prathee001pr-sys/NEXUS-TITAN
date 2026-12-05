@@ -47,7 +47,11 @@ class ConsensusEngine:
                 or type(state.quality.warnings) is not tuple or state.quality.warnings):
             return ConsensusResult(Decision.DATA_INVALID, None, (), (),
                                    ("Market-state quality or freshness is invalid.",))
-        items = tuple(islice(proposals, 257))
+        try:
+            items = tuple(islice(proposals, 257))
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
+                                   ("Specialist evidence did not complete; confirmation is required.",))
         if len(items) > 256:
             return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                    ("Specialist proposal batch exceeds bounded review size.",))

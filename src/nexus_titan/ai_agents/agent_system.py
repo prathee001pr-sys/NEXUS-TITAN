@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 from typing import Any
 
@@ -22,6 +22,16 @@ class AgentAssessment:
     confidence_basis: str = "RULE_SCORE"
 
 
+def _candle_time(value):
+    if type(value) is int or (type(value) is str and value.isascii() and value.isdecimal()):
+        return int(value)
+    if type(value) is str and len(value) <= 48:
+        value = datetime.fromisoformat(value)
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.utcoffset() is not None else value
+    raise ValueError("invalid candle time")
+
+
 class MarketAnalystAgent:
     """Analyze market regime, trend, and volatility from supplied candles."""
 
@@ -30,6 +40,11 @@ class MarketAnalystAgent:
             return AgentAssessment("MARKET_ANALYST", "HOLD", 0.5,
                                    "Insufficient candles (<20) to classify market regime.")
         try:
+            stamps = [candle.get("timestamp") for candle in candles]
+            if any(value is not None for value in stamps):
+                ordered = [_candle_time(value) for value in stamps]
+                if any(before >= after for before, after in zip(ordered, ordered[1:])):
+                    raise ValueError("candle times must increase")
             for candle in candles:
                 low, high, close = (candle[k] for k in ("low", "high", "close"))
                 prices = (low, high, close, candle.get("open", close))
@@ -104,18 +119,22 @@ class MarketDigitalTwin:
         if scenario == "FLASH_CRASH":
             crash_open = last["close"] * 0.95
             stressed.append({
-                "timestamp": "STRESS_TICK_1", "open": crash_open,
+                "open": crash_open,
                 "high": last["close"], "low": crash_open * 0.97,
                 "close": crash_open * 0.98, "volume": last["volume"] * 4.0,
             })
         elif scenario == "VOLATILITY_SPIKE":
             stressed.append({
-                "timestamp": "STRESS_TICK_VOL", "open": last["close"],
+                "open": last["close"],
                 "high": last["close"] * 1.04, "low": last["close"] * 0.96,
                 "close": last["close"] * 1.01, "volume": last["volume"] * 3.0,
             })
         else:
             raise ValueError(f"Unsupported stress scenario: {scenario}")
+        if last.get("timestamp") is not None:
+            stamp = _candle_time(last["timestamp"])
+            stressed[-1]["timestamp"] = (str(stamp + 1) if type(stamp) is int else
+                                          (stamp + timedelta(minutes=1)).isoformat())
         return stressed
 
 

@@ -2,6 +2,18 @@ from datetime import datetime, timezone
 from nexus_titan.intelligence import MarketStateBuilder, ConsensusEngine, SignalProposal, Decision
 
 
+def test_partial_specialist_stream_cannot_authorize_a_candidate():
+    def interrupted_proposals():
+        yield proposal("T02", "BUY")
+        yield proposal("T05", "BUY")
+        raise RuntimeError("private worker detail")
+
+    result = ConsensusEngine().evaluate(state(), interrupted_proposals())
+    assert result.decision is Decision.WAIT_FOR_CONFIRMATION
+    assert result.action is None and result.supporting_roles == ()
+    assert "private worker detail" not in str(result)
+
+
 def state():
     now = datetime(2026, 11, 1, 9, 30, tzinfo=timezone.utc)
     return MarketStateBuilder().build(exchange="NSE", symbol="NIFTY", interval="1m",
