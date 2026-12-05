@@ -1,5 +1,10 @@
 """Offline campaign tests, including real existing backtest integration."""
+import csv
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -119,3 +124,36 @@ def test_actual_runner_and_agent_integration(tmp_path):
     assert ExperimentationAgent().run(context).artifacts["new_trials"] == 1
     context.payload["promote_skill"] = {"proposal_id": "test"}
     assert ExperimentationAgent().run(context).status == "PROMOTION_BLOCKED"
+
+
+def test_offline_campaign_cli_checkpoints_and_resumes_real_evaluator(tmp_path):
+    data = candles()
+    csv_path = tmp_path / "candles.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=data[0])
+        writer.writeheader()
+        writer.writerows(data)
+    plan = tmp_path / "plan.json"
+    settings = args(data) | {"max_new_trials": 1}
+    plan.write_text(json.dumps({"research_campaign": settings}), encoding="utf-8")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_evolve_agents.py"
+    command = [sys.executable, str(script), "--csv", str(csv_path), "--fo-research-plan",
+               str(plan), "--db", str(tmp_path / "memory.sqlite")]
+    receipts = []
+    for _ in range(2):
+        completed = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
+        report = json.loads(completed.stdout)
+        (experiment,) = [r for r in report["agent_results"] if r["agent_id"] == "EXPERIMENTATION"]
+        assert experiment["status"] == "RESEARCH_ONLY"
+        assert report["agent_count"] == 12
+        assert report["storage"]["proposals"] == 0
+        receipts.append(experiment["artifacts"])
+    assert receipts[1]["campaign_id"] == receipts[0]["campaign_id"]
+    assert receipts[1]["reused_trials"] == 1
+    assert receipts[1]["results"][0] == receipts[0]["results"][0]
+    assert receipts[1]["live_trading_authorized"] is False
+
+    plan.write_text('{"research_campaign": {}, "research_campaign": {}}', encoding="utf-8")
+    rejected = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert rejected.returncode == 2
+    assert "Duplicate key" in rejected.stderr

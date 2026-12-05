@@ -21,10 +21,30 @@ from .adaptive import MarketRegimeDetector, StrategyEvidenceRegistry
 from .code_proposals import CodeChangeProposalManager
 from .engine import TitanEvolveEngine
 from .experimentation import StrategyExperimentRunner
+from .frozen_holdout import evaluate_frozen_holdout, freeze_holdout_candidate
+from .parameter_evolution import run_parameter_evolution
+from .research_campaign import run_research_campaign
 from .research_sources import ResearchDocument, ResearchIngestionService
 from .llm_provider import OpenAICompatibleProvider
 from .llm_research import LLMResearchService
 from .agent_creation import AgentCreationEngine
+
+
+_FO_RESEARCH_OPERATIONS = {
+    "research_campaign": (run_research_campaign, "Bounded strategy research campaign checkpointed.",
+                          "Results are selection evidence, not independent validation."),
+    "parameter_evolution": (run_parameter_evolution, "Bounded parameter evolution checkpointed.",
+                            "Adaptive selection on reused data is not independent validation."),
+    "freeze_holdout": (freeze_holdout_candidate, "Candidate freeze reviewed.",
+                       "A completed discovery campaign with an eligible candidate is required to freeze a plan."),
+    "frozen_holdout": (evaluate_frozen_holdout, "Frozen candidate holdout review completed.",
+                       "Temporal separation is not independent source attestation."),
+}
+
+
+def fo_research_operations(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Identify explicitly requested isolated F&O operations."""
+    return tuple(name for name in _FO_RESEARCH_OPERATIONS if payload.get(name) is not None)
 
 
 @dataclass(frozen=True)
@@ -182,17 +202,9 @@ class SelfAnalysisAgent(SpecialistAgent):
             registry = StrategyEvidenceRegistry(context.engine.store.db_path)
             leaderboard = context.get("strategy_leaderboard")
             if isinstance(leaderboard, list) and regime.name != "UNKNOWN":
-                for row in leaderboard:
-                    if isinstance(row, Mapping):
-                        obs = int(row.get("total_trades", 0) or 0)
-                        strat_key = str(row.get("strategy", "")).strip()
-                        if obs >= 1 and strat_key:
-                            registry.record(
-                                strategy_key=strat_key, regime=regime.name, observations=obs,
-                                net_return_pct=float(row.get("return_pct", 0.0)),
-                                max_drawdown_pct=max(0.0, float(row.get("max_drawdown_pct", 0.0))),
-                                sharpe_ratio=row.get("sharpe_ratio"), source=f"evolve-cycle:{strat_key}")
-                            regime_observations_recorded += obs
+                regime_observations_recorded = registry.record_cycle(
+                    regime.name, candles, [row for row in leaderboard if isinstance(row, Mapping)],
+                )
                 regime_recommendation = asdict(registry.recommend(regime.name, min_observations=30))
         post_mortem_learning_ids = []
         pm_reports = context.get("post_mortem_reports", [])
@@ -340,38 +352,17 @@ class ExperimentationAgent(SpecialistAgent):
     purpose = "Compare built-in strategies with chronological 3-fold walk-forward validation."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
-        holdout = context.get("frozen_holdout")
-        if holdout is not None:
-            if (not isinstance(holdout, Mapping) or context.get("parameter_evolution") is not None
-                    or context.get("research_campaign") is not None or context.get("candidate_strategy")
-                    or context.get("evaluate_all_strategies") or context.get("promote_skill")):
-                return self.outcome("PROMOTION_BLOCKED", "Holdout requires an isolated research scope.")
-            from .frozen_holdout import evaluate_frozen_holdout
-            result = evaluate_frozen_holdout(context.engine.store, context.get("candles"), **dict(holdout))
-            context.shared["frozen_holdout"] = result
-            return self.outcome("RESEARCH_ONLY", "Frozen candidate holdout review completed.",
-                                ("Temporal separation is not independent source attestation.",), result)
-        evolution = context.get("parameter_evolution")
-        if evolution is not None:
-            if (not isinstance(evolution, Mapping) or context.get("research_campaign") is not None
-                    or context.get("candidate_strategy") or context.get("evaluate_all_strategies")
-                    or context.get("promote_skill")):
-                return self.outcome("PROMOTION_BLOCKED", "Parameter evolution requires an isolated research scope.")
-            from .parameter_evolution import run_parameter_evolution
-            result = run_parameter_evolution(context.engine.store, context.get("candles"), **dict(evolution))
-            context.shared["parameter_evolution"] = result
-            return self.outcome("RESEARCH_ONLY", "Bounded parameter evolution checkpointed.",
-                                ("Adaptive selection on reused data is not independent validation.",), result)
-        campaign = context.get("research_campaign")
-        if campaign is not None:
-            if (not isinstance(campaign, Mapping) or context.get("candidate_strategy")
-                    or context.get("evaluate_all_strategies") or context.get("promote_skill")):
-                return self.outcome("PROMOTION_BLOCKED", "Research campaigns require an isolated, explicit research scope.")
-            from .research_campaign import run_research_campaign
-            report = run_research_campaign(context.engine.store, context.get("candles"), **dict(campaign))
-            context.shared["research_campaign"] = report
-            return self.outcome("RESEARCH_ONLY", "Bounded strategy research campaign checkpointed.",
-                                ("Results are selection evidence, not independent validation.",), report)
+        operations = fo_research_operations(context.payload)
+        if operations:
+            name = operations[0]
+            settings = context.get(name)
+            if (len(operations) != 1 or not isinstance(settings, Mapping)
+                    or context.payload.keys() - {name, "candles"}):
+                return self.outcome("PROMOTION_BLOCKED", "F&O research requires one isolated operation and its candles.")
+            run, summary, evidence = _FO_RESEARCH_OPERATIONS[name]
+            result = run(context.engine.store, context.get("candles"), **settings)
+            context.shared[name] = result
+            return self.outcome("RESEARCH_ONLY", summary, (evidence,), result)
         candles = context.get("candles")
         baseline = context.get("baseline_strategy")
         candidate = context.get("candidate_strategy")
@@ -566,14 +557,19 @@ class EvolutionAgentCoordinator:
 
     def run_cycle(self, payload: Mapping[str, Any] | None = None,
                   project_root: str | Path | None = None) -> list[AgentOutcome]:
-        context = EvolutionAgentContext(self.engine, dict(payload or {}),
-                                        Path(project_root).resolve() if project_root else None,
-                                        llm_provider=self.llm_provider)
+        cycle_payload = dict(payload or {})
+        root = Path(project_root).resolve() if project_root else None
+        isolated = bool(fo_research_operations(cycle_payload))
+        context = EvolutionAgentContext(self.engine, {} if isolated else cycle_payload, root,
+                                        llm_provider=None if isolated else self.llm_provider)
+        # Even rejected mixed requests must never reach other specialists.
+        research_context = EvolutionAgentContext(self.engine, cycle_payload, root) if isolated else context
         outcomes: list[AgentOutcome] = []
         for agent in self.agents:
             started = time.perf_counter()
             try:
-                raw = agent.run(context)
+                agent_context = research_context if agent.agent_id == ExperimentationAgent.agent_id else context
+                raw = agent.run(agent_context)
                 outcome = AgentOutcome(raw.agent_id, raw.status, raw.summary, raw.evidence,
                                        raw.artifacts, round((time.perf_counter() - started) * 1000, 3))
             except Exception as exc:
