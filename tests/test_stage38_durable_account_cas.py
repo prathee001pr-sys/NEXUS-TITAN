@@ -6,6 +6,7 @@ This is not a distributed broker-side lock and does not share Stage19 ledgers.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import sqlite3
 import pytest
 
@@ -145,6 +146,55 @@ def test_multiple_versions_reconcile_after_restart(tmp_path):
     assert restored.positions["ABC"].quantity==1
     assert restored.reconcile().is_reconciled
     assert restored._snapshot_revision==a._snapshot_revision
+
+
+def test_recovery_reads_one_revision_when_writer_commits_mid_read(tmp_path, monkeypatch):
+    writer = seed(tmp_path, strict=True)
+    initial_revision = writer._snapshot_revision
+    reader = account(tmp_path).durable_store
+    connect = reader._connect
+    committed = []
+
+    def write_during_read(statement):
+        if statement.startswith("SELECT order_id, order_json"):
+            committed.append(writer.adjust_capital(100, "TOP_UP"))
+
+    @contextmanager
+    def traced_connection():
+        with connect() as connection:
+            connection.set_trace_callback(write_during_read)
+            yield connection
+
+    monkeypatch.setattr(reader, "_connect", traced_connection)
+    recovered = reader.load_snapshot("CAS")
+    assert len(committed) == 1
+    assert recovered["state"]["revision"] == initial_revision
+    assert recovered["state"]["cash_balance"] == 50000
+    assert len(recovered["capital_history"]) == 1
+    reopened = account(tmp_path)
+    assert reopened.cash_balance == 50100
+    assert len(reopened.capital_history) == 2
+    assert reopened.reconcile().is_reconciled
+
+
+def test_failed_snapshot_write_cannot_be_persisted_by_retry(tmp_path, monkeypatch):
+    first = seed(tmp_path, strict=True)
+    initial_revision = first._snapshot_revision
+
+    def fail_write(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(first.durable_store, "save_snapshot", fail_write)
+        with pytest.raises(sqlite3.OperationalError, match="simulated write failure"):
+            first.adjust_capital(100, "TOP_UP")
+    with pytest.raises(StaleAccountSnapshotError, match="reopen"):
+        first.adjust_capital(200, "TOP_UP")
+    reopened = account(tmp_path)
+    assert reopened._snapshot_revision == initial_revision
+    assert reopened.cash_balance == 50000
+    reopened.adjust_capital(200, "TOP_UP")
+    assert account(tmp_path).cash_balance == 50200
 
 
 def test_schema_has_durable_revision_not_only_in_memory(tmp_path):

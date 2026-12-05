@@ -272,8 +272,7 @@ class VirtualAccount:
         self._load_persistent_state()
         # Persist a new strict policy at account creation, *before* any order.
         # Restart must never silently fall back to an empty legacy account.
-        if (self.strict_paper_mode and self.durable_store
-                and self.durable_store.load_snapshot(self.account_id) is None):
+        if self.strict_paper_mode and self.durable_store and self._snapshot_revision is None:
             self._sync_durable_store()
 
     @property
@@ -313,8 +312,8 @@ class VirtualAccount:
     def _sync_durable_store(self) -> None:
         if not self.durable_store:
             return
-        self._assert_current_revision()
         try:
+            self._assert_current_revision()
             self._snapshot_revision = self.durable_store.save_snapshot(
             account_id=self.account_id, initial_capital=self.initial_capital,
             added_capital=self.added_capital, withdrawn_capital=self.withdrawn_capital,
@@ -333,7 +332,9 @@ class VirtualAccount:
             idem_keys=self.processed_fill_idempotency_keys,
             capital_history=[asdict(v) for v in self.capital_history],
             expected_revision=self._snapshot_revision)
-        except StaleAccountSnapshotError:
+        except Exception:
+            # A mutation has already updated this handle. A later operation
+            # must not persist that state after a failed or uncertain commit.
             self._stale_snapshot_detected = True
             raise
 
@@ -399,7 +400,7 @@ class VirtualAccount:
 
     def _restore_lock_file_fail_closed(self) -> None:
         """Restore the durable emergency marker; any unreadable marker locks trading."""
-        if not self.lock_file or not self.lock_file.exists():
+        if self.lock_file is None:
             return
         import json
         try:
@@ -408,6 +409,8 @@ class VirtualAccount:
                 raise ValueError("Lock marker does not explicitly assert an active lockout.")
             self.kill_switched = True
             self.kill_switch_metadata = state
+        except FileNotFoundError:
+            return
         except (OSError, ValueError, TypeError, UnicodeError):
             self.kill_switched = True
             self.kill_switch_metadata = {
@@ -508,6 +511,7 @@ class VirtualAccount:
     def _assert_strict_paper_policy(self) -> None:
         """Check persisted policy before any paper order state mutation."""
         self._assert_current_revision()
+        self._restore_lock_file_fail_closed()
         saved_strict = bool(
             self.durable_store and self.durable_store.strict_mode(self.account_id)
         )

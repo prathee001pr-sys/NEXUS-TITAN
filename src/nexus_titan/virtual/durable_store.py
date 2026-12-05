@@ -188,6 +188,8 @@ class DurableAccountStore:
     def load_snapshot(self, account_id: str) -> dict[str, Any] | None:
         """Recover a complete account snapshot from SQLite."""
         with self._connect() as conn:
+            # Pin one WAL snapshot before reading the parent and child tables.
+            conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM account_state WHERE account_id = ?;", (account_id,)).fetchone()
             if not row:
                 return None
