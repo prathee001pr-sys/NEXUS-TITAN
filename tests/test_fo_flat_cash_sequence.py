@@ -132,3 +132,80 @@ def test_no_fill_has_zero_fill_rate_and_undefined_closed_metrics(tmp_path):
     assert stats["no_entry_fill_cases"] == 1
     assert stats["closed_case_profit_factor"] is stats["mean_closed_case_net_pnl_paise"] is None
     assert result["by_underlying"]["BANKNIFTY"]["entry_fill_pct"] is None
+
+
+def _forward_reconciliation_fixture(tmp_path):
+    from scripts import inspect_fo_forward_progress as progress
+    forward = tmp_path/"forward"
+    forward.mkdir()
+    replay = tmp_path/"replay"
+    replay.mkdir()
+    rows = [case(replay,"a","NIFTY","2026-11-02"),
+            case(replay,"b","NIFTY","2026-11-03")]
+    pin = policy(replay, rows)
+    result = seq.verify_sequence(replay, expected_policy_sha256=pin)
+    def write(path, obj):
+        raw = json.dumps(obj,sort_keys=True).encode()
+        path.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+    plan = {"schema": progress.PLAN, "trial_id": "synthetic", "strategy_sha256": "a"*64,
+            "underlying": "NIFTY", "declared_at": "2026-11-01T18:00:00+05:30",
+            "starting_cash_paise": 1000000,
+            "sessions": [{"session_date": c["session_date"], "opens_ist":"09:15","closes_ist":"15:30"}
+                         for c in result["cases"]]}
+    plan_pin = write(forward/"forward-plan.json", plan)
+    records = []
+    for c in result["cases"]:
+        day = c["session_date"]
+        folder = forward/day
+        folder.mkdir()
+        source = ("fabricated source "+day).encode()
+        (folder/"source.bin").write_bytes(source)
+        fees = c["estimated_fees_paise"]
+        claim = {"schema":progress.DAY,"plan_sha256":plan_pin,"session_date":day,
+                 "underlying":"NIFTY","observed_at":day+"T16:00:00+05:30",
+                 "source_class":"FABRICATED_QA","source_document_sha256":hashlib.sha256(source).hexdigest(),
+                 "outcome":"TRADED","no_trade_reason":None,"opening_cash_paise":c["starting_cash_paise"],
+                 "closing_cash_paise":c["ending_cash_paise"],"gross_pnl_paise":c["closed_trade_net_pnl_paise"]+fees,
+                 "fees_paise":fees,"closed_trades":1,"risk_breaches":0,"unresolved_orders":0,"unvalued_positions":0}
+        records.append({"session_date":day,"record_sha256":write(folder/"claim.json",claim)})
+    ip = write(forward/"forward-index.json",{"schema":progress.INDEX,"plan_sha256":plan_pin,"records":records})
+    return dict(root=forward,replay_root=replay,plan_sha256=plan_pin,index_sha256=ip,
+                policy_sha256=pin,as_of="2026-11-03T18:00:00+05:30")
+
+
+def test_forward_reconciliation_fresh_replay(tmp_path):
+    from scripts.reconcile_fo_forward_replay import run
+    args = _forward_reconciliation_fixture(tmp_path)
+    report = run(**args)
+    assert report["matched_traded_sessions"] == 2
+    assert report["forward_paper_performance_verified"] is False
+    assert report["paper_order_authorized"] is False
+    assert report == run(**args)
+
+
+@pytest.mark.parametrize("fault",["fee","trade_count","risk","tamper"])
+def test_forward_reconciliation_rejects_inconsistent_claim(tmp_path,fault):
+    from scripts.reconcile_fo_forward_replay import run
+    args = _forward_reconciliation_fixture(tmp_path)
+    root = args["root"]
+    p = root/"2026-11-03"/"claim.json"
+    row = json.loads(p.read_bytes())
+    if fault == "fee":
+        row["fees_paise"] += 1
+        row["gross_pnl_paise"] += 1
+    elif fault == "trade_count":
+        row["closed_trades"] = 2
+    elif fault == "risk":
+        row["risk_breaches"] = 1
+    else:
+        (args["replay_root"]/"b"/"replay.json").write_bytes(b"changed")
+    if fault != "tamper":
+        p.write_text(json.dumps(row))
+        ip = root/"forward-index.json"
+        idx = json.loads(ip.read_bytes())
+        idx["records"][1]["record_sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+        ip.write_text(json.dumps(idx))
+        args["index_sha256"] = hashlib.sha256(ip.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        run(**args)
