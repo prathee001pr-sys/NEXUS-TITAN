@@ -114,6 +114,62 @@ def _assert_not_authoritative(result):
     assert result.production_ready is False
 
 
+def _parquet_partition(root, manifest, rows):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
+    path = root / "future_qa.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    return replace(manifest, filename=path.name, expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def test_parquet_native_types_have_same_checked_candles_as_csv(tmp_path):
+    from decimal import Decimal
+
+    manifest, rows = _fixture(tmp_path)
+    expected = _run(tmp_path, manifest)
+    native = [
+        row | {"timestamp": datetime.fromisoformat(row["timestamp"]), "expiry_date": date.fromisoformat(row["expiry_date"]),
+               "lot_size": 25, "open": Decimal("100.00"), "high": 101.0,
+               "low": Decimal("99.00"), "close": Decimal("100.05"), "volume": 1000, "open_interest": 2000}
+        for row in rows
+    ]
+    source = _parquet_partition(tmp_path, manifest, native)
+    recovered = _run(tmp_path, source)
+    assert recovered.candles == expected.candles
+    assert recovered.file_sha256 != expected.file_sha256
+    _assert_not_authoritative(recovered)
+    with pytest.raises(Stage59HistoryBlocked, match="checksum"):
+        _run(tmp_path, replace(source, expected_sha256=manifest.expected_sha256))
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "lot", "expiry", "null", "nested", "corrupt", "fraction"])
+def test_parquet_cannot_bypass_structural_gates(tmp_path, fault):
+    manifest, rows = _fixture(tmp_path)
+    if fault == "duplicate":
+        rows[1]["timestamp"] = rows[0]["timestamp"]
+    elif fault == "missing":
+        rows.pop(1)
+    elif fault == "lot":
+        rows[1]["lot_size"] = "30"
+    elif fault == "expiry":
+        rows[1]["expiry_date"] = "2026-11-06"
+    elif fault == "null":
+        rows[1]["open_interest"] = None
+    elif fault == "nested":
+        for row in rows:
+            row["volume"] = [1000]
+    elif fault == "fraction":
+        rows[1]["timestamp"] = rows[1]["timestamp"].replace("+05:30", ".000000001+05:30")
+    source = _parquet_partition(tmp_path, manifest, rows)
+    if fault == "corrupt":
+        path = tmp_path / source.filename
+        path.write_bytes(path.read_bytes()[:-12])
+        source = replace(source, expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(Stage59HistoryBlocked):
+        _run(tmp_path, source)
+
+
 @pytest.mark.parametrize("underlying", ["NIFTY", "BANKNIFTY"])
 @pytest.mark.parametrize("interval", [1, 5, 15, 30])
 def test_bounded_per_session_futures_data_with_vendor_independent_adapter(

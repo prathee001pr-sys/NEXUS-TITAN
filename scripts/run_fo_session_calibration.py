@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 from fractions import Fraction
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import sqlite3
@@ -22,9 +23,11 @@ from scripts.review_fo_weakness_hypotheses import _cohort
 from scripts.run_stage44_historical_fo_catalog import _safe_child
 from nexus_titan.data.fo_manifest import iso_date, read_manifest, require_fields
 from nexus_titan.research.fo_regime_review import _digest
+from nexus_titan.research.stage60_purged_oos import summarize_regime_counts
 from nexus_titan.self_improvement.engine import LearningRecord, LearningStore
 
-SCHEMA = "titan.fo.session-calibration.v1"
+LEGACY_SCHEMA = "titan.fo.session-calibration.v1"
+SCHEMA = "titan.fo.session-calibration.v2"
 FIT_TOPIC = "fo-session-calibration-fit"
 RESULT_TOPIC = "fo-session-calibration-result"
 MIN_CALLS = 30
@@ -33,6 +36,22 @@ MIN_DATES = 2
 
 def _json(body):
     return json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _evaluator_sha256():
+    modules = (
+        "scripts.run_fo_session_calibration", "scripts.inspect_fo_historical_coverage",
+        "scripts.run_fo_local_intake", "nexus_titan.data.stage59_futures_history",
+        "nexus_titan.research.stage60_purged_oos",
+    )
+    sources = {}
+    for name in modules:
+        spec = find_spec(name)
+        source = spec.loader.get_source(name) if spec and spec.loader else None
+        if source is None:
+            raise ValueError("Calibration evaluator source unavailable")
+        sources[name] = _digest(source)
+    return _digest(sources)
 
 
 def _identity(report):
@@ -60,7 +79,7 @@ def _counts(report):
 
 
 def _schedule(raw, market, last):
-    require_fields(raw, ("schema", "validation_sessions"))
+    require_fields(raw, ("schema", "validation_sessions"), ("validation_coverage_sha256",))
     if raw["schema"] != "titan.fo.calibration-schedule.v1":
         raise ValueError("Invalid calibration schedule")
     rows = raw["validation_sessions"]
@@ -77,7 +96,8 @@ def _schedule(raw, market, last):
         dates.append(day.isoformat())
     if len(set(dates)) != len(dates) or dates != sorted(dates):
         raise ValueError("Validation dates must be unique and chronological")
-    return dates
+    coverage_pin = _hash(raw["validation_coverage_sha256"]) if "validation_coverage_sha256" in raw else None
+    return dates, coverage_pin
 
 
 def _load(store, identity, topic):
@@ -86,7 +106,7 @@ def _load(store, identity, topic):
         return None
     body = json.loads(row.content)
     if (row.topic != topic or row.source != _digest(body) or row.confidence != 0.0
-            or row.tags != ("research-only", topic) or body.get("schema") != SCHEMA):
+            or row.tags != ("research-only", topic) or body.get("schema") not in (LEGACY_SCHEMA, SCHEMA)):
         raise ValueError("Calibration memory integrity mismatch")
     return body
 
@@ -111,15 +131,24 @@ def _fit(report, schedule):
     market, sources = _identity(report)
     if len(sources) < MIN_DATES:
         raise ValueError("At least two discovery sessions required")
-    dates = _schedule(schedule, market, iso_date(sources[-1]["session_date"]))
+    dates, coverage_pin = _schedule(schedule, market, iso_date(sources[-1]["session_date"]))
     counts = _counts(report)
-    rates = {r: [c+1, n+2] for r, (n,c) in sorted(counts.items()) if n >= MIN_CALLS}
+    support = {regime: 0 for regime in counts}
+    for case in report["cases"]:
+        for regime, row in case["directional_oos"]["origin_regimes"]["by_regime"].items():
+            support[regime] += int(row["directional_predictions"] > 0)
+    rates = {r: [c+1, n+2] for r, (n,c) in sorted(counts.items())
+             if n >= MIN_CALLS and support[r] >= MIN_DATES}
     total = sum(counts[r][0] for r in rates)
     correct = sum(counts[r][1] for r in rates)
-    identity = _digest([SCHEMA, "fit", market, sources])
+    evaluator = _evaluator_sha256()
+    identity = _digest([SCHEMA, "fit", market, sources, evaluator])
     plan = {"schema": SCHEMA, "fit_id": identity, "underlying": market,
             "discovery_sources": sources, "discovery_coverage_sha256": report["coverage_manifest_sha256"],
-            "validation_dates": dates, "regime_rates": rates,
+            "evaluator_sha256": evaluator, "validation_dates": dates,
+            "validation_coverage_pin": coverage_pin, "regime_rates": rates,
+            "discovery_support": {r: {"calls": n, "correct": c, "sessions": support[r]}
+                                  for r, (n, c) in sorted(counts.items())},
             "pooled_rate": [correct+1, total+2] if total else None,
             "fit_calls": total, "fit_sessions": len(sources), "minimum_matched_calls": MIN_CALLS,
             "minimum_matched_fraction": "1/2", "minimum_sessions": MIN_DATES,
@@ -150,6 +179,27 @@ def _score(rows, plan):
             "neutral_brier": float(neutral/matched) if matched else None, "outcome": outcome}
 
 
+def _diagnostics(rows, plan):
+    labels = hits = calls = 0
+    regimes = {}
+    for regime, row in sorted(rows.items()):
+        expected, n, correct = (row[k] for k in (
+            "candidate_labels", "directional_predictions", "correct_directions",
+        ))
+        labels += expected
+        calls += n
+        hits += correct
+        regimes[regime] = {
+            "calls": n, "correct": correct,
+            "directional_accuracy": correct / n if n else None,
+            "fitted_probability": (float(Fraction(*plan["regime_rates"][regime]))
+                                   if regime in plan["regime_rates"] else None),
+        }
+    return {"candidate_labels": labels, "correct_directions": hits,
+            "directional_accuracy": hits / calls if calls else None,
+            "signal_coverage": calls / labels if labels else None, "by_regime": regimes}
+
+
 def _evaluate(plan, report):
     market, sources = _identity(report)
     if market != plan["underlying"] or [r["session_date"] for r in sources] != plan["validation_dates"]:
@@ -168,7 +218,7 @@ def _evaluate(plan, report):
     outcome = ("REJECT" if "REJECT" in verdicts else
                "FURTHER_PRIVATE_RESEARCH_ONLY" if all(v == "BEATS_POOLED_AND_NEUTRAL" for v in verdicts)
                else "INSUFFICIENT_EVIDENCE")
-    return {"schema": SCHEMA, "fit_id": plan["fit_id"], "fit_sha256": _digest(plan),
+    result = {"schema": plan["schema"], "fit_id": plan["fit_id"], "fit_sha256": _digest(plan),
             "validation_sources": sources, "validation_coverage_sha256": report["coverage_manifest_sha256"],
             "daily": daily, "pooled": pooled, "disposition": outcome,
             "model_parameters_updated_in_production": False,
@@ -176,6 +226,15 @@ def _evaluate(plan, report):
             "option_pnl_verified": False, "strategy_promotion_authorized": False,
             "paper_order_authorized": False, "live_trading_authorized": False,
             "broker_orders_transmitted": 0}
+    if plan["schema"] == SCHEMA:
+        rows = [(case["session_date"], case["directional_oos"]["origin_regimes"]["by_regime"])
+                for case in report["cases"]]
+        for day, counts in rows:
+            daily[day].update(_diagnostics(counts, plan))
+        pooled.update(_diagnostics(summarize_regime_counts([counts for _, counts in rows]), plan))
+        result.update(evaluator_sha256=plan["evaluator_sha256"],
+                      validation_coverage_pinned_at_fit=plan["validation_coverage_pin"] is not None)
+    return result
 
 
 def run_fit(root, *, discovery_directory, discovery_sha256, schedule_name, schedule_sha256, memory):
@@ -200,14 +259,23 @@ def run_evaluate(root, *, validation_directory, validation_sha256, fit_id, fit_s
     directory = _safe_child(root, validation_directory)
     store = LearningStore(memory)
     plan = _load(store, _hash(fit_id), FIT_TOPIC)
-    if (plan is None or _digest(plan) != _hash(fit_sha256) or plan["fit_id"] != fit_id
-            or fit_id != _digest([SCHEMA, "fit", plan["underlying"], plan["discovery_sources"]])):
+    if plan is None or _digest(plan) != _hash(fit_sha256) or plan["fit_id"] != fit_id:
         raise ValueError("Frozen fit pin mismatch")
-    report = inspect_historical_coverage(directory, expected_sha256=_hash(validation_sha256))
+    source_identity = [plan["schema"], "fit", plan["underlying"], plan["discovery_sources"]]
+    validation_sha256 = _hash(validation_sha256)
+    if plan["schema"] == SCHEMA:
+        if plan["evaluator_sha256"] != _evaluator_sha256():
+            raise ValueError("Frozen evaluator pin mismatch")
+        source_identity.append(plan["evaluator_sha256"])
+        if plan["validation_coverage_pin"] not in (None, validation_sha256):
+            raise ValueError("Frozen validation coverage pin mismatch")
+    if fit_id != _digest(source_identity):
+        raise ValueError("Frozen fit identity mismatch")
+    report = inspect_historical_coverage(directory, expected_sha256=validation_sha256)
     result = _evaluate(plan, report)
     if inspect_historical_coverage(directory, expected_sha256=validation_sha256) != report:
         raise ValueError("Validation inputs changed")
-    identity = _digest([SCHEMA, "result", fit_id])
+    identity = _digest([plan["schema"], "result", fit_id])
     added = _save(store, identity, RESULT_TOPIC, result)
     return {**result, "result_id": identity, "result_sha256": _digest(result), "added": added}
 

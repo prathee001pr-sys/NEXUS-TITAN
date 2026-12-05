@@ -1,4 +1,5 @@
 """Bounded local regular-file reads for offline market data; no vendor authentication."""
+import io
 import os
 import stat
 from pathlib import Path
@@ -35,3 +36,39 @@ def read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
         return bytes(data)
     finally:
         os.close(fd)
+
+
+def iter_flat_parquet_rows(raw, columns, *, max_rows, max_decoded_bytes):
+    """Read a pinned in-memory table without accepting external column chunks."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(io.BytesIO(raw), thrift_string_size_limit=1_000_000,
+                        thrift_container_size_limit=100_000) as table:
+        meta = table.metadata
+        schema = table.schema_arrow
+        if (meta.num_rows > max_rows or meta.num_row_groups > 1000
+                or len(schema.names) != len(columns) or set(schema.names) != set(columns)
+                or meta.num_columns != len(columns)):
+            raise ValueError("Parquet schema or row count outside source budget")
+        for field in schema:
+            kind = field.type.value_type if pa.types.is_dictionary(field.type) else field.type
+            if not any(check(kind) for check in (
+                pa.types.is_string, pa.types.is_large_string, pa.types.is_integer,
+                pa.types.is_floating, pa.types.is_decimal, pa.types.is_timestamp, pa.types.is_date,
+            )):
+                raise ValueError("Expected flat scalar Parquet columns")
+        metadata_bytes = 0
+        for index in range(meta.num_row_groups):
+            group = meta.row_group(index)
+            metadata_bytes += group.total_byte_size
+            if metadata_bytes > max_decoded_bytes or any(
+                group.column(i).file_path for i in range(group.num_columns)
+            ):
+                raise ValueError("Parquet contains external chunks or exceeds decoded budget")
+        decoded_bytes = 0
+        for batch in table.iter_batches(batch_size=4096, columns=list(columns), use_threads=False):
+            decoded_bytes += batch.nbytes
+            if decoded_bytes > max_decoded_bytes:
+                raise ValueError("Parquet exceeds decoded batch budget")
+            yield from batch.to_pylist()

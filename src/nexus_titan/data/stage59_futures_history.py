@@ -1,6 +1,6 @@
-"""Stage59: bounded, read-only, point-in-time NSE futures OHLCV CSV preflight.
+"""Stage59: bounded, read-only, point-in-time NSE futures OHLCV preflight.
 
-A provider adapter may normalize its data to the explicit 12-column CSV
+A provider adapter may normalize its data to the explicit 12-column
 contract below. Every declaration (licence, calendar, vendor, contract
 source_verified) remains *untrusted*. Structural QA never authenticates a
 vendor, real data, order-book depth or rights to strategy promotion.
@@ -21,7 +21,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
-from nexus_titan.data.bounded_source import read_bounded_regular_file
+from nexus_titan.data.bounded_source import iter_flat_parquet_rows, read_bounded_regular_file
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
 from nexus_titan.data.ohlcv import CandleQuery, OHLCVCandle
 from nexus_titan.data.quality import inspect_candle_batch
@@ -31,7 +31,7 @@ _COLUMNS = (
     "timestamp", "symbol", "exchange", "segment", "expiry_date", "lot_size",
     "open", "high", "low", "close", "volume", "open_interest",
 )
-_CSV_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.csv\Z", re.ASCII)
+_SOURCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(?:csv|parquet)\Z", re.ASCII)
 _SHA = re.compile(r"[0-9a-fA-F]{64}\Z", re.ASCII)
 _INTEGER = re.compile(r"(0|[1-9][0-9]*)\Z", re.ASCII)
 _PRICE = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]{1,8})?\Z", re.ASCII)
@@ -109,12 +109,11 @@ class Stage59FuturesHistory:
             raise Stage59HistoryBlocked("Query outside structurally inspected declaration window")
         if ((query.start - start) % step or (query.end - start) % step):
             raise Stage59HistoryBlocked("Query must use complete, aligned candle-open intervals")
+        offset = (query.start - start) // step
         expected = (query.end - query.start) // step
-        result = tuple(
-            bar for bar in self.candles
-            if query.start <= bar.timestamp < query.end
-        )
-        if len(result) != expected:
+        result = self.candles[offset:offset + expected]
+        if (len(result) != expected or result[0].timestamp != query.start
+                or result[-1].timestamp != query.end - step):
             raise Stage59HistoryBlocked("Requested in-memory partition is incomplete")
         return result
 
@@ -154,12 +153,25 @@ def _price(raw: str, label: str, tick: Decimal) -> Decimal:
         raise Stage59HistoryBlocked("Invalid numeric/tick " + label) from exc
 
 
+def _fields(payload, *, parquet, max_rows, max_file_bytes):
+    if parquet:
+        for row in iter_flat_parquet_rows(
+            payload, _COLUMNS, max_rows=max_rows, max_decoded_bytes=4 * max_file_bytes,
+        ):
+            yield ["" if row[name] is None else str(row[name]) for name in _COLUMNS]
+        return
+    reader = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
+    if tuple(next(reader, ()) or ()) != _COLUMNS:
+        raise Stage59HistoryBlocked("Exact normalized 12-column futures CSV header required")
+    yield from reader
+
+
 def preflight_stage59_futures_csv(
     root: str | Path, *, declaration: Stage59FuturesCSVDeclaration,
     contract: PointInTimeContractSpec, calendar: MarketCalendar,
     max_file_bytes: int = 2_000_000, max_rows: int = 1000,
 ) -> Stage59FuturesHistory:
-    """Read exactly one declared per-contract, per-session futures CSV.
+    """Read one pinned per-contract futures CSV or Parquet partition.
 
     Full-session mode proves ONLY the explicit supplied calendar's grid for
     this contract on this single day. It does not prove calendar authenticity,
@@ -180,8 +192,8 @@ def preflight_stage59_futures_csv(
     ):
         _reference(getattr(declaration, field), field)
     if (not isinstance(declaration.filename, str)
-            or _CSV_NAME.fullmatch(declaration.filename) is None):
-        raise Stage59HistoryBlocked("Only one plain CSV basename is accepted")
+            or _SOURCE_NAME.fullmatch(declaration.filename) is None):
+        raise Stage59HistoryBlocked("Only one plain CSV or Parquet basename is accepted")
     if (not isinstance(declaration.expected_sha256, str)
             or _SHA.fullmatch(declaration.expected_sha256) is None):
         raise Stage59HistoryBlocked("Exact SHA-256 byte digest required")
@@ -250,13 +262,13 @@ def preflight_stage59_futures_csv(
     base = base.resolve(strict=True)
     target = base / declaration.filename
     if target.is_symlink() or not target.is_file() or target.resolve().parent != base:
-        raise Stage59HistoryBlocked("Missing, linked or escaped original CSV")
+        raise Stage59HistoryBlocked("Missing, linked or escaped futures source")
     try:
         payload = read_bounded_regular_file(target, max_file_bytes)
     except (OSError, ValueError) as exc:
         raise Stage59HistoryBlocked(f"Unable to read source (changed, linked or oversized): {exc}") from exc
     if not payload or len(payload) > max_file_bytes:
-        raise Stage59HistoryBlocked("Empty or oversized futures CSV")
+        raise Stage59HistoryBlocked("Empty or oversized futures source")
     checksum = hashlib.sha256(payload).hexdigest()
     if not hmac.compare_digest(checksum, declaration.expected_sha256.lower()):
         raise Stage59HistoryBlocked("Declared SHA-256 checksum mismatch")
@@ -264,12 +276,9 @@ def preflight_stage59_futures_csv(
     bars: list[OHLCVCandle] = []
     previous: datetime | None = None
     seen: set[datetime] = set()
+    parquet = target.suffix == ".parquet"
     try:
-        stream = io.StringIO(payload.decode("utf-8-sig"), newline="")
-        reader = csv.reader(stream, strict=True)
-        header = next(reader, None)
-        if tuple(header or ()) != _COLUMNS:
-            raise Stage59HistoryBlocked("Exact normalized 12-column futures CSV header required")
+        reader = _fields(payload, parquet=parquet, max_rows=max_rows, max_file_bytes=max_file_bytes)
         for row_number, fields in enumerate(reader, start=2):
             if len(bars) >= max_rows:
                 raise Stage59HistoryBlocked("CSV row cap exceeded")
@@ -282,6 +291,9 @@ def preflight_stage59_futures_csv(
             raw_ts = row["timestamp"]
             if len(raw_ts) > 48:
                 raise Stage59HistoryBlocked(f"Row {row_number}: timestamp too long")
+            precision = re.search(r"[T ]\d\d:\d\d:\d\d[.,](\d+)", raw_ts)
+            if precision and precision[1][6:].strip("0"):
+                raise Stage59HistoryBlocked(f"Row {row_number}: timestamp exceeds microsecond precision")
             try:
                 ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
             except ValueError as exc:
@@ -313,8 +325,14 @@ def preflight_stage59_futures_csv(
             seen.add(instant)
             previous = instant
             bars.append(candle)
+    except Stage59HistoryBlocked:
+        raise
+    except ImportError as exc:
+        raise Stage59HistoryBlocked("Parquet futures intake requires the optional pyarrow dependency") from exc
     except (csv.Error, UnicodeError) as exc:
         raise Stage59HistoryBlocked("Invalid UTF-8 CSV source encoding or syntax") from exc
+    except (OSError, ValueError) as exc:
+        raise Stage59HistoryBlocked("Invalid Parquet futures source structure") from exc
     if len(bars) != expected_slots:
         raise Stage59HistoryBlocked("Missing/extra declared interval candles")
     expected = tuple(start + i * step for i in range(expected_slots))

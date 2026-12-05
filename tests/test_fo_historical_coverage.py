@@ -670,6 +670,11 @@ def test_session_calibration_real_intake_and_restart(calibration_cohorts):
     report = run_evaluate(root, **eval_args)
     assert report["added"] and len(report["daily"]) == 2
     assert report["pooled"]["matched_calls"] == sum(x["matched_calls"] for x in report["daily"].values())
+    assert report["pooled"]["candidate_labels"] == 464
+    assert report["pooled"]["directional_accuracy"] == (
+        report["pooled"]["correct_directions"] / report["pooled"]["directional_calls"]
+    )
+    assert report["pooled"]["signal_coverage"] == report["pooled"]["directional_calls"] / 464
     assert not report["strategy_promotion_authorized"] and not report["paper_order_authorized"]
     replay = run_evaluate(root, **eval_args)
     assert not replay["added"] and replay["result_sha256"] == report["result_sha256"]
@@ -713,3 +718,85 @@ def test_session_calibration_cli_sanitizes_error(tmp_path, capsys):
                  "--schedule-name", "schedule.json", "--schedule-sha256", "0"*64]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "BLOCKED" and str(tmp_path) not in str(result)
+
+
+def test_session_calibration_portable_fit_pins_sources_and_later_bytes(calibration_cohorts, monkeypatch):
+    import subprocess
+    import sys
+    from scripts import run_fo_session_calibration as calibration
+    from scripts.build_fo_runner import build
+
+    root, discovery, validation, _ = calibration_cohorts
+    schedule = root / "cal-schedule.json"
+    draft = json.loads(schedule.read_text())
+    draft["validation_coverage_sha256"] = validation
+    schedule.write_text(json.dumps(draft), encoding="utf-8")
+    memory = root / "cal.sqlite"
+    app = root / "calibration.pyz"
+    build(app)
+    fit = subprocess.run(
+        [sys.executable, "-I", "-S", str(app), "session-calibration", "fit",
+         "--root", str(root), "--memory", str(memory), "--discovery-directory", "cal-fit",
+         "--discovery-sha256", discovery, "--schedule-name", schedule.name,
+         "--schedule-sha256", sha(schedule)],
+        cwd=root, capture_output=True, text=True, check=True, timeout=60,
+    )
+    receipt = json.loads(fit.stdout)
+    assert receipt["plan"]["evaluator_sha256"] == calibration._evaluator_sha256()
+    assert receipt["plan"]["discovery_support"]["RANGE"]["sessions"] == 2
+    args = dict(validation_directory="cal-validation", validation_sha256=validation,
+                fit_id=receipt["fit_id"], fit_sha256=receipt["fit_sha256"], memory=memory)
+    with pytest.raises(ValueError, match="validation coverage pin"):
+        calibration.run_evaluate(root, **(args | {"validation_sha256": "0" * 64}))
+    result = calibration.run_evaluate(root, **args)
+    assert result["validation_coverage_pinned_at_fit"] is True
+    monkeypatch.setattr(calibration, "_evaluator_sha256", lambda: "0" * 64)
+    with pytest.raises(ValueError, match="evaluator pin"):
+        calibration.run_evaluate(root, **args)
+
+
+def test_session_calibration_v1_receipts_are_replayable(calibration_cohorts):
+    from scripts import run_fo_session_calibration as calibration
+    from nexus_titan.self_improvement.engine import LearningStore
+
+    root, discovery, validation, schedule_pin = calibration_cohorts
+    memory = root / "cal.sqlite"
+    current = calibration.run_fit(root, discovery_directory="cal-fit", discovery_sha256=discovery,
+                                  schedule_name="cal-schedule.json", schedule_sha256=schedule_pin, memory=memory)
+    legacy = {key: value for key, value in current["plan"].items() if key not in (
+        "evaluator_sha256", "validation_coverage_pin", "discovery_support",
+    )}
+    legacy["schema"] = calibration.LEGACY_SCHEMA
+    fit_id = calibration._digest([legacy["schema"], "fit", legacy["underlying"], legacy["discovery_sources"]])
+    legacy["fit_id"] = fit_id
+    assert calibration._save(LearningStore(memory), fit_id, calibration.FIT_TOPIC, legacy)
+    args = dict(validation_directory="cal-validation", validation_sha256=validation, fit_id=fit_id,
+                fit_sha256=calibration._digest(legacy), memory=memory)
+    result = calibration.run_evaluate(root, **args)
+    assert result["schema"] == calibration.LEGACY_SCHEMA
+    assert "evaluator_sha256" not in result
+    replay = calibration.run_evaluate(root, **args)
+    assert not replay["added"] and replay["result_sha256"] == result["result_sha256"]
+
+
+def test_historical_coverage_reads_pinned_parquet_future(scenario):
+    import csv
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
+    root, coverage = scenario
+    _full_session(root, coverage)
+    futures = root / "session/future/future.csv"
+    with futures.open(newline="", encoding="utf-8") as stream:
+        bars = list(csv.DictReader(stream))
+    parquet = futures.with_suffix(".parquet")
+    pq.write_table(pa.Table.from_pylist(bars), parquet)
+    manifest = root / "session/future.json"
+    raw = json.loads(manifest.read_text())
+    raw["declaration"].update(filename=parquet.name, expected_sha256=sha(parquet))
+    manifest.write_text(json.dumps(raw), encoding="utf-8")
+    coverage["cases"][0]["manifest_sha256"][0] = sha(manifest)
+    report = audit.inspect_historical_coverage(root, expected_sha256=save(root, coverage))
+    assert report["status"] == "DECLARED_COVERAGE_STRUCTURAL_ONLY"
+    assert report["cases"][0]["futures_sha256"] == sha(parquet)
+    assert report["cases"][0]["directional_oos"]["candidate_labels"] == 232

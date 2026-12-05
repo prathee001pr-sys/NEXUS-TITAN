@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from zipfile import ZipFile
 
-from nexus_titan.data.bounded_source import read_bounded_regular_file
+from nexus_titan.data.bounded_source import iter_flat_parquet_rows, read_bounded_regular_file
 from nexus_titan.data.ohlcv import OHLCVCandle
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -188,25 +188,7 @@ def _bar_rows(raw, fmt):
             raise ValueError("CSV schema mismatch")
         yield from reader
         return
-    import pyarrow.parquet as pq
-
-    table = pq.ParquetFile(
-        io.BytesIO(raw),
-        thrift_string_size_limit=1_000_000,
-        thrift_container_size_limit=100_000,
-    )
-    meta = table.metadata
-    if (
-        meta.num_rows > 700_000
-        or meta.num_row_groups > 1000
-        or meta.num_columns != len(COLUMNS)
-        or set(table.schema_arrow.names) != set(COLUMNS)
-        or sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups))
-        > 180_000_000
-    ):
-        raise ValueError("Parquet schema or size outside pilot budget")
-    for batch in table.iter_batches(batch_size=4096, use_threads=False):
-        yield from batch.to_pylist()
+    yield from iter_flat_parquet_rows(raw, COLUMNS, max_rows=700_000, max_decoded_bytes=180_000_000)
 
 
 def _vendor_minutes(raw, fmt, selected, stats, *, end_label=False):
