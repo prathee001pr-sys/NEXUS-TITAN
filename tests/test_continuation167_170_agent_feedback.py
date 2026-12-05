@@ -1,5 +1,6 @@
 """Continuations 167–170: governed EVOLVE runtime and feedback regressions."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from threading import Barrier, Event
 from pathlib import Path
 import json
@@ -7,7 +8,8 @@ import pytest
 from nexus_titan.self_improvement.agent_creation import AgentCreationEngine
 from nexus_titan.self_improvement.agent_runtime import AgentRuntime, AgentRuntimeError, register_core_local_tools
 from nexus_titan.self_improvement.engine import LearningStore, TitanEvolveEngine
-from nexus_titan.self_improvement.scheduler import ResearchScheduleStore
+from nexus_titan.self_improvement.research_sources import ResearchDocument
+from nexus_titan.self_improvement.scheduler import ResearchScheduleStore, ScheduledResearchWorker
 
 
 def spec(**changes):
@@ -200,6 +202,52 @@ def test_169_orphan_source_denied(tmp_path):
     store=ResearchScheduleStore(tmp_path/"e.db")
     with pytest.raises(ValueError):
         store.record_content_version("missing","a"*64,"learning")
+
+
+def test_concurrent_scheduled_workers_persist_one_learning(tmp_path):
+    path = tmp_path / "evolve.sqlite"
+    barrier = Barrier(2)
+
+    class FixtureSource:
+        def fetch(self, url):
+            barrier.wait(timeout=5)
+            return ResearchDocument("Offline evidence", " Synthetic prior observation. ", url)
+
+    workers = [ScheduledResearchWorker(TitanEvolveEngine(LearningStore(path)), FixtureSource())
+               for _ in range(2)]
+    workers[0].store.register_source("https://example.org/research", topic="sample")
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        (first,), (second,) = list(pool.map(lambda worker: worker.run_due(now=now), workers))
+    assert {first.status, second.status} == {"INGESTED", "SKIPPED_UNCHANGED"}
+    assert first.content_sha256 == second.content_sha256
+    assert len(LearningStore(path).list_learnings(topic="sample")) == 1
+    assert workers[0].store.stats()["knowledge_versions"] == 1
+
+
+def test_schedule_retry_rolls_back_learning_if_version_write_fails(tmp_path):
+    path = tmp_path / "evolve.sqlite"
+
+    class FixtureSource:
+        def fetch(self, url):
+            return ResearchDocument("Offline evidence", "Synthetic prior observation.", url)
+
+    worker = ScheduledResearchWorker(TitanEvolveEngine(LearningStore(path)), FixtureSource())
+    worker.store.register_source("https://example.org/research", topic="sample", interval_seconds=300)
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    with worker.store._connect() as db:
+        db.execute("""CREATE TRIGGER simulate_write_failure BEFORE INSERT ON evolve_knowledge_versions
+                    BEGIN SELECT RAISE(ABORT, 'private fixture detail'); END""")
+    (failed,) = worker.run_due(now=now)
+    assert failed.status == "ERROR" and failed.error == "IntegrityError"
+    assert not worker.engine.store.list_learnings(topic="sample")
+    assert worker.store.stats()["knowledge_versions"] == 0
+    with worker.store._connect() as db:
+        db.execute("DROP TRIGGER simulate_write_failure")
+    recovered = ScheduledResearchWorker(TitanEvolveEngine(LearningStore(path)), FixtureSource())
+    (success,) = recovered.run_due(now=now + timedelta(minutes=6))
+    assert success.status == "INGESTED"
+    assert len(recovered.engine.store.list_learnings(topic="sample")) == 1
 
 
 def test_170_agent_retrieves_old_research_feedback(tmp_path):

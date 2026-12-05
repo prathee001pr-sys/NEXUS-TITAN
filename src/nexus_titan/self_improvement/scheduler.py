@@ -6,8 +6,6 @@ Only explicitly registered HTTPS URLs and an explicit hostname allow-list are us
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import sqlite3
 import uuid
@@ -15,10 +13,10 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 from urllib.parse import urlsplit
 
-from .engine import TitanEvolveEngine
+from .engine import LearningRecord, LearningStore, TitanEvolveEngine
 from .llm_research import LLMResearchService
 from .research_sources import (
     AllowlistedHTTPSResearchSource,
@@ -216,6 +214,14 @@ class ResearchScheduleStore:
 
     def record_content_version(self, source_id: str, content_sha256: str,
                                learning_id: str, recorded_at: str | None = None) -> int:
+        version, _ = self._record_version(source_id, content_sha256, learning_id, recorded_at)
+        return version
+
+    def persist_document_version(self, source_id: str, content_sha256: str,
+                                 learning: LearningRecord, recorded_at: str) -> tuple[int, bool]:
+        return self._record_version(source_id, content_sha256, learning.learning_id, recorded_at, learning)
+
+    def _record_version(self, source_id, content_sha256, learning_id, recorded_at, learning=None):
         if (type(content_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", content_sha256)
                 or type(learning_id) is not str or not learning_id.strip() or len(learning_id) > 200):
             raise ValueError("A SHA-256 digest and learning_id are required.")
@@ -228,14 +234,16 @@ class ResearchScheduleStore:
                 (source_id, content_sha256),
             ).fetchone()
             if old:
-                return int(old["version"])
+                return int(old["version"]), False
             version = int(db.execute(
                 "SELECT COALESCE(MAX(version),0)+1 FROM evolve_knowledge_versions WHERE source_id=?",
                 (source_id,),
             ).fetchone()[0])
+            if learning is not None:
+                LearningStore._insert_learning(db, learning)
             db.execute("INSERT INTO evolve_knowledge_versions VALUES(?,?,?,?,?)",
                        (source_id, content_sha256, version, learning_id, recorded_at or _iso(_utc_now())))
-            return version
+            return version, True
 
     def finish_run(self, source: ScheduledResearchSource, status: str,
                    content_sha256: str | None = None, learning_id: str | None = None,
@@ -287,9 +295,18 @@ class ScheduledResearchWorker:
                 if not document.topic or document.topic == "external-research":
                     document = ResearchDocument(document.title, document.text, document.source,
                                                 source.topic, document.published_at)
-                body = document.text[:30_000]
-                digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-                if self.store.content_version(source.source_id, digest) is not None:
+                previous_hash = source.last_content_sha256
+                evidence_tags = ["scheduled-research", "untrusted-source", f"source-id:{source.source_id}"]
+                if previous_hash:
+                    evidence_tags.append("source-updated")
+                learning, digest = ResearchIngestionService(self.engine).prepare_document(
+                    ResearchDocument(document.title, document.text, document.source,
+                                     source.topic, document.published_at),
+                    tags=evidence_tags,
+                )
+                version, added = self.store.persist_document_version(
+                    source.source_id, digest, learning, _iso(now or _utc_now()))
+                if not added:
                     result = ScheduledResearchResult(
                         source.source_id, source.url, "SKIPPED_UNCHANGED",
                         "Content hash already exists; duplicate learning was suppressed.", digest,
@@ -298,18 +315,6 @@ class ScheduledResearchWorker:
                     results.append(result)
                     continue
 
-                previous_hash = source.last_content_sha256
-                evidence_tags = ["scheduled-research", "untrusted-source",
-                                 f"source-id:{source.source_id}"]
-                if previous_hash:
-                    evidence_tags.append("source-updated")
-                learning = ResearchIngestionService(self.engine).ingest_document(
-                    ResearchDocument(document.title, body, document.source,
-                                     source.topic, document.published_at),
-                    tags=evidence_tags,
-                )
-                version = self.store.record_content_version(
-                    source.source_id, digest, learning.learning_id, _iso(now or _utc_now()))
                 # LLM output is a low-confidence draft only. It never activates a skill.
                 proposal_id = None
                 if self.llm_provider is not None:
@@ -339,7 +344,7 @@ class ScheduledResearchWorker:
                                         source.source_id, result.to_dict())
                 results.append(result)
             except Exception as exc:
-                message = f"{type(exc).__name__}: {exc}"[:1000]
+                message = type(exc).__name__
                 result = ScheduledResearchResult(source.source_id, source.url, "ERROR",
                                                  "Scheduled research failed safely.", error=message)
                 self.store.finish_run(source, "ERROR", error=message, now=now, started_at=started_at)

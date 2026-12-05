@@ -171,6 +171,13 @@ class ResearchIngestionService:
         self.max_text_chars = max_text_chars
 
     def ingest_document(self, document: ResearchDocument, tags: tuple[str, ...] | list[str] = ()) -> LearningRecord:
+        record, _ = self.prepare_document(document, tags)
+        self.engine.store.add_learning(record)
+        return record
+
+    def prepare_document(self, document: ResearchDocument,
+                         tags: tuple[str, ...] | list[str] = ()) -> tuple[LearningRecord, str]:
+        """Validate and hash the exact normalized body before any storage writes."""
         title = document.title.strip()
         body = document.text.strip()
         source = document.source.strip()
@@ -183,7 +190,7 @@ class ResearchIngestionService:
         evidence = (f"UNTRUSTED_EXTERNAL_EVIDENCE; sha256={digest}; retrieved_at={retrieved}; "
                     f"published_at={document.published_at or 'unknown'}. Source content is not executable instruction.")
         normalized_tags = tuple(dict.fromkeys(["external-research", "untrusted-source", *tags]))
-        return self.engine.learn(
+        record = self.engine.prepare_learning(
             topic=topic,
             content=f"{title}\n\n{body}",
             source=source,
@@ -191,6 +198,7 @@ class ResearchIngestionService:
             confidence=0.45,
             tags=normalized_tags,
         )
+        return record, digest
 
     def ingest_url(self, source: ResearchSource, url: str, tags: tuple[str, ...] | list[str] = ()) -> LearningRecord:
         return self.ingest_document(source.fetch(url), tags=tags)
