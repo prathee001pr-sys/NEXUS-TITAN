@@ -101,6 +101,30 @@ Run the local supervised EVOLVE cycle:
 python scripts/run_evolve_agents.py --llm-disabled
 ```
 
+Run one isolated F&O research operation from a local OHLCV CSV and a JSON plan.
+The plan must contain exactly one operation as its top-level key, with the
+operation's keyword settings as its value. The runner uses an offline
+Experimentation Agent and records the result in the specified learning database.
+
+```bash
+python scripts/run_evolve_agents.py --csv /path/to/candles.csv \
+  --fo-research-plan /path/to/plan.json --db /path/to/evolve.sqlite
+```
+
+| Operation | Settings and workflow |
+| --- | --- |
+| `research_campaign` | Supply `data_sha256`, `contract_id`, `instrument_type` (`FUTURES` or `OPTIONS`), `baseline_key`, `instrument_lot_size`, `starting_capital` and `stop_loss_pct`. |
+| `parameter_evolution` | Supply the same settings with `family` in place of `baseline_key`. Repeat with the same database and inputs to resume a partial campaign. |
+| `freeze_holdout` | Use the discovery CSV. Supply the parameter-evolution settings as `campaign_settings`, plus `holdout_data_sha256` and optionally `embargo_minutes` (1–30 days, default 1 day). Repeat if discovery is incomplete. |
+| `frozen_holdout` | Use the later CSV and the same database. Supply the returned `plan_id` and `plan_sha256` from the freeze step. |
+
+Compute dataset pins with `campaign_data_sha256(load_candles(path))` from
+`nexus_titan.self_improvement.research_campaign` and `nexus_titan.research.backtest`,
+respectively. The engine requires 100–2,000 chronological candles. Keep the
+holdout blind during discovery and preserve the plan pin outside the database.
+Review the Experimentation Agent's artifacts for partial progress, a completed
+receipt or insufficient evidence. Every operation is research-only.
+
 Run an ACE Agent Runtime help / metrics command:
 
 ```bash

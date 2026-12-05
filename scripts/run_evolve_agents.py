@@ -20,27 +20,60 @@ from nexus_titan.research.v6_strategies import AVAILABLE_STRATEGIES
 from nexus_titan.self_improvement import (
     LearningStore, ResearchDocument, TitanEvolveEngine, EvolutionAgentCoordinator,
 )
+from nexus_titan.self_improvement.agents import ExperimentationAgent, fo_research_operations
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in F&O research plan")
+        result[key] = value
+    return result
+
+
+def _read_fo_plan(path: Path) -> dict:
+    with path.open("rb") as stream:
+        content = stream.read(65_537)
+    if len(content) > 65_536:
+        raise ValueError("F&O research plan exceeds 64 KiB")
+    plan = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object)
+    if (type(plan) is not dict or len(plan) != 1 or not fo_research_operations(plan)
+            or not isinstance(next(iter(plan.values())), dict)):
+        raise ValueError("Expected one F&O operation with an object of settings")
+    return plan
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="NEXUS TITAN EVOLVE supervised agent cycle")
-    parser.add_argument("--csv", default=None, help="Optional OHLCV data for local self-analysis")
+    parser.add_argument("--csv", type=Path, help="Local OHLCV data for self-analysis or an F&O research plan")
+    parser.add_argument("--fo-research-plan", type=Path,
+                        help="Offline JSON settings for research_campaign, parameter_evolution, freeze_holdout or frozen_holdout")
     parser.add_argument("--db", default=str(ROOT / "data" / "titan_evolve_runtime.db"))
-    parser.add_argument("--capital", type=float, default=50_000.0)
-    parser.add_argument("--strategy", default="ema", choices=sorted(AVAILABLE_STRATEGIES))
+    parser.add_argument("--capital", type=float, help="Self-analysis capital (default 50000)")
+    parser.add_argument("--strategy", choices=sorted(AVAILABLE_STRATEGIES),
+                        help="Self-analysis strategy (default ema)")
     parser.add_argument("--llm-disabled", action="store_true",
                         help="Force deterministic local specialists even when LLM secrets are configured.")
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args()
+    if args.fo_research_plan and (args.csv is None or args.capital is not None or args.strategy is not None):
+        parser.error("--fo-research-plan requires --csv; supply research settings in the plan")
 
     try:
-        engine = TitanEvolveEngine(LearningStore(Path(args.db).resolve()))
         payload = {"memory_query": "backtest", "research_documents": []}
-        if args.csv:
+        if args.fo_research_plan:
+            payload = _read_fo_plan(args.fo_research_plan)
+            try:
+                payload["candles"] = load_candles(args.csv)
+            except ValueError:
+                raise ValueError("F&O input did not pass canonical candle validation") from None
+        elif args.csv:
             candles = load_candles(args.csv)
-            strategy = AVAILABLE_STRATEGIES[args.strategy]()
+            strategy = AVAILABLE_STRATEGIES[args.strategy or "ema"]()
             backtest = run_backtest(
-                candles, starting_capital=args.capital, signal=strategy.get_signal,
+                candles, starting_capital=50_000.0 if args.capital is None else args.capital,
+                signal=strategy.get_signal,
                 fee_per_side=20.0, slippage_per_side=2.0,
             )
             payload.update({
@@ -66,7 +99,8 @@ def main() -> int:
                     source=f"local-csv:{Path(args.csv).name}", topic="data-quality",
                 )],
             })
-        coordinator = EvolutionAgentCoordinator(engine,llm_enabled=not args.llm_disabled)
+        engine = TitanEvolveEngine(LearningStore(Path(args.db).resolve()))
+        coordinator = EvolutionAgentCoordinator(engine, llm_enabled=not (args.llm_disabled or args.fo_research_plan))
         outcomes = coordinator.run_cycle(payload, ROOT)
         report = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -87,9 +121,14 @@ def main() -> int:
             output = Path(args.json_out)
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(rendered + "\n", encoding="utf-8")
+        if args.fo_research_plan and not any(
+            item.agent_id == ExperimentationAgent.agent_id and item.status == "RESEARCH_ONLY" for item in outcomes
+        ):
+            return 2
         return 0 if all(item.status != "ERROR" for item in outcomes) else 2
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"EVOLVE cycle rejected or failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        details = f": {exc}" if not args.fo_research_plan or isinstance(exc, ValueError) else ""
+        print(f"EVOLVE cycle rejected or failed: {type(exc).__name__}{details}", file=sys.stderr)
         return 2
 
 

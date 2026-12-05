@@ -4,9 +4,12 @@ This module recommends candidates for research review; it never routes orders.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import sqlite3
 import uuid
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -106,8 +109,10 @@ class StrategyEvidenceRegistry:
         finally:
             conn.close()
 
-    def record(self, strategy_key: str, regime: str, observations: int, net_return_pct: float,
-               max_drawdown_pct: float, sharpe_ratio: float | None, source: str) -> StrategyRegimeEvidence:
+    @staticmethod
+    def _observation(strategy_key: str, regime: str, observations: int, net_return_pct: float,
+                     max_drawdown_pct: float, sharpe_ratio: float | None, source: str,
+                     observation_id: str) -> StrategyRegimeEvidence:
         if any(type(v) is not str or not v.strip() or len(v) > 1000
                for v in (strategy_key, regime, source)):
             raise ValueError("strategy_key, regime and source are required.")
@@ -120,12 +125,58 @@ class StrategyEvidenceRegistry:
             raise ValueError("Performance values must be finite numbers.")
         if max_drawdown_pct < 0:
             raise ValueError("max_drawdown_pct cannot be negative.")
-        item = StrategyRegimeEvidence(str(uuid.uuid4()), strategy_key.strip(), regime.strip().upper(),
+        return StrategyRegimeEvidence(observation_id, strategy_key.strip(), regime.strip().upper(),
             observations, float(net_return_pct), float(max_drawdown_pct),
             None if sharpe_ratio is None else float(sharpe_ratio), source.strip(), datetime.now(timezone.utc).isoformat())
+
+    @staticmethod
+    def _insert(db, item: StrategyRegimeEvidence) -> None:
+        db.execute("INSERT INTO strategy_regime_evidence VALUES(?,?,?,?,?,?,?,?,?)", tuple(asdict(item).values()))
+
+    def record(self, strategy_key: str, regime: str, observations: int, net_return_pct: float,
+               max_drawdown_pct: float, sharpe_ratio: float | None, source: str) -> StrategyRegimeEvidence:
+        item = self._observation(strategy_key, regime, observations, net_return_pct, max_drawdown_pct,
+                                 sharpe_ratio, source, str(uuid.uuid4()))
         with self._connect() as db:
-            db.execute("INSERT INTO strategy_regime_evidence VALUES(?,?,?,?,?,?,?,?,?)", tuple(asdict(item).values()))
+            self._insert(db, item)
         return item
+
+    def record_cycle(self, regime: str, candles: Sequence[Mapping], leaderboard: Sequence[Mapping]) -> int:
+        """Count each strategy on the same candle series once, even after restart."""
+        fields = ("open", "high", "low", "close", "volume")
+        # Timestamp relabeling alone must not turn repeated prices into new evidence.
+        series = []
+        for bar in candles:
+            instrument = str(bar.get("symbol", "")).strip().upper()
+            interval = str(bar.get("interval", "")).strip().lower()
+            prices_and_volume = [float(bar[key]) if key in bar else None for key in fields]
+            series.append([instrument, interval, *prices_and_volume])
+        digest = hashlib.sha256(json.dumps(series, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+        source = f"evolve-cohort:{digest}"
+        items = []
+        for row in leaderboard:
+            count = int(row.get("total_trades", 0) or 0)
+            key = str(row.get("strategy", "")).strip()
+            if key and count >= 1:
+                identity = f"{source}:{key}"
+                items.append(self._observation(
+                    key, regime, count, float(row.get("return_pct", 0.0)),
+                    float(row.get("max_drawdown_pct", 0.0)), row.get("sharpe_ratio"), source, identity,
+                ))
+        added = 0
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for item in items:
+                prior = db.execute("""SELECT observation_id, strategy_key, regime, observations,
+                                    net_return_pct, max_drawdown_pct, sharpe_ratio, source
+                                    FROM strategy_regime_evidence WHERE observation_id=?""",
+                                   (item.observation_id,)).fetchone()
+                if prior is None:
+                    self._insert(db, item)
+                    added += item.observations
+                elif prior != tuple(asdict(item).values())[:-1]:
+                    raise ValueError("Recorded strategy cohort contains different evidence")
+        return added
 
     def recommend(self, regime: str, min_observations: int = 30,
                   max_drawdown_limit_pct: float = 10.0) -> StrategyRecommendation:
@@ -135,12 +186,14 @@ class StrategyEvidenceRegistry:
             raise ValueError("min_observations must be an integer of at least 30.")
         if isinstance(max_drawdown_limit_pct, bool) or not isinstance(max_drawdown_limit_pct, (int, float)) or not math.isfinite(max_drawdown_limit_pct) or max_drawdown_limit_pct < 0:
             raise ValueError("max_drawdown_limit_pct must be a finite non-negative number.")
+        # Older automatic rows have no cohort identity and may contain repeated evidence.
         with self._connect() as db:
             rows = db.execute("""SELECT strategy_key, SUM(observations),
                 SUM(net_return_pct * observations) / SUM(observations),
                 MAX(max_drawdown_pct),
                 SUM(COALESCE(sharpe_ratio, 0) * observations) / SUM(observations)
-                FROM strategy_regime_evidence WHERE regime=? GROUP BY strategy_key""",
+                FROM strategy_regime_evidence
+                WHERE regime=? AND source NOT GLOB 'evolve-cycle:*' GROUP BY strategy_key""",
                 (regime.strip().upper(),)).fetchall()
         eligible = []
         for key, count, avg_return, worst_dd, avg_sharpe in rows:

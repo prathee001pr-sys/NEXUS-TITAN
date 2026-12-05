@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from nexus_titan.self_improvement import LearningStore, TitanEvolveEngine
+from nexus_titan.self_improvement import EvolutionAgentCoordinator, LearningStore, TitanEvolveEngine
 from nexus_titan.self_improvement import frozen_holdout as holdout
 from nexus_titan.self_improvement import parameter_evolution as evo
 from nexus_titan.self_improvement.research_campaign import campaign_data_sha256
@@ -99,3 +99,83 @@ def test_plan_tamper_and_agent_integration(tmp_path, monkeypatch):
         db.execute("UPDATE learnings SET source='bad' WHERE topic=?", (holdout.PLAN,))
     with pytest.raises(ValueError, match="integrity"):
         holdout.evaluate_frozen_holdout(engine.store, rows(5), plan_id=plan["plan_id"], plan_sha256=plan["plan_sha256"])
+
+
+def test_mixed_holdout_payload_has_no_specialist_side_effects(tmp_path, monkeypatch):
+    calls = fixture_eval(monkeypatch)
+    engine = TitanEvolveEngine(LearningStore(tmp_path / "evolve.sqlite"))
+    later = rows(5)
+    plan = freeze(engine.store, later)
+    before = engine.get_status()
+    evaluation_count = len(calls)
+
+    outcomes = EvolutionAgentCoordinator(engine, llm_enabled=False).run_cycle({
+        "candles": later,
+        "frozen_holdout": {key: plan[key] for key in ("plan_id", "plan_sha256")},
+        "performance_metrics": {"total_trades": 2, "max_drawdown_pct": 9},
+        "learning_record": {"topic": "holdout", "content": "unreviewed holdout notes",
+                            "source": "synthetic", "evidence": "test fixture"},
+        "skill_idea": {"name": "Holdout skill", "instructions": "Review a synthetic sample."},
+        "promote_skill": {"proposal_id": "fixture"},
+    })
+    by_id = {outcome.agent_id: outcome.status for outcome in outcomes}
+    assert by_id["EXPERIMENTATION"] == "PROMOTION_BLOCKED"
+    assert by_id["LEARNING_MEMORY"] == by_id["SELF_ANALYSIS"] == by_id["SKILL_DEVELOPMENT"] == "IDLE"
+    assert by_id["VALIDATION_PROMOTION"] == "BLOCKED"
+    assert engine.get_status() == before
+    assert len(calls) == evaluation_count
+
+
+def test_coordinator_freezes_evaluates_and_replays_after_restart(tmp_path, monkeypatch):
+    calls = fixture_eval(monkeypatch)
+    path = tmp_path / "evolve.sqlite"
+    discovery, later = rows(1), rows(5)
+    freeze_payload = {"candles": discovery, "freeze_holdout": {
+        "campaign_settings": config(discovery),
+        "holdout_data_sha256": campaign_data_sha256(later),
+    }}
+
+    def experiment(payload):
+        engine = TitanEvolveEngine(LearningStore(path))
+        outcomes = EvolutionAgentCoordinator(engine, llm_enabled=False).run_cycle(payload)
+        assert len(outcomes) == 12
+        assert engine.get_status()["active_skills"] == engine.get_status()["proposals"] == 0
+        outcome = next(row for row in outcomes if row.agent_id == "EXPERIMENTATION")
+        assert outcome.status == "RESEARCH_ONLY"
+        assert outcome.artifacts["strategy_promotion_authorized"] is False
+        return outcome.artifacts
+
+    assert experiment(freeze_payload)["status"] == "DISCOVERY_INCOMPLETE"
+    plan = experiment(freeze_payload)
+    assert plan["status"] == "FROZEN"
+    assert all(stamp.startswith("2025-01-01") for _, stamp in calls)
+    holdout_payload = {"candles": later, "frozen_holdout": {
+        key: plan[key] for key in ("plan_id", "plan_sha256")
+    }}
+    result = experiment(holdout_payload)
+    assert result["ablations"] and result["paper_order_authorized"] is False
+    evaluations = len(calls)
+    replay = experiment(holdout_payload)
+    assert replay["result_sha256"] == result["result_sha256"]
+    assert replay["added"] is False and len(calls) == evaluations
+
+
+def test_frozen_holdout_runs_real_backtest_on_later_synthetic_candles(tmp_path, monkeypatch):
+    store = LearningStore(tmp_path / "evolve.sqlite")
+    later = rows(5)
+    with monkeypatch.context() as discovery_fixture:
+        fixture_eval(discovery_fixture)
+        plan = freeze(store, later)
+    assert plan["status"] == "FROZEN"
+
+    result = holdout.evaluate_frozen_holdout(
+        store, later, plan_id=plan["plan_id"], plan_sha256=plan["plan_sha256"],
+    )
+    for evidence in (result["baseline"], result["candidate"]):
+        assert evidence["instrument_type"] == "OPTIONS"
+        assert evidence["cost_model"] == "INDIAN_STATUTORY"
+        assert len(evidence["fold_returns_pct"]) == 3
+    assert result["disposition"] == "REJECTED_OR_INSUFFICIENT"
+    assert not result["candidate_reselected"]
+    assert not result["independent_test_verified"]
+    assert not result["live_trading_authorized"]
