@@ -18,6 +18,10 @@ def valid_report(name, expected):
         obj["synthetic_historical_backtests"]=[{"market_realism_verified":False,"strategies":8}]*2
     elif name=="fo_lifecycle_acceptance":
         obj["receipt_sha256"]="a"*64
+    elif name == "evolve_specialists":
+        from scripts.run_evolve_specialist_acceptance import EXPECTED
+        obj["specialists"] = [{"agent_id": name, "status": statuses[0]}
+                              for name, statuses in EXPECTED.items()]
     elif name=="python_profile":
         obj["profile"]=[{"live_trading_authorized":False,"rust_rewrite_authorized":False,
                          "real_market_latency_verified":False}]*4
@@ -69,7 +73,7 @@ def test_nonzero_exit_cannot_pass(monkeypatch,tmp_path):
 def test_success_still_denies_external_authority(monkeypatch,full):
     monkeypatch.setattr(runner,"_run",lambda name,*a:{"check":name,"status":"PASSED"})
     r=runner.run_readiness(full=full)
-    assert r["checks_executed"]==(6 if full else 5)
+    assert r["checks_executed"] == 6 + int(full)
     assert r["status"]=="LOCAL_SMOKE_PASSED" and r["full_regression_passed_locally"] is full
     assert all(r[k] is False for k in ("live_trading_authorized","production_ready",
           "licensed_market_data_verified","external_github_ci_verified","owner_only_pwa_verified"))
@@ -90,3 +94,16 @@ def test_first_failure_stops_later_checks(monkeypatch):
 def test_full_flag_exact_boolean():
     with pytest.raises(ValueError):
         runner.run_readiness(full=1)
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "promotion"])
+def test_specialist_receipt_must_preserve_roles_and_review_gate(fault):
+    check = next(check for check in runner.CHECKS if check[0] == "evolve_specialists")
+    data = valid_report(check[0], check[2])
+    rows = data["specialists"]
+    if fault == "duplicate":
+        rows[-1]["agent_id"] = rows[0]["agent_id"]
+    else:
+        rows[-1]["status"] = "PROMOTED"
+    with pytest.raises(ValueError):
+        runner._validate_report(check[0], json.dumps(data).encode(), check[2])

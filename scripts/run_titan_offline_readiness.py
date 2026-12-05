@@ -37,6 +37,14 @@ CHECKS = (
       "global_risk_veto_verified": False, "global_capital_authority_verified": False,
       "paper_order_authorized": False, "production_ready": False,
       "live_trading_authorized": False, "broker_orders_transmitted": 0}, 200),
+    ("evolve_specialists", ("scripts/run_evolve_specialist_acceptance.py",),
+     {"schema": "titan.evolve.specialist-offline-acceptance.v1",
+      "status": "FIXED_SYNTHETIC_CYCLE_PASSED", "expected_specialists": 12,
+      "observed_specialists": 12, "audit_rows": 12, "llm_enabled": False,
+      "real_market_data_verified": False, "all_deployed_agents_verified": False,
+      "owner_approval_authenticated": False, "strategy_promotion_authorized": False,
+      "generated_code_executed": False, "live_trading_authorized": False,
+      "broker_orders_transmitted": 0}, 60),
     ("python_profile", ("scripts/run_stage221_performance_profile.py", "--warmups", "1",
                         "--iterations", "1", "--samples", "3"),
      {"schema": "titan.stage221.synthetic_python_bench.v1",
@@ -89,6 +97,20 @@ def _validate_report(name, raw, expected):
         digest = report.get("receipt_sha256")
         if type(digest) is not str or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             raise ValueError("missing synthetic lifecycle test receipt")
+    elif name == "evolve_specialists":
+        from nexus_titan.self_improvement.agents import DEFAULT_SPECIALIST_AGENTS
+
+        rows = report.get("specialists")
+        expected_roles = {agent.agent_id for agent in DEFAULT_SPECIALIST_AGENTS}
+        if (type(rows) is not list or len(rows) != len(expected_roles)
+                or any(type(row) is not dict or type(row.get("agent_id")) is not str
+                       or type(row.get("status")) is not str for row in rows)):
+            raise ValueError("invalid specialist acceptance rows")
+        roles = {row["agent_id"]: row["status"] for row in rows}
+        if (roles.keys() != expected_roles or roles["VALIDATION_PROMOTION"] != "BLOCKED"
+                or roles["QUALITY_ASSURANCE"] != "INCOMPLETE_OR_FAILED"
+                or any(status in ("ERROR", "PROMOTED") for status in roles.values())):
+            raise ValueError("unsafe or incomplete specialist acceptance")
     elif name == "python_profile":
         rows = report.get("profile")
         if (type(rows) is not list or len(rows) != 4
