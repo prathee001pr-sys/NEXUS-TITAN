@@ -63,8 +63,8 @@ def main() -> int:
         if any(v is not None for v in (args.csv, args.capital, args.strategy, args.fo_research_plan, args.json_out)):
             parser.error("--decision-source-id accepts only a local database")
         try:
-            db = Path(args.db).resolve(strict=True)
-            coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(LearningStore(db)), llm_enabled=False)
+            store = LearningStore(args.db, read_only=True)
+            coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
             report = coordinator.run_improvement_review({"operation": "decision_lineage",
                                                         "source_id": args.decision_source_id})
             print(json.dumps(report, sort_keys=True, allow_nan=False))

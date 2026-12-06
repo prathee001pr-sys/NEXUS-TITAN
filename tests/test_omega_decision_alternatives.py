@@ -94,3 +94,32 @@ def test_concurrent_review_deduplicates_and_changed_future_retains_one_review(tm
     bad = EvolutionAgentContext(TitanEvolveEngine(store), {"decision_alternatives":settings, "candles":bars,
                                                             "promote_skill":{"proposal_id":"x"}})
     assert ExperimentationAgent().run(bad).status == "PROMOTION_BLOCKED"
+
+
+@pytest.mark.parametrize("initial", [None, b"", b"invalid sqlite data"])
+def test_archive_lookup_preserves_missing_empty_and_invalid_inputs(tmp_path, initial):
+    db = tmp_path / "archive.sqlite"
+    if initial is not None:
+        db.write_bytes(initial)
+    command = [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/run_evolve_agents.py"),
+               "--db", str(db), "--decision-source-id", "fo-decision-source:" + "0" * 64]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.strip() == "Archived decision review unavailable or inconsistent."
+    assert (db.read_bytes() if db.exists() else None) == initial
+
+
+def test_archived_review_sees_committed_wal_and_denies_writes(tmp_path):
+    db = tmp_path / "research #1?.sqlite"
+    writer = LearningStore(db)
+    bars, settings = inputs()
+    with writer._connect() as active:
+        active.execute("BEGIN")
+        active.execute("SELECT COUNT(*) FROM learnings").fetchone()
+        receipt = review_decision_alternatives(writer, bars, **settings)
+        archive = LearningStore(db, read_only=True)
+        lineage = decision_source_lineage(archive, receipt["source_id"])
+        assert lineage["record_id"] == receipt["record_id"]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            TitanEvolveEngine(archive).learn("test", "test", "fixture", "test", 0.0)

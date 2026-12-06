@@ -87,18 +87,26 @@ class SkillVersion:
 class LearningStore:
     """SQLite persistence for learning artefacts and an append-only audit trail."""
 
-    def __init__(self, db_path: str | Path = "data/titan_learning.db"):
+    def __init__(self, db_path: str | Path = "data/titan_learning.db", *, read_only: bool = False):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize()
+        self._read_only = read_only
+        if read_only:
+            self.db_path = self.db_path.resolve(strict=True)
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._initialize()
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        if self._read_only:
+            conn = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=10)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA journal_mode=WAL")
+            if not self._read_only:
+                conn.execute("PRAGMA journal_mode=WAL")
             yield conn
             conn.commit()
         except Exception:
