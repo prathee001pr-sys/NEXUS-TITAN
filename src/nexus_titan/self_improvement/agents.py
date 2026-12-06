@@ -528,6 +528,8 @@ class ValidationPromotionAgent(SpecialistAgent):
     purpose = "Enforce evidence gates and explicit named human approval for skill promotion."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        if context.get("multi_model_review") is not None:
+            return self.outcome("BLOCKED", "Multi-model research cycles cannot promote skills.")
         draft = context.get("promote_skill")
         if not isinstance(draft, Mapping):
             return self.outcome("BLOCKED", "No promotion request supplied; nothing was promoted.")
