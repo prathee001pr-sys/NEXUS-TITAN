@@ -36,3 +36,21 @@ independent external timestamp are provided outside this tool. Local source
 hashes do not authenticate vendors, exchange metadata, licences, label
 correctness or unseen-data status. No real data is bundled or fetched.
 No weights deployed, orders, promotion or release authorization.
+
+## Cross-batch calibration
+
+Use a complete pinned `session-oos` index for each phase. An index supports
+up to 16 batches and 192 declared sessions. Each phase needs at least two
+sessions for the selected underlying. Supply the later index digest at fit
+and keep its files outside discovery access.
+
+```sh
+python scripts/fo_runner.py cross-batch-calibration fit --root DISCOVERY_ROOT --memory PRIVATE_DB --underlying NIFTY --discovery-sha256 DISCOVERY_SHA --holdout-sha256 HOLDOUT_SHA
+python scripts/fo_runner.py cross-batch-calibration evaluate --root HOLDOUT_ROOT --memory PRIVATE_DB --holdout-sha256 HOLDOUT_SHA --fit-id FIT_ID --fit-sha256 FIT_SHA
+```
+
+Each market has its own fit and result. The evaluator rejects repeated
+normalized futures closes within each market, including re-encoded and
+re-dated copies. Store both phase receipts privately. The holdout digest
+establishes local file identity. Independent custody and timestamps require
+external evidence.

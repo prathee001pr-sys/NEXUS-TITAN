@@ -1,0 +1,123 @@
+"""Exercise real intake and calibration on explicitly fabricated F&O sessions."""
+import csv
+from decimal import Decimal
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+import pytest
+
+from scripts import run_fo_cross_batch_calibration as calibration
+from scripts.inspect_fo_cross_batch_coverage import run as inspect
+from nexus_titan.self_improvement.agents import EvolutionAgentContext, LearningMemoryAgent
+from nexus_titan.self_improvement.engine import LearningStore, TitanEvolveEngine
+
+QA = runpy.run_path(str(Path(__file__).with_name("test_fo_historical_coverage.py")))
+
+
+def index(parent, source, plan, days):
+    parent.mkdir()
+    batches = []
+    expected = []
+    for i, (day, shift, mixed) in enumerate(days):
+        batch = parent / f"batch{i}"
+        pin = QA["_weakness_cohort"](source, plan, batch, day, mixed=mixed)
+        manifest = batch / "coverage.json"
+        definition = json.loads(manifest.read_text())
+        if shift:
+            futures = batch / "session/future/future.csv"
+            with futures.open(newline="") as stream:
+                reader = csv.DictReader(stream)
+                rows = list(reader)
+                fields = reader.fieldnames
+            for row in rows:
+                for field in ("open", "high", "low", "close"):
+                    row[field] = str(Decimal(row[field]) + Decimal(shift))
+            with futures.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            declared = batch / "session/future.json"
+            data = json.loads(declared.read_text())
+            data["declaration"]["expected_sha256"] = QA["sha"](futures)
+            declared.write_text(json.dumps(data))
+            definition["cases"][0]["manifest_sha256"][0] = QA["sha"](declared)
+            pin = QA["save"](batch, definition)
+        expected.extend(definition["expected"])
+        batches.append({"directory": batch.name, "manifest_sha256": pin})
+    return QA["_save_cross_batch"](parent, {"schema": "titan.fo.cross-batch-coverage.v1",
+        "research_profile": "session-oos", "expected": expected, "batches": batches})
+
+
+@pytest.fixture
+def cohorts(tmp_path):
+    source, plan = QA["scenario"].__wrapped__(tmp_path)
+    QA["_full_session"](source, plan)
+    discovery, later = tmp_path / "discovery", tmp_path / "later"
+    discovery_pin = index(discovery, source, plan, (
+        ("2026-11-02", None, False), ("2026-11-03", "0.05", False),
+    ))
+    return source, plan, discovery, later, discovery_pin
+
+
+def test_cross_batch_calibration_freeze_real_portable_fit_and_replay(cohorts):
+    from scripts.build_fo_runner import build
+
+    source, plan, discovery, later, discovery_pin = cohorts
+    later_pin = index(later, source, plan, (
+        ("2026-11-04", "0.10", True), ("2026-11-05", "0.15", True),
+    ))
+    memory = source / "calibration.sqlite"
+    runner = source / "runner.pyz"
+    build(runner)
+    completed = subprocess.run(
+        [sys.executable, "-I", "-S", str(runner), "cross-batch-calibration", "fit",
+         "--root", str(discovery), "--memory", str(memory), "--discovery-sha256", discovery_pin,
+         "--holdout-sha256", later_pin, "--underlying", "NIFTY"],
+        cwd=source, capture_output=True, text=True, check=True, timeout=60,
+    )
+    fit = json.loads(completed.stdout)
+    assert fit["plan"]["fit_sessions"] == 2 and fit["plan"]["fit_calls"] > 0
+    args = dict(holdout_sha256=later_pin, fit_id=fit["fit_id"], fit_sha256=fit["fit_sha256"], memory=memory)
+    result = calibration.run_evaluate(later, **args)
+    assert result["pooled"]["candidate_labels"] == 464
+    assert result["underlying"] == "NIFTY" and result["independent_test_verified"] is False
+    assert result["paper_order_authorized"] is False
+    again = calibration.run_evaluate(later, **args)
+    assert again["result_sha256"] == result["result_sha256"] and not again["added"]
+    context = EvolutionAgentContext(TitanEvolveEngine(LearningStore(memory)),
+                                    payload={"memory_query": calibration.RESULT_TOPIC})
+    outcome = LearningMemoryAgent().run(context)
+    assert outcome.status == "COMPLETED"
+    assert context.shared["memory_references"] == [result["result_id"]]
+    assert LearningStore(memory).get_learning(result["result_id"]).confidence == 0.0
+    with pytest.raises(ValueError, match="pin"):
+        calibration.run_evaluate(later, **(args | {"holdout_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="selected market"):
+        calibration.run_fit(discovery, discovery_sha256=discovery_pin,
+                            holdout_sha256=later_pin, underlying="BANKNIFTY", memory=memory)
+
+
+def test_cross_batch_training_rejects_redated_duplicate_within_index(cohorts):
+    source, plan, _, later, _ = cohorts
+    later_pin = index(later, source, plan, (
+        ("2026-11-04", None, False), ("2026-11-05", None, False),
+    ))
+    assert inspect(later, expected_sha256=later_pin)["inspected_sessions"] == 2
+    with pytest.raises(ValueError, match="price series reused"):
+        inspect(later, expected_sha256=later_pin, include_training_cases=True)
+
+
+def test_cross_batch_training_rejects_redated_discovery_reuse(cohorts):
+    source, plan, discovery, later, discovery_pin = cohorts
+    later_pin = index(later, source, plan, (
+        ("2026-11-04", None, False), ("2026-11-05", "0.15", True),
+    ))
+    memory = source / "learning.sqlite"
+    fit = calibration.run_fit(discovery, discovery_sha256=discovery_pin,
+                              holdout_sha256=later_pin, underlying="NIFTY", memory=memory)
+    with pytest.raises(ValueError, match="discovery source reuse"):
+        calibration.run_evaluate(later, holdout_sha256=later_pin, fit_id=fit["fit_id"],
+                                 fit_sha256=fit["fit_sha256"], memory=memory)

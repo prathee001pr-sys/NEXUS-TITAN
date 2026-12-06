@@ -47,19 +47,27 @@ def _policy(root,expected):
 def verify_sequence(root,*,expected_policy_sha256):
     root=_checked_root(root)
     policy,digest=_policy(root,expected_policy_sha256)
-    prepared,batch_digest=_load_plan(root,policy["batch_manifest_sha256"])
-    if len({day for day,_,_,_ in prepared})!=len(prepared):
+    prepared,batch_digest=_load_plan(root,policy["batch_manifest_sha256"], include_source_classes=True)
+    if len({day for day, _, _, _, _ in prepared}) != len(prepared):
         raise ValueError("Only one case per distinct session date supported")
+    classes = {source_class for _, _, _, _, source_class in prepared}
+    if len(classes) != 1:
+        raise ValueError("Mixed replay source classes require separate cash sequences")
+    source_class = next(iter(classes))
+    if source_class == "OPERATOR_DECLARED_PAPER" and len({market for _, market, _, _, _ in prepared}) != 1:
+        raise ValueError("Operator-declared cash requires one market per sequence")
     initial=policy["initial_cash_paise"]
     cash=peak=initial
     losses=0
     max_dd=0
     cases=[]
     stop=None
-    for day,market,bundle,ev in prepared:
+    for day, market, bundle, ev, _ in prepared:
         result=run_prepared_replay(bundle,expected_evidence_sha256=ev,
                                    research_cash_paise=cash)
         c=_case_report(result,day,market,ev)
+        if result.get("source_class") != source_class or result.get("source_class_authenticated") is not False:
+            raise ValueError("Replayed preparation source class mismatch")
         q=result["quote_replay"]
         derivation=result.get("derived_research_cash")
         if (type(derivation) is not dict or derivation.get("derived_starting_cash_paise")!=cash
@@ -111,6 +119,7 @@ def verify_sequence(root,*,expected_policy_sha256):
         "schema":"titan.fo.flat-cash-sequence-report.v1",
         "status":"STOPPED_RESEARCH_LIMIT" if stop else "FLAT_RESEARCH_SEQUENCE_COMPLETE",
         "stop_reason":stop,"policy_sha256":digest,"batch_manifest_sha256":batch_digest,
+        "source_class": source_class, "source_class_authenticated": False,
         "planned_cases":len(prepared),"completed_cases":len(cases),
         "unprocessed_cases":len(prepared)-len(cases),"cases":cases,
         "initial_cash_paise":initial,"ending_cash_paise":cash,

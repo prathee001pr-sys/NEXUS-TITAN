@@ -130,6 +130,9 @@ def test_closed_trade_scorecard_actual_replayed_positions(tmp_path):
     assert score["by_option_type"]["PE"]["losses"] == 1
     assert score["by_option_type"]["CE"]["closed_trade_profit_factor"] is None
     assert score["by_option_type"]["PE"]["closed_trade_profit_factor"] == "0.0000"
+    assert score["by_underlying"]["NIFTY"]["wins"] == 1
+    assert score["by_underlying"]["BANKNIFTY"]["losses"] == 1
+    assert result["risk"]["journal_realized_risk"]["consecutive_closed_losses"] == 1
     assert score["maximum_marked_equity_drawdown_pct"] is None
     assert score["actual_market_performance_verified"] is False
     assert env["book"].snapshot_local_synthetic_portfolio() == snap

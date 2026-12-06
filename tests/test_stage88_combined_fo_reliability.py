@@ -26,7 +26,7 @@ helper = runpy.run_path(str(ROOT/'tests/helpers/fo_synthetic_fixture.py'))
 environment, opening, issue, reopen = (helper[k] for k in ('environment','opening','issue','reopen'))
 
 
-def assessment(env, market, *, age=0, conflict=False):
+def assessment(env, market, *, age=0, conflict=False, entry_price=5.50, lot_size=None):
     c = env['chains'][market]
     snapshot = env['book'].snapshot_local_synthetic_portfolio()
     proposals = tuple(SignalProposal(
@@ -38,8 +38,9 @@ def assessment(env, market, *, age=0, conflict=False):
         ('synthetic-options', c['72'].research_output_sha256),
     )))
     request = RiskRequest(
-        capital=snapshot.initial_cents/100, entry_price=5.50,stop_price=5.0,
-        symbol=c['75'].option_symbol,side='BUY',lot_size=c['contract'].lot_size,
+        capital=snapshot.initial_cents/100, entry_price=entry_price,stop_price=5.0,
+        symbol=c['75'].option_symbol,side='BUY',
+        lot_size=c['contract'].lot_size if lot_size is None else lot_size,
         current_exposure=(snapshot.initial_cents-snapshot.cash_cents+snapshot.reserved_cents)/100,
         current_open_positions=sum(o.filled_quantity>0 or o.open_hold_cents>0 for o in snapshot.orders),
     )
@@ -125,6 +126,32 @@ def test_short_history_does_not_manufacture_a_regime_or_signal(tmp_path):
     with pytest.raises(Stage55SyntheticBookBlocked,match='assessment denied'):
         SyntheticFOExecutionGateway(env['book']).apply_assessed_open(
             op,assessment=assessed,risk_permit=issue(env,op))
+
+
+@pytest.mark.parametrize('market', ['NIFTY', 'BANKNIFTY'])
+@pytest.mark.parametrize('terms', [{'entry_price': 5.45}, {'lot_size': 1}])
+def test_assessed_open_rejects_different_risk_terms(tmp_path, market, terms):
+    env = warm_env(tmp_path)
+    assessed = assessment(env, market, **terms)
+    assert assessed.pipeline.status == PipelineStatus.SHADOW_CANDIDATE
+    op = opening(env, underlying=market)
+    gateway = SyntheticFOExecutionGateway(env['book'])
+    with pytest.raises(Stage55SyntheticBookBlocked, match='price or lot'):
+        gateway.apply_assessed_open(op, assessment=assessed, risk_permit=issue(env, op))
+    assert gateway.snapshot().journal_revision == 0
+
+
+def test_warm_regime_abstains_when_fresh_options_have_stale_completed_futures(tmp_path):
+    env = environment(tmp_path, history_bars=35, option_start_minute=36)
+    assessed = assessment(env, 'NIFTY')
+    assert assessed.completed_futures_bars == 35 and assessed.regime.trend == 'RANGING'
+    assert assessed.state.quality.valid
+    assert assessed.pipeline.status == PipelineStatus.NO_TRADE
+    op = opening(env)
+    gateway = SyntheticFOExecutionGateway(env['book'])
+    with pytest.raises(Stage55SyntheticBookBlocked, match='assessment denied'):
+        gateway.apply_assessed_open(op, assessment=assessed, risk_permit=issue(env, op))
+    assert gateway.snapshot().reserved_cents == 0
 
 
 @pytest.mark.parametrize('corruption',['checksum','duplicate-timestamp','options-checksum'])

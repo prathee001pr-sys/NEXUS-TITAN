@@ -20,7 +20,7 @@ sys.path.insert(0,str(ROOT))
 sys.path.insert(0,str(ROOT/"src"))
 
 from nexus_titan.data.fo_manifest import read_manifest, require_fields, iso_date, aware_time
-from scripts.verify_prepared_fo_replay import run_prepared_replay
+from scripts.verify_prepared_fo_replay import preparation_source_class, run_prepared_replay
 
 MAX_CASES=12
 SHA=re.compile(r"[0-9a-f]{64}")
@@ -45,7 +45,7 @@ def _int(value,*,nonnegative=False):
     return value
 
 
-def _load_plan(root,expected_manifest_sha256):
+def _load_plan(root,expected_manifest_sha256, *, include_source_classes=False):
     if not _digest(expected_manifest_sha256):
         raise ValueError("Explicit batch manifest digest required")
     path=root/"batch.json"
@@ -91,7 +91,8 @@ def _load_plan(root,expected_manifest_sha256):
         if (type(audit) is not dict or audit.get("session_date")!=day.isoformat()
                 or audit.get("underlying")!=underlying):
             raise ValueError("Declared case identity mismatch")
-        prepared.append((day,underlying,bundle,ev))
+        entry = (day, underlying, bundle, ev)
+        prepared.append((*entry, preparation_source_class(evidence)) if include_source_classes else entry)
     return prepared,digest
 
 

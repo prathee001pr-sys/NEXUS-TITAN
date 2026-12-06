@@ -13,7 +13,7 @@ from scripts import verify_fo_replay_batch as runner
 inputs=runpy.run_path(str(Path(__file__).parent/"test_fo_prepare_intake.py"))["inputs"]
 
 
-def case(root,name,market,day,*,depth=500):
+def case(root,name,market,day,*,depth=500,source_class=None):
     a=inputs()
     a["underlying"]=market
     a["session_date"]=date.fromisoformat(day)
@@ -22,6 +22,8 @@ def case(root,name,market,day,*,depth=500):
     for k in ("entry_at","exit_at"):
         a["plan"][k]=a["plan"][k].replace("2026-11-02",day)
     a["options"]=a["options"].replace(b",100,200\n",f",{depth},{depth}\n".encode())
+    if source_class is not None:
+        a["plan"]["source_class"] = source_class
     ev=write_prepared_bundle(root/name,prepare_fo_intake(**a))
     return dict(folder=name,evidence_sha256=ev,session_date=day,underlying=market)
 

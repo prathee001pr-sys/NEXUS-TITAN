@@ -15,7 +15,7 @@ import pytest
 
 from nexus_titan.operations.fo_risk_boundary import SyntheticFOOperation, SyntheticFORiskBlocked
 from nexus_titan.operations.isolated_atomic_execution_book import Stage55SyntheticBookBlocked, _hash_event
-from nexus_titan.operations.stage76_fo_portfolio_risk_fence import inspect_stage76_fo_portfolio_risk
+from nexus_titan.operations.stage76_fo_portfolio_risk_fence import Stage76FOResearchPolicy, inspect_stage76_fo_portfolio_risk
 from nexus_titan.operations.stage83_fo_capital_reconciliation import inspect_stage83_fo_account_reconciliation
 from nexus_titan.operations.synthetic_fo_execution import SyntheticFOExecutionGateway
 from nexus_titan.operations.synthetic_option_positions import (
@@ -84,6 +84,38 @@ def check_conservation(s):
         assert p.open_quantity == p.filled_quantity-p.closed_quantity >= 0
         assert p.paid_notional_cents == p.remaining_premium_cents+sum(c.entry_premium_allocated_cents for c in p.closing_events)
         assert p.entry_fees_cents == p.remaining_entry_fees_cents+sum(c.entry_fees_allocated_cents for c in p.closing_events)
+
+
+@pytest.mark.parametrize(("limits", "message"), [
+    ({"max_drawdown_bps": 1}, "realized drawdown"),
+    ({"max_consecutive_losses": 1}, "closed loss streak"),
+])
+@pytest.mark.parametrize("action", ["OPEN", "FILL"])
+def test_journal_realized_risk_is_authoritative_after_restart(tmp_path, limits, message, action):
+    env = setup(tmp_path, policy=Stage76FOResearchPolicy(**limits))
+    next_order = opening(env, "bank-next", "BANKNIFTY")
+    if action == "FILL":
+        gateway(env).apply(next_order, risk_permit=issue(env, next_order))
+    held = enter(env)
+    close(env, request(env, held, bid=200))
+    env["book"] = reopen(env)
+    before = gateway(env).snapshot()
+    risk = before.realized_risk
+    assert 0 < risk.current_drawdown_bps < env["boundary"].policy.max_daily_loss_bps
+    assert risk.consecutive_closed_losses == 1
+    operation = next_order if action == "OPEN" else SyntheticFOOperation(
+        "FILL", "bank-next-fill", next_order.order_id, quantity=next_order.quantity,
+        price_cents=next_order.price_cents,
+    )
+    permit = issue(env, operation, drawdown_bps=0, consecutive_losses=0)
+    with pytest.raises(Stage55SyntheticBookBlocked, match=message):
+        gateway(env).apply(operation, risk_permit=permit)
+    assert gateway(env).snapshot() == before
+    if action == "FILL":
+        gateway(env).apply(SyntheticFOOperation("CANCEL", "bank-next-cancel", next_order.order_id))
+        after = gateway(env).snapshot()
+        assert after.reserved_cents == 0
+        check_conservation(after)
 
 
 def resign(env,value,domain):

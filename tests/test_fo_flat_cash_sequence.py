@@ -134,14 +134,14 @@ def test_no_fill_has_zero_fill_rate_and_undefined_closed_metrics(tmp_path):
     assert result["by_underlying"]["BANKNIFTY"]["entry_fill_pct"] is None
 
 
-def _forward_reconciliation_fixture(tmp_path):
+def _forward_reconciliation_fixture(tmp_path, *, replay_class=None, claim_class="FABRICATED_QA", include_pin=False):
     from scripts import inspect_fo_forward_progress as progress
     forward = tmp_path/"forward"
     forward.mkdir()
     replay = tmp_path/"replay"
     replay.mkdir()
-    rows = [case(replay,"a","NIFTY","2026-11-02"),
-            case(replay,"b","NIFTY","2026-11-03")]
+    rows = [case(replay,"a","NIFTY","2026-11-02",source_class=replay_class),
+            case(replay,"b","NIFTY","2026-11-03",source_class=replay_class)]
     pin = policy(replay, rows)
     result = seq.verify_sequence(replay, expected_policy_sha256=pin)
     def write(path, obj):
@@ -164,10 +164,12 @@ def _forward_reconciliation_fixture(tmp_path):
         fees = c["estimated_fees_paise"]
         claim = {"schema":progress.DAY,"plan_sha256":plan_pin,"session_date":day,
                  "underlying":"NIFTY","observed_at":day+"T16:00:00+05:30",
-                 "source_class":"FABRICATED_QA","source_document_sha256":hashlib.sha256(source).hexdigest(),
+                 "source_class":claim_class,"source_document_sha256":hashlib.sha256(source).hexdigest(),
                  "outcome":"TRADED","no_trade_reason":None,"opening_cash_paise":c["starting_cash_paise"],
                  "closing_cash_paise":c["ending_cash_paise"],"gross_pnl_paise":c["closed_trade_net_pnl_paise"]+fees,
                  "fees_paise":fees,"closed_trades":1,"risk_breaches":0,"unresolved_orders":0,"unvalued_positions":0}
+        if include_pin:
+            claim["replay_evidence_sha256"] = c["evidence_sha256"]
         records.append({"session_date":day,"record_sha256":write(folder/"claim.json",claim)})
     ip = write(forward/"forward-index.json",{"schema":progress.INDEX,"plan_sha256":plan_pin,"records":records})
     return dict(root=forward,replay_root=replay,plan_sha256=plan_pin,index_sha256=ip,
@@ -184,6 +186,47 @@ def test_forward_reconciliation_fresh_replay(tmp_path):
     assert report["forward_paper_performance_verified"] is False
     assert report["paper_order_authorized"] is False
     assert report == run(**args)
+
+
+@pytest.mark.parametrize("source_class", ["FABRICATED_QA", None])
+def test_operator_claim_requires_operator_declared_replay(tmp_path, source_class):
+    from scripts.reconcile_fo_forward_replay import run
+
+    args = _forward_reconciliation_fixture(tmp_path, replay_class=source_class,
+                                          claim_class="OPERATOR_DECLARED_PAPER", include_pin=True)
+    with pytest.raises(ValueError, match="source classes disagree"):
+        run(**args)
+
+
+@pytest.mark.parametrize("include_pin", [False, True])
+def test_operator_claim_must_pin_each_selected_replay(tmp_path, include_pin):
+    from scripts.reconcile_fo_forward_replay import run
+
+    args = _forward_reconciliation_fixture(tmp_path, replay_class="OPERATOR_DECLARED_PAPER",
+                                          claim_class="OPERATOR_DECLARED_PAPER", include_pin=include_pin)
+    if not include_pin:
+        with pytest.raises(ValueError, match="pin the matching replay"):
+            run(**args)
+        return
+    report = run(**args)
+    assert report["replay_source_class"] == report["source_class"] == "OPERATOR_DECLARED_PAPER"
+    assert report["source_class_authenticated"] is False
+    assert report["forward_paper_performance_verified"] is False
+
+
+@pytest.mark.parametrize("second_market,second_class", [
+    ("NIFTY", "FABRICATED_QA"),
+    ("BANKNIFTY", "OPERATOR_DECLARED_PAPER"),
+])
+def test_cash_sequence_rejects_scope_mixing_before_replay(tmp_path, monkeypatch, second_market, second_class):
+    rows = [
+        case(tmp_path,"a","NIFTY","2026-11-02",source_class="OPERATOR_DECLARED_PAPER"),
+        case(tmp_path,"b",second_market,"2026-11-03",source_class=second_class),
+    ]
+    pin = policy(tmp_path, rows)
+    monkeypatch.setattr(seq, "run_prepared_replay", lambda *a, **k: pytest.fail("unexpected replay"))
+    with pytest.raises(ValueError, match="Mixed replay|one market"):
+        seq.verify_sequence(tmp_path, expected_policy_sha256=pin)
 
 
 @pytest.mark.parametrize("fault",["fee","trade_count","risk","tamper"])
