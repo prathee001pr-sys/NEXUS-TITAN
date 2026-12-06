@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 from .adaptive import MarketRegimeDetector, StrategyEvidenceRegistry
 from .code_proposals import CodeChangeProposalManager
+from .decision_alternatives import decision_source_lineage, review_decision_alternatives
 from .engine import TitanEvolveEngine
 from .experimentation import StrategyExperimentRunner
 from .frozen_holdout import evaluate_frozen_holdout, freeze_holdout_candidate
@@ -31,6 +32,8 @@ from .agent_creation import AgentCreationEngine
 
 
 _FO_RESEARCH_OPERATIONS = {
+    "decision_alternatives": (review_decision_alternatives, "Historical decision alternatives checkpointed.",
+                              "Retrospective cost-adjusted scenarios require human review."),
     "research_campaign": (run_research_campaign, "Bounded strategy research campaign checkpointed.",
                           "Results are selection evidence, not independent validation."),
     "parameter_evolution": (run_parameter_evolution, "Bounded parameter evolution checkpointed.",
@@ -159,8 +162,11 @@ class LearningMemoryAgent(SpecialistAgent):
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
         lineage_id = context.get("memory_lineage_id")
-        lineage = (context.engine.store.market_analyst_lineage(lineage_id)
-                   if lineage_id is not None else None)
+        lineage = None
+        if isinstance(lineage_id, str) and lineage_id.startswith("fo-decision-source:"):
+            lineage = decision_source_lineage(context.engine.store, lineage_id)
+        elif lineage_id is not None:
+            lineage = context.engine.store.market_analyst_lineage(lineage_id)
         item = context.get("learning_record")
         saved_id = None
         if item:
@@ -639,6 +645,10 @@ class EvolutionAgentCoordinator:
             window = request.get("window", 30)
             result = (self.health_report(window=window) if operation == "health"
                       else self.checkpoint_improvement_review(window=window))
+        elif operation == "decision_lineage":
+            if set(request) != {"operation", "source_id"}:
+                raise ValueError("Decision lineage requires one archived source ID")
+            result = decision_source_lineage(self.engine.store, request["source_id"])
         elif operation == "evaluate":
             if set(request) != {"operation", "learning_id"}:
                 raise ValueError("Evaluation requires one archived review ID")
