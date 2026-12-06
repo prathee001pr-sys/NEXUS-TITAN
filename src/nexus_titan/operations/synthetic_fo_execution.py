@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from nexus_titan.intelligence.pipeline import PipelineStatus
+from nexus_titan.intelligence.consensus import ConsensusResult, Decision
+from nexus_titan.intelligence.market_state import has_usable_market_quality
+from nexus_titan.intelligence.pipeline import PipelineResult, PipelineStatus
 
 from nexus_titan.operations.fo_risk_boundary import SyntheticFOOperation, SyntheticFORiskPermit
 from nexus_titan.operations.isolated_atomic_execution_book import (
@@ -102,9 +104,22 @@ class SyntheticFOExecutionGateway:
         """
         if (not isinstance(operation,SyntheticFOOperation) or operation.kind != 'OPEN'
                 or not isinstance(assessment,SyntheticFOAssessment)
-                or not assessment.state.quality.valid
+                or not has_usable_market_quality(assessment.state)
+                or assessment.state.exchange != "NSE"
+                or assessment.state.context.get("completed_futures_fresh") is not True
                 or assessment.state.symbol != operation.symbol
-                or assessment.pipeline.status != PipelineStatus.SHADOW_CANDIDATE
+                or type(assessment.pipeline) is not PipelineResult
+                or assessment.pipeline.status is not PipelineStatus.SHADOW_CANDIDATE
+                or type(assessment.pipeline.consensus) is not ConsensusResult
+                or assessment.pipeline.consensus.decision is not Decision.TRADE_CANDIDATE
+                or type(assessment.pipeline.consensus.opposing_roles) is not tuple
+                or assessment.pipeline.consensus.opposing_roles
+                or type(assessment.pipeline.consensus.supporting_roles) is not tuple
+                or not 2 <= len(assessment.pipeline.consensus.supporting_roles) <= 256
+                or any(type(role) is not str or not role.strip()
+                       for role in assessment.pipeline.consensus.supporting_roles)
+                or len({role.strip().casefold() for role in assessment.pipeline.consensus.supporting_roles})
+                   != len(assessment.pipeline.consensus.supporting_roles)
                 or assessment.pipeline.consensus.action != 'BUY'
                 or assessment.pipeline.risk_approved is not True
                 or type(assessment.pipeline.risk_quantity) is not int

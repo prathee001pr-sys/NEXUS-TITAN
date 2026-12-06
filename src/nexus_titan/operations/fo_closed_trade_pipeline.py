@@ -84,6 +84,8 @@ class FOClosedTradePipeline:
         contract = self.boundary.position_contract(symbol)  # CE/PE only; futures fail closed.
         if type(quantity) is not int or not 0 < quantity <= 10000:
             raise PaperOperationBlocked("Positive bounded whole-unit fill quantity required")
+        if quantity % contract["lot_size"]:
+            raise PaperOperationBlocked("Paper execution quantity must be a multiple of the pinned contract lot")
         price = self.execution.price(side, bid_cents, ask_cents, contract['tick_cents'])
         costs = calculate_indian_trade_costs(side, price/100, quantity, 'OPTIONS', self.costs)
         # Fee conversion must not inherit a caller's mutable Decimal precision.

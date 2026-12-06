@@ -6,7 +6,7 @@ from enum import StrEnum
 from itertools import islice
 from typing import Iterable
 
-from .market_state import MarketState, StateQuality
+from .market_state import MarketState, has_usable_market_quality
 
 
 class Decision(StrEnum):
@@ -47,10 +47,7 @@ class ConsensusEngine:
         A roster is a completeness check, not proof of source independence or
         a mechanism for bypassing the existing consensus or risk requirements.
         """
-        if (type(state) is not MarketState or type(state.quality) is not StateQuality
-                or state.quality.valid is not True or state.quality.stale is not False
-                or type(state.quality.missing_blocks) is not tuple or state.quality.missing_blocks
-                or type(state.quality.warnings) is not tuple or state.quality.warnings):
+        if not has_usable_market_quality(state):
             return ConsensusResult(Decision.DATA_INVALID, None, (), (),
                                    ("Market-state quality or freshness is invalid.",))
         roster = None

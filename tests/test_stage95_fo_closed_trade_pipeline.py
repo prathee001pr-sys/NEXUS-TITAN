@@ -275,3 +275,35 @@ def test_closed_order_evolve_lesson_survives_reopen(tmp_path):
     assert record['gross_paise'] - record['fees_paise'] == record['net_paise']
     assert view['account']['cash_cents'] - view['account']['initial_cents'] == record['net_paise']
     assert view['closed_order_diagnostics']['net_losses'] == int(record['net_loss'])
+
+
+@pytest.mark.parametrize("defect", ["stale", "warnings", "conflict", "repeated_support", "wrong_market"])
+def test_assessed_open_rechecks_research_coherence_before_reserving(tmp_path, defect):
+    env, pipeline = setup(tmp_path)
+    op = helper["opening"](env)
+    a = assess(env, "NIFTY")
+    if defect == "wrong_market":
+        a = replace(a, state=replace(a.state, exchange="CRYPTO"))
+    elif defect in ("stale", "warnings"):
+        change = {"stale": True} if defect == "stale" else {"warnings": ("partial source",)}
+        a = replace(a, state=replace(a.state, quality=replace(a.state.quality, **change)))
+    else:
+        change = ({"opposing_roles": ("LIQUIDITY",)} if defect == "conflict"
+                  else {"supporting_roles": ("TREND", " trend ")})
+        a = replace(a, pipeline=replace(a.pipeline, consensus=replace(a.pipeline.consensus, **change)))
+    before = pipeline.gateway.snapshot()
+    with pytest.raises(Stage55SyntheticBookBlocked, match="assessment denied"):
+        pipeline.open(op, assessment=a, risk_permit=helper["issue"](env, op), human_approved=True)
+    assert pipeline.gateway.snapshot() == before
+
+
+def test_quoted_partial_fill_must_respect_pinned_lot(tmp_path):
+    env, pipeline = setup(tmp_path)
+    op = helper["opening"](env)
+    pipeline.open(op, assessment=assess(env, "NIFTY"), risk_permit=helper["issue"](env,op), human_approved=True)
+    before = pipeline.gateway.snapshot()
+    with pytest.raises(PaperOperationBlocked, match="pinned contract lot"):
+        fill_order(env, pipeline, op, qty=1)
+    assert pipeline.gateway.snapshot() == before
+    fill_order(env, pipeline, op, qty=25)
+    assert pipeline.gateway.snapshot().orders[0].filled_quantity == 25
