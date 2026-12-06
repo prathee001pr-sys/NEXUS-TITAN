@@ -623,6 +623,10 @@ class EvolutionAgentCoordinator:
         context.shared["final_outcomes"] = outcomes
         return outcomes
 
+    def checkpoint_improvement_review(self, *, window: int = 30) -> dict[str, Any]:
+        """Explicitly persist research review tasks without running or modifying agents."""
+        return self.engine.store.checkpoint_specialist_review(self.agent_ids, window=window)
+
     def health_report(self, *, window: int = 30) -> dict[str, Any]:
         """Read operational history without invoking agents or changing their roster."""
         return self.engine.store.specialist_health(self.agent_ids, window=window)
