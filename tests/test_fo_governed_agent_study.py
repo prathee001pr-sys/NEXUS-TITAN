@@ -45,6 +45,12 @@ def test_study_restart_freezes_fit_and_counts_alias_reuse(tmp_path):
     assert audit["comparison"]["baseline_hits"] == audit["comparison"]["baseline_calls"] == 180
     assert audit["comparison"]["fitted_brier_matched"] < audit["comparison"]["rule_brier_matched"]
     assert not audit["strategy_promotion_authorized"]
+    lineage = LearningStore(db).market_analyst_lineage(audit["record_id"])
+    assert [node["learning_id"] for node in lineage["nodes"]] == [
+        fit["record_id"], review["record_id"], audit["record_id"]]
+    assert len(lineage["edges"]) == 3
+    assert not lineage["independent_test_verified"]
+    assert not lineage["strategy_promotion_authorized"]
     diagnostics = audit["calibration_diagnostics"]
     assert diagnostics["matched_calls"] == audit["comparison"]["calibrated_calls"]
     assert diagnostics["fitted_brier_matched"] == audit["comparison"]["fitted_brier_matched"]
@@ -327,3 +333,74 @@ def test_omega_directional_regime_mix_shift():
     assert _regime_mix_shift(fit, {"a": {"n": 100}}) == .5
     assert _regime_mix_shift(fit, {"c": {"n": 100}}) == 1
     assert _regime_mix_shift(fit, {}) is None
+
+
+def test_omega_lineage_rejects_rehashed_parent_rewrite(tmp_path):
+    from contextlib import closing
+    from nexus_titan.research.fo_regime_review import _digest
+    path, db = tmp_path / "source.csv", tmp_path / "memory.sqlite"
+    pin = tape(path)
+    fit, validate, audit = (run_study(path, "NIFTY", db, phase, csv_sha256=pin)
+                            for phase in ("fit", "validate", "audit"))
+    store = LearningStore(db)
+    original = store.get_learning(audit["record_id"])
+    body = json.loads(original.content)
+    body["parent_ids"] = [validate["record_id"], fit["record_id"]]
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE learnings SET content=?, source=? WHERE learning_id=?",
+                     (json.dumps(body), _digest(body), original.learning_id))
+    with pytest.raises(ValueError, match="lineage"):
+        store.market_analyst_lineage(original.learning_id)
+
+
+def test_omega_lineage_memory_agent_is_read_only(tmp_path):
+    from nexus_titan.self_improvement.agents import EvolutionAgentContext, LearningMemoryAgent
+    path, db = tmp_path / "source.csv", tmp_path / "memory.sqlite"
+    fit = run_study(path, "NIFTY", db, "fit", csv_sha256=tape(path))
+    engine = TitanEvolveEngine(LearningStore(db))
+    context = EvolutionAgentContext(engine, {"memory_lineage_id": fit["record_id"]})
+    outcome = LearningMemoryAgent().run(context)
+    assert outcome.status == "COMPLETED"
+    assert outcome.artifacts["research_lineage"]["nodes"][0]["phase"] == "fit"
+    assert context.shared["memory_references"] == []
+    assert len(engine.store.list_learnings()) == 1
+    assert not outcome.artifacts["research_lineage"]["paper_order_authorized"]
+
+
+def test_omega_lineage_rejects_missing_record(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    with pytest.raises(ValueError, match="missing or invalid"):
+        store.market_analyst_lineage("a" * 64)
+
+
+def test_omega_promotion_requires_complete_default_specialist_roster(tmp_path, monkeypatch):
+    from nexus_titan.self_improvement.agents import DEFAULT_SPECIALIST_AGENTS
+    engine = TitanEvolveEngine(LearningStore(tmp_path / "memory.sqlite"))
+    called = []
+    monkeypatch.setattr(engine, "approve_and_promote_skill", lambda **kw: called.append(kw))
+    coordinator = EvolutionAgentCoordinator(engine, llm_enabled=False)
+    coordinator.agents = tuple(a for a in DEFAULT_SPECIALIST_AGENTS if a.agent_id != "KNOWLEDGE_DISCOVERY")
+    root = tmp_path / "project"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "fixture.py").write_text("x = 1\n")
+    outcomes = coordinator.run_cycle({
+        "test_summary": {"passed": True}, "human_approved": True,
+        "promote_skill": {"proposal_id": "fixture", "name": "x", "description": "x",
+                          "instructions": "x", "approved_by": "operator"},
+    }, root)
+    assert next(o for o in outcomes if o.agent_id == "QUALITY_ASSURANCE").status == "PASS"
+    assert outcomes[-1].status == "BLOCKED"
+    assert not called
+
+
+def test_omega_coordinator_rejects_mismatched_outcome_identity(tmp_path):
+    from nexus_titan.self_improvement.agents import AgentOutcome
+    class Mislabelled(SpecialistAgent):
+        agent_id = "RESEARCH_PROBE"
+        def run(self, context):
+            return AgentOutcome("QUALITY_ASSURANCE", "PASS", "not a valid role")
+    coordinator = EvolutionAgentCoordinator(
+        TitanEvolveEngine(LearningStore(tmp_path / "memory.sqlite")), llm_enabled=False)
+    coordinator.agents = (Mislabelled(),)
+    outcome = coordinator.run_cycle()[0]
+    assert outcome.agent_id == "RESEARCH_PROBE" and outcome.status == "ERROR"
