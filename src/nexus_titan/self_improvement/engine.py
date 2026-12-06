@@ -153,6 +153,7 @@ class LearningStore:
                     canonical_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_learnings_topic ON learnings(topic);
+                CREATE INDEX IF NOT EXISTS idx_evolve_audit_lookup ON audit_log(event, entity_type, entity_id, audit_id);
                 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
                 CREATE INDEX IF NOT EXISTS idx_strategy_regime ON strategy_regime_evidence(strategy_key, regime);
                 CREATE INDEX IF NOT EXISTS idx_code_proposal_status ON code_change_proposals(status);
@@ -162,6 +163,76 @@ class LearningStore:
         with self._connect() as db:
             db.execute("INSERT INTO audit_log(event,entity_type,entity_id,details_json,created_at) VALUES(?,?,?,?,?)",
                        (event, entity_type, entity_id, json.dumps(details, sort_keys=True), _now()))
+
+    def specialist_health(self, agent_ids: tuple[str, ...], *, window: int = 30) -> dict[str, Any]:
+        """Bounded read-only operational diagnostics from existing local audit events.
+
+        Counts describe execution health, not predictive accuracy or trading skill.
+        Historical failures never disable a required specialist or change permissions.
+        """
+        if (type(agent_ids) is not tuple or not 1 <= len(agent_ids) <= 64
+                or any(type(a) is not str or not a.strip() or len(a) > 128 for a in agent_ids)
+                or len(set(agent_ids)) != len(agent_ids)
+                or type(window) is not int or not 1 <= window <= 100):
+            raise ValueError("Invalid specialist health scope")
+        failure_statuses = {"ERROR", "PROVIDER_ERROR"}
+        known_statuses = failure_statuses | {
+            "IDLE", "COMPLETED", "LLM_SYNTHESIS_UNVERIFIED", "REVIEW_REQUIRED",
+            "PROPOSED", "BLOCKED", "PROPOSED_FOR_REVIEW", "PROMOTION_BLOCKED",
+            "RESEARCH_ONLY", "ELIGIBLE_FOR_REVIEW", "PASS", "INCOMPLETE_OR_FAILED",
+            "CLEAR_WITHIN_CHECKED_SCOPE", "PROMOTED",
+        }
+        reports = {}
+        with self._connect() as db:
+            db.execute("BEGIN")
+            for agent in agent_ids:
+                rows = db.execute(
+                    "SELECT details_json FROM audit_log WHERE event='EVOLVE_AGENT_RUN' "
+                    "AND entity_type='agent' AND entity_id=? ORDER BY audit_id DESC LIMIT ?",
+                    (agent, window)).fetchall()
+                counts = {}
+                durations = []
+                active = []
+                invalid = 0
+                for row in rows:
+                    try:
+                        item = json.loads(row["details_json"])
+                        status, duration = item["status"], item["duration_ms"]
+                        if (type(status) is not str or status not in known_statuses
+                                or type(duration) not in (float, int)
+                                or not 0 <= duration <= 1e12 or not math.isfinite(duration)):
+                            raise ValueError("Invalid audit event")
+                    except (ValueError, TypeError, KeyError):
+                        invalid += 1
+                        continue
+                    counts[status] = counts.get(status, 0) + 1
+                    if status != "IDLE":
+                        active.append(status)
+                        durations.append(duration)
+                streak = 0
+                for status in active:
+                    if status not in failure_statuses:
+                        break
+                    streak += 1
+                errors = sum(counts.get(status, 0) for status in failure_statuses)
+                durations.sort()
+                p95 = durations[max(0, math.ceil(len(durations) * 0.95) - 1)] if durations else None
+                health = ("EVIDENCE_INVALID" if invalid else
+                          "REPEATED_FAILURE_REVIEW" if streak >= 3 else
+                          "ERROR_REVIEW" if errors else
+                          "NO_ACTIVE_HISTORY" if not active else "NO_RECORDED_ERROR_IN_WINDOW")
+                reports[agent] = {
+                    "events": len(rows), "active_events": len(active),
+                    "idle_events": counts.get("IDLE", 0), "invalid_events": invalid,
+                    "status_counts": counts, "error_events": errors,
+                    "consecutive_active_errors": streak,
+                    "active_duration_p95_ms": p95,
+                    "health": health,
+                }
+        return {"schema": "titan.evolve.specialist-health.v1", "window_per_agent": window,
+                "agents": reports, "scope": "local operational audit; not predictive accuracy",
+                "automatic_agent_mutation_authorized": False,
+                "strategy_promotion_authorized": False, "live_trading_authorized": False}
 
     def add_learning(self, record: LearningRecord) -> None:
         with self._connect() as db:
