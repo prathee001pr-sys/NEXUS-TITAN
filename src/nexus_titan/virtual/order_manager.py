@@ -6,6 +6,8 @@ import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from functools import wraps
+from threading import RLock
 from pathlib import Path
 from typing import Callable, Literal
 from uuid import uuid4
@@ -46,6 +48,19 @@ def _normalize_marks(prices: dict[str, float]) -> dict[str, float]:
             raise ValueError("Duplicate symbol in mark batch.")
         normalized[key] = _mark_price(price)
     return normalized
+
+
+def _serialized(method):
+    """Serialize one handle's state transitions. SQLite CAS guards other handles."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._state_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
+class PaperAdmissionDenied(ValueError):
+    """The local paper account cannot admit additional exposure."""
 
 
 class OrderSide(str, Enum):
@@ -135,6 +150,7 @@ class VirtualOrder:
     reject_reason: str | None = None
     is_emergency: bool = False
     risk_policy_fingerprint: str | None = None
+    reservation_price: float | None = None
 
     @property
     def remaining_qty(self) -> int:
@@ -148,6 +164,8 @@ class VirtualOrder:
         # exists, so existing persisted manual approvals remain compatible.
         if self.risk_policy_fingerprint is not None:
             raw += ":" + self.risk_policy_fingerprint
+        if self.reservation_price is not None:
+            raw += f":reserve:{self.reservation_price}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict:
@@ -170,6 +188,7 @@ class VirtualOrder:
             created_at=data.get("created_at", ""), updated_at=data.get("updated_at", ""),
             reject_reason=data.get("reject_reason"), is_emergency=data.get("is_emergency", False),
             risk_policy_fingerprint=data.get("risk_policy_fingerprint"),
+            reservation_price=data.get("reservation_price"),
         )
 
 
@@ -246,6 +265,7 @@ class VirtualAccount:
             raise PermissionError(
                 "Strict paper mode requires durable state, manual approval, risk checks and identity callback"
             )
+        self._state_lock = RLock()
         self._strict_paper_requested = strict_paper_mode
         self.strict_paper_mode = strict_paper_mode
         self.gateway_only_mode = False
@@ -308,6 +328,56 @@ class VirtualAccount:
     @property
     def current_exposure(self) -> float:
         return sum(p.current_ltp * p.quantity for p in self.positions.values())
+
+    def _buy_commitment(self, instrument, price, quantity):
+        notional = price * quantity
+        principal = notional * self.initial_margin_pct / 100 if instrument == "FUTURES" else notional
+        fees = calculate_indian_trade_costs("BUY", price, quantity, instrument).total_charges
+        return notional, principal + fees
+
+    def _pending_commitments(self, *, exclude=None):
+        notional = cash = 0.0
+        symbols = set()
+        for order in self.orders.values():
+            if order.order_id == exclude or order.side != OrderSide.BUY or order.state not in (
+                OrderState.PENDING_APPROVAL, OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED,
+            ):
+                continue
+            price = order.reservation_price or order.limit_price
+            if price is None:
+                raise PaperAdmissionDenied("Unpriced pending BUY requires cancellation or completion before new exposure")
+            exposure, debit = self._buy_commitment(order.instrument_type, _mark_price(price), order.remaining_qty)
+            notional += exposure
+            cash += debit
+            symbols.add(order.symbol)
+        return notional, cash, symbols
+
+    @_serialized
+    def paper_commitments(self) -> dict:
+        """Read the strict account's remaining order commitments in INR."""
+        if not self.strict_paper_mode:
+            return {"status": "STRICT_PAPER_RESERVATIONS_INACTIVE"}
+        self._assert_current_revision()
+        try:
+            exposure, reserved, symbols = self._pending_commitments()
+        except ValueError:
+            return {"status": "UNAVAILABLE_PENDING_ORDER_TERMS"}
+        return {"status": "DURABLE_STRICT_PAPER", "pending_notional": exposure,
+                "pending_cash_and_margin": reserved, "pending_symbols": len(symbols),
+                "position_exposure": self.current_exposure,
+                "uncommitted_cash": self.cash_balance - reserved,
+                "account_revision": self._snapshot_revision}
+
+    @_serialized
+    def dashboard_account_snapshot(self):
+        """Project balances, open orders and commitments from one handle revision."""
+        self._assert_current_revision()
+        return {
+            "account": asdict(self.reconcile()),
+            "paper_commitments": self.paper_commitments(),
+            "open_positions": [asdict(p) for p in self.positions.values()],
+            "recent_orders": [o.to_dict() for o in list(self.orders.values())[-10:]],
+        }
 
     @property
     def current_equity(self) -> float:
@@ -470,9 +540,10 @@ class VirtualAccount:
                 break
         return count
 
+    @_serialized
     def adjust_capital(self, amount: float, event_type: Literal["TOP_UP", "WITHDRAWAL"],
                        reason: str = "User capital adjustment", user_confirmed: bool = True) -> CapitalAdjustment:
-        self._assert_current_revision()
+        self._assert_strict_paper_policy()
         if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount <= 0:
             raise ValueError("Adjustment amount must be a finite positive number.")
         event = event_type.upper()
@@ -485,9 +556,10 @@ class VirtualAccount:
             self.added_capital += amount
             self.cash_balance += amount
         else:
-            if amount > self.cash_balance or old - amount <= 0:
+            pending, reserved, _ = self._pending_commitments() if self.strict_paper_mode else (0, 0, ())
+            if amount > self.cash_balance - reserved or old - amount <= 0:
                 raise ValueError("Withdrawal exceeds free cash or would reduce capital to zero.")
-            if self.current_exposure > (old - amount) * self.max_portfolio_exposure_pct / 100:
+            if self.current_exposure + pending > (old - amount) * self.max_portfolio_exposure_pct / 100:
                 raise ValueError("Withdrawal would breach the portfolio exposure cap.")
             self.withdrawn_capital += amount
             self.cash_balance -= amount
@@ -555,6 +627,7 @@ class VirtualAccount:
         ):
             raise PermissionError("Strict paper account requires manual/risk/auth safety invariants")
 
+    @_serialized
     def enable_strict_paper_mode(self) -> None:
         """Explicit opt-in migration for a flat account with durable state."""
         self._assert_current_revision()
@@ -579,6 +652,7 @@ class VirtualAccount:
             raise
         self._assert_strict_paper_policy()
 
+    @_serialized
     def enable_gateway_only_mode(self, research: object) -> None:
         """Irreversible *local* routing policy; explicitly opt into guarded gateway.
 
@@ -603,6 +677,7 @@ class VirtualAccount:
             self.gateway_only_mode = False
             raise
 
+    @_serialized
     def _submit_guarded_paper_intent(
         self, research: object, *, paper_trading_enabled: bool, **order_fields,
     ) -> VirtualOrder:
@@ -641,34 +716,35 @@ class VirtualAccount:
         finally:
             self._gateway_submission_active = False
 
-    def set_trading_mode(
-        self, mode: TradingMode | str, *, actor: str | None = None,
-    ) -> None:
-        """Changing MANUAL_APPROVAL to AUTO_PAPER is permission escalation.
-
-        A connected, authenticated callback is mandatory for escalation.
-        Switching into MANUAL_APPROVAL is always conservative. No transition
-        grants real brokerage access. This is application policy, not OS
-        isolation or a global independent identity verification service.
-        """
+    def set_trading_mode(self, mode: TradingMode | str, *, actor: str | None = None) -> None:
+        """A transition to automatic paper requires explicit authenticated approval."""
         selected = TradingMode(mode)
         if selected == TradingMode.LIVE_DISABLED:
             raise ValueError("Live trading is strictly disabled in this environment.")
-        self._assert_strict_paper_policy()
-        if self.strict_paper_mode and selected is TradingMode.AUTO_PAPER:
-            raise PermissionError("Strict paper mode permanently requires MANUAL_APPROVAL")
-        if selected == self.trading_mode:
-            return
-        if self.kill_switched and selected == TradingMode.AUTO_PAPER:
-            raise PermissionError("Emergency kill switch prohibits paper mode escalation")
-        if self.trading_mode == TradingMode.MANUAL_APPROVAL and selected == TradingMode.AUTO_PAPER:
-            resource = "MODE:MANUAL_APPROVAL->AUTO_PAPER"
-            if (not isinstance(actor, str) or not actor.strip()
-                    or self.approval_authorizer is None
-                    or self.approval_authorizer(actor.strip(), resource) is not True):
-                raise PermissionError("Authenticated approval required to enable AUTO_PAPER from MANUAL_APPROVAL")
-        self.trading_mode = selected
-        self._sync_durable_store()
+        with self._state_lock:
+            self._assert_strict_paper_policy()
+            if self.strict_paper_mode and selected is TradingMode.AUTO_PAPER:
+                raise PermissionError("Strict paper mode permanently requires MANUAL_APPROVAL")
+            if self.trading_mode is selected:
+                return
+            if selected is TradingMode.MANUAL_APPROVAL:
+                self.trading_mode = selected
+                self._sync_durable_store()
+                return
+            if self.kill_switched:
+                raise PermissionError("Emergency kill switch prohibits paper mode escalation")
+            authorizer = self.approval_authorizer
+            revision = self._snapshot_revision
+        if (not isinstance(actor, str) or not actor.strip() or not callable(authorizer)
+                or authorizer(actor.strip(), "MODE:MANUAL_APPROVAL->AUTO_PAPER") is not True):
+            raise PermissionError("Authenticated approval required to enable AUTO_PAPER from MANUAL_APPROVAL")
+        with self._state_lock:
+            self._assert_strict_paper_policy()
+            if (self.kill_switched or self.strict_paper_mode or self.approval_authorizer is not authorizer
+                    or self.trading_mode is not TradingMode.MANUAL_APPROVAL or self._snapshot_revision != revision):
+                raise PermissionError("Paper policy changed during mode review")
+            self.trading_mode = selected
+            self._sync_durable_store()
 
     def _reject(self, order: VirtualOrder, reason: str) -> VirtualOrder:
         order.state = OrderState.REJECTED
@@ -678,6 +754,7 @@ class VirtualAccount:
         self._sync_durable_store()
         return order
 
+    @_serialized
     def submit_order(
         self, symbol: str, side: OrderSide | str, quantity: int,
         order_type: OrderType | str = OrderType.MARKET, limit_price: float | None = None,
@@ -731,27 +808,40 @@ class VirtualAccount:
                 raise ValueError("Pre-trade risk gate requires indicative entry_price and protective stop_price before a BUY order can be accepted.")
             if stop_price >= indicative or (target_price is not None and target_price <= indicative):
                 raise ValueError("BUY protective stop must be below entry and target above entry.")
+            pending = 0.0
+            occupied = set(self.positions)
+            if self.strict_paper_mode:
+                indicative = max(indicative, limit_price or 0) if type_enum == OrderType.LIMIT else indicative
+                pending, reserved, symbols = self._pending_commitments()
+                occupied.update(symbols)
+                _, debit = self._buy_commitment(instrument_type, indicative, quantity)
+                if debit + reserved > self.cash_balance:
+                    raise PaperAdmissionDenied("Insufficient uncommitted cash/margin for pending BUY")
             risk_result = self.risk_engine.size_and_validate(
                 capital=self.current_capital,
                 entry_price=float(indicative),
                 stop_price=float(stop_price),
                 symbol=symbol,
                 lot_size=lot_size,
-                current_exposure=self.current_exposure,
-                current_open_positions=len(self.positions),
+                current_exposure=self.current_exposure + pending,
+                current_open_positions=len(occupied),
                 realized_daily_loss_pct=self._daily_loss_pct(),
                 consecutive_losses=self._consecutive_losses(),
                 current_drawdown_pct=self.current_drawdown_pct,
             )
-            if not risk_result.approved or quantity > risk_result.quantity:
-                raise ValueError(
-                    f"Authoritative risk gate rejected order: {risk_result.reason} "
+            if not risk_result.approved:
+                raise PaperAdmissionDenied(f"Authoritative risk gate rejected order: {risk_result.reason}")
+            if quantity > risk_result.quantity:
+                raise PaperAdmissionDenied(
+                    f"Authoritative risk gate rejected order. "
                     f"Requested quantity {quantity}; maximum permitted {risk_result.quantity}."
                 )
         oid = f"ORD-{uuid4().hex[:8].upper()}"
         order = VirtualOrder(oid, symbol.strip().upper(), side_enum, type_enum, quantity,
                              instrument_type, lot_size, limit_price=limit_price,
                              stop_price=stop_price, target_price=target_price, is_emergency=is_emergency)
+        if self.strict_paper_mode and side_enum is OrderSide.BUY:
+            order.reservation_price = float(indicative)
         if self.gateway_only_mode and side_enum is OrderSide.BUY:
             order.risk_policy_fingerprint=self._risk_policy_fingerprint()
         if self.kill_switched and not is_emergency:
@@ -799,26 +889,37 @@ class VirtualAccount:
         return order
 
     def approve_order(self, order_id: str, actor: str = "HUMAN_OPERATOR") -> VirtualOrder:
-        self._assert_strict_paper_policy()
-        order = self.orders.get(order_id)
-        if order is not None:
+        def pending_order():
+            self._assert_strict_paper_policy()
+            order = self.orders.get(order_id)
+            if order is None or order.state != OrderState.PENDING_APPROVAL:
+                raise ValueError("Order is missing or is not pending approval.")
             self._assert_buy_policy_evidence(order)
-        if not order or order.state != OrderState.PENDING_APPROVAL:
-            raise ValueError("Order is missing or is not pending approval.")
-        if self.kill_switched:
-            raise PermissionError("Emergency kill switch prohibits order approval")
-        if not actor.strip() or self.approval_authorizer is None:
-            raise PermissionError("An authenticated approval_authorizer is required.")
-        if not self.approval_authorizer(actor.strip(), order_id):
-            raise PermissionError("Approval was rejected by the configured identity provider.")
-        order.approval = ApprovalRecord(
-            f"APP-{uuid4().hex[:8].upper()}", order_id, actor.strip(),
-            order.compute_snapshot_hash(), order.quantity, order.limit_price)
-        order.state = OrderState.ACCEPTED
-        order.updated_at = _now()
-        self._sync_durable_store()
-        return order
+            if self.kill_switched:
+                raise PermissionError("Emergency kill switch prohibits order approval")
+            return order
 
+        with self._state_lock:
+            order = pending_order()
+            expected_hash = order.compute_snapshot_hash()
+            authorizer = self.approval_authorizer
+        if not isinstance(actor, str) or not actor.strip() or not callable(authorizer):
+            raise PermissionError("An authenticated approval_authorizer is required.")
+        if authorizer(actor.strip(), order_id) is not True:
+            raise PermissionError("Approval was rejected by the configured identity provider.")
+        with self._state_lock:
+            order = pending_order()
+            if self.approval_authorizer is not authorizer or order.compute_snapshot_hash() != expected_hash:
+                raise PermissionError("Approval terms or identity provider changed during review")
+            order.approval = ApprovalRecord(
+                f"APP-{uuid4().hex[:8].upper()}", order_id, actor.strip(),
+                expected_hash, order.quantity, order.limit_price)
+            order.state = OrderState.ACCEPTED
+            order.updated_at = _now()
+            self._sync_durable_store()
+            return order
+
+    @_serialized
     def execute_fill(self, order_id: str, fill_price: float, fill_qty: int | None = None,
                      idempotency_key: str | None = None) -> VirtualOrder:
         self._assert_strict_paper_policy()
@@ -899,19 +1000,34 @@ class VirtualAccount:
         if order.side == OrderSide.BUY:
             if order.symbol in self.positions and self.positions[order.symbol].instrument_type != order.instrument_type:
                 raise ValueError("Cannot mix different instrument types in the same position.")
+            pending = reserved = 0.0
+            occupied = set(self.positions)
+            if self.strict_paper_mode:
+                pending, reserved, symbols = self._pending_commitments(exclude=order_id)
+                occupied.update(symbols)
+                remainder = order.remaining_qty - qty
+                if remainder:
+                    price = order.reservation_price or order.limit_price
+                    if price is None:
+                        raise PaperAdmissionDenied("Unpriced pending BUY requires a full fill or cancellation")
+                    exposure, debit = self._buy_commitment(order.instrument_type, price, remainder)
+                    pending += exposure
+                    reserved += debit
             if self.require_pretrade_risk_check and not order.is_emergency:
                 indicative_stop = order.stop_price or (fill_price * 0.98)
                 result = self.risk_engine.size_and_validate(
                     capital=self.current_capital, entry_price=float(fill_price), stop_price=indicative_stop,
-                    symbol=order.symbol, lot_size=order.lot_size, current_exposure=self.current_exposure,
-                    current_open_positions=len(self.positions), realized_daily_loss_pct=self._daily_loss_pct(),
+                    symbol=order.symbol, lot_size=order.lot_size, current_exposure=self.current_exposure + pending,
+                    current_open_positions=len(occupied), realized_daily_loss_pct=self._daily_loss_pct(),
                     consecutive_losses=self._consecutive_losses(), current_drawdown_pct=self.current_drawdown_pct)
-                if not result.approved or qty > result.quantity:
+                if not result.approved:
                     return self._reject(order, "Pre-trade risk check rejected fill: " + result.reason)
+                if qty > result.quantity:
+                    return self._reject(order, f"Pre-trade risk check rejected fill: requested {qty}, maximum {result.quantity}.")
             future = order.instrument_type == "FUTURES"
             margin = fill_price * qty * self.initial_margin_pct / 100 if future else fill_price * qty
             needed = margin + fee
-            if self.cash_balance < needed:
+            if self.cash_balance - reserved < needed:
                 return self._reject(order, "Insufficient cash/margin for fill.")
             self.cash_balance -= needed
             if future:
@@ -943,6 +1059,8 @@ class VirtualAccount:
             pos = self.positions.get(order.symbol)
             if not pos or pos.quantity < qty:
                 return self._reject(order, "Insufficient open position to sell.")
+            if pos.instrument_type != order.instrument_type:
+                return self._reject(order, "SELL instrument differs from held position.")
             total_unamortized = (
                 pos.unamortized_entry_fees
                 if pos.unamortized_entry_fees is not None
@@ -980,6 +1098,7 @@ class VirtualAccount:
         self._sync_durable_store()
         return order
 
+    @_serialized
     def cancel_order(self, order_id: str) -> VirtualOrder:
         self._assert_current_revision()
         order = self.orders.get(order_id)
@@ -995,6 +1114,7 @@ class VirtualAccount:
         self._sync_durable_store()
         return order
 
+    @_serialized
     def mark_to_market(self, prices: dict[str, float], *, trigger_exits: bool = True) -> list[VirtualOrder]:
         self._assert_current_revision()
         if type(trigger_exits) is not bool:
@@ -1017,6 +1137,7 @@ class VirtualAccount:
         self._sync_durable_store()
         return triggered
 
+    @_serialized
     def activate_emergency_kill_switch(self, reason: str = "Manual emergency lockout",
                                        actor: str = "OPERATOR") -> None:
         self._assert_current_revision()
@@ -1031,6 +1152,7 @@ class VirtualAccount:
                 order.reject_reason = f"Cancelled by emergency kill switch: {reason}"
         self._persist_lock_state(reason, actor)
 
+    @_serialized
     def emergency_square_off(self, current_prices: dict[str, float]) -> list[VirtualOrder]:
         self._assert_current_revision()
         self.activate_emergency_kill_switch("Emergency square-off triggered")
@@ -1044,6 +1166,7 @@ class VirtualAccount:
             exits.append(order)
         return exits
 
+    @_serialized
     def reconcile(self) -> ReconciliationReport:
         unrealized = sum(p.unrealized_pnl for p in self.positions.values())
         open_locked = sum(

@@ -37,6 +37,7 @@ from nexus_titan.simulation.execution_simulator import (
     simulate_execution,
 )
 from nexus_titan.virtual.order_manager import (
+    PaperAdmissionDenied,
     OrderState,
     TradingMode,
     VirtualAccount,
@@ -310,17 +311,23 @@ class MasterTradingOrchestrator:
             )
         if instrument_type not in {"EQUITY_DELIVERY", "EQUITY_INTRADAY", "FUTURES", "OPTIONS"}:
             raise ValueError("unsupported virtual instrument_type")
-        order = account.submit_order(
-            symbol=symbol,
-            side=risk_request.side,
-            quantity=execution.filled_quantity,
-            order_type="MARKET",
-            entry_price=risk_request.entry_price,
-            stop_price=risk_request.stop_price,
-            target_price=target_price,
-            instrument_type=instrument_type,
-            lot_size=risk_request.lot_size,
-        )
+        try:
+            order = account.submit_order(
+                symbol=symbol,
+                side=risk_request.side,
+                quantity=execution.filled_quantity,
+                order_type="MARKET",
+                entry_price=risk_request.entry_price,
+                stop_price=risk_request.stop_price,
+                target_price=target_price,
+                instrument_type=instrument_type,
+                lot_size=risk_request.lot_size,
+            )
+        except PaperAdmissionDenied as denial:
+            return self._finish(
+                symbol, MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED, pipeline,
+                red_team, execution, None, None, (str(denial),),
+            )
         if order.state is not OrderState.PENDING_APPROVAL:
             return self._finish(
                 symbol, MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED, pipeline,

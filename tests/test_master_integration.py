@@ -157,3 +157,31 @@ def test_digital_twin_preview_does_not_mutate_source_bars():
     assert source == original
     assert stressed != source
     orchestrator.close()
+
+
+def test_master_cycles_compete_for_same_strict_account_budget(tmp_path):
+    core = CoreRuntime(settings=Settings(paper_trading_enabled=True))
+    account = VirtualAccount("MASTER-STRICT", 50_000, state_dir=tmp_path,
+                             strict_paper_mode=True, trading_mode=TradingMode.MANUAL_APPROVAL,
+                             max_portfolio_exposure_pct=0.2, approval_authorizer=lambda *_: True)
+    orchestrator = MasterTradingOrchestrator(core=core)
+    def cycle():
+        return orchestrator.run_cycle(
+            state=valid_state(), proposals=proposals(), risk_request=risk_request(),
+            execution_request=execution_request(), expected_edge_bps=20,
+            virtual_account=account, stage_virtual_order=True,
+        )
+    try:
+        first = cycle()
+        assert first.status is MasterCycleStatus.VIRTUAL_ORDER_PENDING_APPROVAL
+        denied = cycle()
+        assert denied.status is MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED
+        assert len(account.orders) == 1 and not denied.order_submitted
+        assert "risk gate rejected" in denied.reasons[0]
+        snap = account.dashboard_account_snapshot()
+        assert snap["paper_commitments"]["pending_notional"] == 100
+        assert snap["recent_orders"][0]["order_id"] == first.virtual_order_id
+        account.cancel_order(first.virtual_order_id)
+        assert cycle().status is MasterCycleStatus.VIRTUAL_ORDER_PENDING_APPROVAL
+    finally:
+        core.close()

@@ -84,7 +84,7 @@ class DashboardBackendService:
         return self.stage50_paper_dashboard.snapshot()
 
     def get_system_telemetry(self) -> dict[str, Any]:
-        reconcile = self.account.reconcile()
+        account_snapshot = self.account.dashboard_account_snapshot()
         module_names = [
             ("Canonical data and quality gate", "Data"),
             ("Technical indicators", "Research"),
@@ -133,9 +133,7 @@ class DashboardBackendService:
                 {"name": "12 specialist-agent runtime", "status": "AVAILABLE", "mode": "deterministic_local_supervised"},
                 {"name": "Agent creation proposals", "status": "AVAILABLE", "mode": "human_review_before_registration"},
             ],
-            "account": asdict(reconcile),
-            "open_positions": [asdict(p) for p in self.account.positions.values()],
-            "recent_orders": [o.to_dict() for o in list(self.account.orders.values())[-10:]],
+            **account_snapshot,
             "options_analytics": options,
             "master_integration": self.get_master_integration_status(),
             "paper_safety": self.get_stage50_paper_safety(),

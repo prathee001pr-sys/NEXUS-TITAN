@@ -216,3 +216,85 @@ def test_legacy_paper_fixture_unchanged_and_live_still_disabled(tmp_path):
     a=_account(tmp_path)
     with pytest.raises(ValueError,match="Live trading"):
         a.set_trading_mode(TradingMode.LIVE_DISABLED)
+
+
+def test_shared_pending_exposure_withdrawal_and_restart(tmp_path):
+    a = _account(tmp_path, max_portfolio_exposure_pct=2)
+    order = a.submit_order("NIFTY_FUT", "BUY", 8, entry_price=100, stop_price=99,
+                           instrument_type="FUTURES")
+    before = a.paper_commitments()
+    assert before["pending_notional"] == 800
+    assert 160 < before["pending_cash_and_margin"] < 161
+    with pytest.raises(ValueError, match="exposure cap"):
+        a.adjust_capital(20000, "WITHDRAWAL")
+    b = _account(tmp_path)
+    assert b.paper_commitments() == before
+    with pytest.raises(ValueError, match="risk gate"):
+        b.submit_order("BANKNIFTY_OPT", "BUY", 3, entry_price=100, stop_price=99, instrument_type="OPTIONS")
+    b.approve_order(order.order_id, "OWNER")
+    b.execute_fill(order.order_id, 100, 3, idempotency_key="partial")
+    assert b.paper_commitments()["position_exposure"] == 300
+    assert b.paper_commitments()["pending_notional"] == 500
+    b.execute_fill(order.order_id, 100, 3, idempotency_key="partial")
+    b.cancel_order(order.order_id)
+    assert b.paper_commitments()["pending_notional"] == 0
+    assert b.reconcile().is_reconciled
+
+
+def test_concurrent_submissions_share_one_budget(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    a = _account(tmp_path, max_portfolio_exposure_pct=2)
+    launch = Barrier(2)
+    def submit(symbol):
+        launch.wait(timeout=5)
+        try:
+            return a.submit_order(symbol, "BUY", 6, entry_price=100, stop_price=99).state
+        except ValueError as err:
+            assert "risk gate" in str(err)
+            return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = list(pool.map(submit, ("A", "B")))
+    assert result.count(OrderState.PENDING_APPROVAL) == 1 and result.count(None) == 1
+    assert _account(tmp_path).paper_commitments()["pending_notional"] == 600
+
+
+def test_fill_rechecks_other_reservations_and_own_remaining_quantity(tmp_path):
+    a = _account(tmp_path, max_portfolio_exposure_pct=2)
+    order = a.submit_order("A", "BUY", 6, entry_price=100, stop_price=99)
+    a.submit_order("B", "BUY", 4, entry_price=100, stop_price=99)
+    a.approve_order(order.order_id, "OWNER")
+    assert a.execute_fill(order.order_id, 110, 2).state is OrderState.REJECTED
+    assert not a.positions
+    assert a.paper_commitments()["pending_notional"] == 400
+
+
+def test_legacy_unpriced_pending_buy_blocks_new_reservations_but_can_cancel(tmp_path):
+    import json
+    a = _account(tmp_path)
+    order = _buy(a)
+    with sqlite3.connect(a.durable_store.db_path) as db:
+        row = json.loads(db.execute("SELECT order_json FROM orders WHERE order_id=?", (order.order_id,)).fetchone()[0])
+        row.pop("reservation_price")
+        db.execute("UPDATE orders SET order_json=? WHERE order_id=?", (json.dumps(row), order.order_id))
+    restored = _account(tmp_path)
+    assert restored.paper_commitments()["status"] == "UNAVAILABLE_PENDING_ORDER_TERMS"
+    with pytest.raises(ValueError, match="Unpriced pending"):
+        _buy(restored)
+    restored.cancel_order(order.order_id)
+    assert _buy(restored).state is OrderState.PENDING_APPROVAL
+
+
+def test_identity_provider_requires_exact_approval_and_terms_remain_current(tmp_path):
+    a = _account(tmp_path)
+    order = _buy(a)
+    a.approval_authorizer = lambda actor, oid: "yes"
+    with pytest.raises(PermissionError, match="rejected"):
+        a.approve_order(order.order_id, "OWNER")
+    def cancel_during_review(actor, oid):
+        a.cancel_order(oid)
+        return True
+    a.approval_authorizer = cancel_during_review
+    with pytest.raises(ValueError, match="pending"):
+        a.approve_order(order.order_id, "OWNER")
+    assert _account(tmp_path).orders[order.order_id].state is OrderState.CANCELLED

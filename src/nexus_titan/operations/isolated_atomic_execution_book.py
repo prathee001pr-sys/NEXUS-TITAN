@@ -470,11 +470,13 @@ class Stage55IsolatedSyntheticExecutionBook:
             if marker is not None or proofs:
                 raise Stage55SyntheticBookBlocked("Mandatory F&O boundary cannot be omitted")
             return
-        if marker != (self._scope, boundary.digest):
+        boundary_digest = boundary.digest
+        if marker != (self._scope, boundary_digest):
             raise Stage55SyntheticBookBlocked("Mandatory F&O boundary missing or changed")
         rows = conn.execute("SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,fee_cents,fee_buffer_cents,previous_sha FROM execution_events WHERE kind!='CANCEL' ORDER BY seq LIMIT ?", (_MAX_EVENTS+1,)).fetchall()
         if set(proofs) != {r[0] for r in rows}:
             raise Stage55SyntheticBookBlocked("Synthetic F&O risk journal coverage mismatch")
+        order_symbols = {k: v["symbol"] for k, v in orders.items()}
         try:
             for seq, op, kind, oid, sym, qty, price, fee, buffer, prev in rows:
                 if kind=='CLOSE':
@@ -487,10 +489,9 @@ class Stage55IsolatedSyntheticExecutionBook:
                     continue
                 permit = SyntheticFORiskPermit.decode(proofs[seq])
                 operation = SyntheticFOOperation(kind, op, oid, sym, qty, price, fee, buffer)
-                boundary.verify(permit, operation, scope=self._scope, revision=seq-1,
+                boundary._verify_for_digest(permit, operation, boundary_digest=boundary_digest, scope=self._scope, revision=seq-1,
                                 tip=prev, risk_revision=permit.risk_revision, now_epoch=permit.issued_epoch)
-                boundary.review(operation, permit.telemetry, permit.issued_epoch, False,
-                                {k: v['symbol'] for k, v in orders.items()})
+                boundary.review(operation, permit.telemetry, permit.issued_epoch, False, order_symbols)
         except (SyntheticFORiskBlocked, ValueError, TypeError) as exc:
             raise Stage55SyntheticBookBlocked("Synthetic F&O risk journal verification failed") from exc
 

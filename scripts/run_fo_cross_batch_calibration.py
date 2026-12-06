@@ -130,11 +130,32 @@ def _validate_plan(plan):
         raise ValueError("Frozen fit identity mismatch")
 
 
-def _save(store, identity, topic, body):
-    return bool(store.add_learnings_once([LearningRecord(
-        identity, topic, _json(body), _digest(body), datetime.now(timezone.utc).isoformat(),
-        0.0, "Local directional calibration and negative evidence, research only.", ("research-only", topic),
-    )]))
+def _record(identity, topic, body, now):
+    return LearningRecord(identity, topic, _json(body), _digest(body), now,
+        0.0, "Local directional calibration and negative evidence, research only.", ("research-only", topic))
+
+
+def _checkpoint_phase(store, rows, market, sources, *, discovery):
+    """Check the opposite phase's original receipts and write under one SQLite lock.
+
+    Read prior-version receipts too. The shared store permits repeated discovery,
+    while the existing consumption keys keep each holdout exclusive to one fit.
+    """
+    opposite_topic = RESULT_TOPIC if discovery else FIT_TOPIC
+    source_field = "holdout_sources" if discovery else "discovery_sources"
+    fields = ("session_date", "normalized_training_sha256")
+    incoming = {(field, source[field]) for source in sources for field in fields}
+    with store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for row in db.execute("SELECT content,source FROM learnings WHERE topic=?", (opposite_topic,)):
+            prior = json.loads(row["content"])
+            if _digest(prior) != row["source"] or prior["underlying"] not in MARKETS:
+                raise ValueError("Archived calibration receipt integrity mismatch")
+            if prior["underlying"] == market and any(
+                (field, source[field]) in incoming for source in prior[source_field] for field in fields
+            ):
+                raise ValueError("Discovery and holdout evidence overlap across local experiments")
+        return bool(store._checkpoint_records(db, rows))
 
 
 def run_fit(root, *, discovery_sha256, holdout_sha256, underlying, memory):
@@ -165,7 +186,8 @@ def run_fit(root, *, discovery_sha256, holdout_sha256, underlying, memory):
             "strategy_promotion_authorized": False, "paper_order_authorized": False,
             "live_trading_authorized": False, "broker_orders_transmitted": 0}
     _validate_plan(plan)
-    added = _save(LearningStore(memory), fit_id, FIT_TOPIC, plan)
+    record = _record(fit_id, FIT_TOPIC, plan, datetime.now(timezone.utc).isoformat())
+    added = _checkpoint_phase(LearningStore(memory), [record], underlying, sources, discovery=True)
     return {"status": "FROZEN_CROSS_BATCH_CALIBRATION", "fit_id": fit_id,
             "fit_sha256": _digest(plan), "plan": plan, "added": added}
 
@@ -179,11 +201,7 @@ def _commit_evaluation(store, result, identity):
     This is not independent holdout custody or a cross-database registry.
     """
     now = datetime.now(timezone.utc).isoformat()
-    def record(key, topic, body):
-        return LearningRecord(key, topic, _json(body), _digest(body), now, 0.0,
-            "Local directional calibration and negative evidence, research only.",
-            ("research-only", topic))
-    rows = [record(identity, RESULT_TOPIC, result)]
+    rows = [_record(identity, RESULT_TOPIC, result, now)]
     for source in result["holdout_sources"]:
         for field in ("session_date", "normalized_training_sha256"):
             key = _digest([HOLDOUT_SCHEMA, result["underlying"], field, source[field]])
@@ -192,9 +210,9 @@ def _commit_evaluation(store, result, identity):
                     "fit_id": result["fit_id"], "evaluation_id": identity,
                     "source": source, "strategy_promotion_authorized": False,
                     "live_trading_authorized": False}
-            rows.append(record(key, HOLDOUT_TOPIC, body))
+            rows.append(_record(key, HOLDOUT_TOPIC, body, now))
     try:
-        added = store.add_learnings_once(rows)
+        added = _checkpoint_phase(store, rows, result["underlying"], result["holdout_sources"], discovery=False)
     except ValueError as exc:
         raise ValueError("Holdout consumption or evaluation conflicts with existing local evidence") from exc
     return bool(added)

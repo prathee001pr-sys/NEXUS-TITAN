@@ -220,6 +220,10 @@ class SyntheticFORiskBoundary:
             raise SyntheticFORiskBlocked("Synthetic fill price or tick veto")
 
     def verify(self, permit, operation, *, scope, revision, tip, risk_revision, now_epoch):
+        self._verify_for_digest(permit, operation, boundary_digest=self.digest, scope=scope,
+                                revision=revision, tip=tip, risk_revision=risk_revision, now_epoch=now_epoch)
+
+    def _verify_for_digest(self, permit, operation, *, boundary_digest, scope, revision, tip, risk_revision, now_epoch):
         if (type(operation) is not SyntheticFOOperation or type(now_epoch) is not int
                 or now_epoch < 1 or type(revision) is not int or revision < 0
                 or type(risk_revision) is not int or risk_revision < 0):
@@ -229,7 +233,7 @@ class SyntheticFORiskBoundary:
             raise SyntheticFORiskBlocked("Mandatory signed synthetic risk permit missing")
         ints = (permit.book_revision, permit.risk_revision, permit.issued_epoch, permit.expires_epoch)
         if (any(type(x) is not int or x < 0 for x in ints)
-                or permit.boundary_sha256 != self.digest or permit.ledger_scope_sha256 != scope
+                or permit.boundary_sha256 != boundary_digest or permit.ledger_scope_sha256 != scope
                 or permit.operation_sha256 != operation.digest
                 or permit.book_revision != revision or permit.journal_tip != tip
                 or permit.risk_revision != risk_revision
