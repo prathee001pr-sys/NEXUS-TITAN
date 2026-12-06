@@ -179,6 +179,8 @@ def test_forward_reconciliation_fresh_replay(tmp_path):
     args = _forward_reconciliation_fixture(tmp_path)
     report = run(**args)
     assert report["matched_traded_sessions"] == 2
+    assert report["source_class"] == "FABRICATED_QA"
+    assert report["source_class_authenticated"] is False
     assert report["forward_paper_performance_verified"] is False
     assert report["paper_order_authorized"] is False
     assert report == run(**args)
