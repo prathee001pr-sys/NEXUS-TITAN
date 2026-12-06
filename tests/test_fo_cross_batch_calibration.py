@@ -80,6 +80,7 @@ def test_cross_batch_calibration_freeze_real_portable_fit_and_replay(cohorts):
         cwd=source, capture_output=True, text=True, check=True, timeout=60,
     )
     fit = json.loads(completed.stdout)
+    assert fit["plan"]["declared_dataset_class"] == "SYNTHETIC_SMOKE_FIXTURE"
     assert fit["plan"]["fit_sessions"] == 2 and fit["plan"]["fit_calls"] > 0
     args = dict(holdout_sha256=later_pin, fit_id=fit["fit_id"], fit_sha256=fit["fit_sha256"], memory=memory)
     result = calibration.run_evaluate(later, **args)
@@ -227,3 +228,57 @@ def test_holdout_keys_catch_overlap_and_are_market_specific(tmp_path,alias):
     assert store.get_learning("4"*64) is None
     assert len(store.list_learnings(calibration.HOLDOUT_TOPIC)) == 2
     assert calibration._commit_evaluation(store,dict(changed,underlying="BANKNIFTY"),"5"*64)
+
+
+@pytest.mark.parametrize("first_phase", ["discovery", "holdout"])
+def test_discovery_and_holdout_are_disjoint_across_experiments(cohorts, first_phase):
+    source, plan, discovery, later, discovery_pin = cohorts
+    later_pin = index(later, source, plan, (
+        ("2026-11-04", "0.10", True), ("2026-11-05", "0.15", True),
+    ))
+    memory = source / "shared.sqlite"
+    fit = calibration.run_fit(discovery, discovery_sha256=discovery_pin,
+                              holdout_sha256=later_pin, underlying="NIFTY", memory=memory)
+    def evaluate():
+        return calibration.run_evaluate(later, holdout_sha256=later_pin, fit_id=fit["fit_id"],
+                                        fit_sha256=fit["fit_sha256"], memory=memory)
+    def train_on_later():
+        return calibration.run_fit(later, discovery_sha256=later_pin, holdout_sha256="1"*64,
+                                   underlying="NIFTY", memory=memory)
+    if first_phase == "discovery":
+        assert train_on_later()["added"]
+        with pytest.raises(ValueError, match="Holdout consumption"):
+            evaluate()
+        assert not LearningStore(memory).list_learnings(calibration.RESULT_TOPIC)
+    else:
+        assert evaluate()["added"]
+        with pytest.raises(ValueError, match="overlap"):
+            train_on_later()
+        assert len(LearningStore(memory).list_learnings(calibration.FIT_TOPIC)) == 1
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_declared_class_cannot_cross_frozen_training_boundary(cohorts, mixed):
+    source, plan, discovery, later, discovery_pin = cohorts
+    options = source / "session/options.json"
+    raw = json.loads(options.read_text())
+    raw["dataset_class_claim"] = "UNVERIFIED_RESEARCH_SAMPLE"
+    options.write_text(json.dumps(raw))
+    if not mixed:
+        future = source / "session/future.json"
+        raw = json.loads(future.read_text())
+        raw["declaration"]["dataset_class_claim"] = "UNVERIFIED_RESEARCH_SAMPLE"
+        future.write_text(json.dumps(raw))
+    later_pin = index(later, source, plan, (
+        ("2026-11-04", "0.10", True), ("2026-11-05", "0.15", True),
+    ))
+    memory = source / "class.sqlite"
+    fit = calibration.run_fit(discovery, discovery_sha256=discovery_pin,
+                              holdout_sha256=later_pin, underlying="NIFTY", memory=memory)
+    with pytest.raises(ValueError, match="declared dataset class"):
+        calibration.run_evaluate(later, holdout_sha256=later_pin, fit_id=fit["fit_id"],
+                                 fit_sha256=fit["fit_sha256"], memory=memory)
+    if mixed:
+        with pytest.raises(ValueError, match="one declared dataset class"):
+            calibration.run_fit(later, discovery_sha256=later_pin, holdout_sha256=discovery_pin,
+                                underlying="NIFTY", memory=memory)

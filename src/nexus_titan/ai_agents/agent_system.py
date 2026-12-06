@@ -20,6 +20,8 @@ class AgentAssessment:
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     regime: str | None = None
     confidence_basis: str = "RULE_SCORE"
+    directional_efficiency: float | None = None
+    atr_percent: float | None = None
 
 
 def _candle_time(value):
@@ -72,6 +74,15 @@ class MarketAnalystAgent:
         if math.isclose(current_close, sma20, rel_tol=1e-12):
             return AgentAssessment("MARKET_ANALYST", "HOLD", 0.0, "No directional separation from SMA20.")
         is_uptrend = current_close > sma20
+        window = closes[-20:]
+        displacement = window[-1] - window[0]
+        path_length = sum(abs(right - left) for left, right in zip(window, window[1:]))
+        efficiency = abs(displacement) / path_length if path_length else 0.0
+        if efficiency < 0.25 or (displacement > 0) != is_uptrend:
+            return AgentAssessment("MARKET_ANALYST", "HOLD", 0.0,
+                                   "Twenty-bar direction is weak or conflicts with SMA20.",
+                                   regime="RANGING", directional_efficiency=efficiency,
+                                   atr_percent=volatility_pct)
         regime = "BULL_TREND" if is_uptrend else "BEAR_TREND"
         regime += "_HIGH_VOL" if volatility_pct > 1.5 else "_NORMAL_VOL"
         decision = "BUY" if is_uptrend else "SELL"
@@ -79,7 +90,7 @@ class MarketAnalystAgent:
         return AgentAssessment(
             "MARKET_ANALYST", decision, confidence,
             f"Regime: {regime} | Close: {current_close:.2f} vs SMA20: {sma20:.2f} | ATR%: {volatility_pct:.2f}%",
-            regime=regime,
+            regime=regime, directional_efficiency=efficiency, atr_percent=volatility_pct,
         )
 
 
@@ -92,13 +103,13 @@ class DeterministicRiskVetoAgent:
     def evaluate(
         self, capital: float, current_exposure: float, open_positions: int,
         daily_loss_pct: float, consecutive_losses: int, entry_price: float,
-        stop_price: float, spec: InstrumentSpec | None = None,
+        stop_price: float, spec: InstrumentSpec | None = None, *, current_drawdown_pct: float = 0.0,
     ) -> tuple[AgentAssessment, PreTradeRiskResult]:
         result = self.risk_manager.evaluate_order(
             capital=capital, current_exposure=current_exposure,
             current_open_positions=open_positions,
             realized_daily_loss_pct=daily_loss_pct, consecutive_losses=consecutive_losses,
-            entry_price=entry_price, stop_price=stop_price, spec=spec,
+            entry_price=entry_price, stop_price=stop_price, spec=spec, current_drawdown_pct=current_drawdown_pct,
         )
         assessment = AgentAssessment(
             "DETERMINISTIC_RISK_VETO", "BUY" if result.approved else "VETO", 1.0,
@@ -150,7 +161,7 @@ class MetaAgentCoordinator:
         self, candles: list[dict[str, float]], capital: float,
         current_exposure: float, open_positions: int, daily_loss_pct: float,
         consecutive_losses: int, stop_price: float,
-        spec: InstrumentSpec | None = None,
+        spec: InstrumentSpec | None = None, *, current_drawdown_pct: float = 0.0,
     ) -> dict[str, Any]:
         market_assessment = self.analyst.analyze(candles)
         if market_assessment.decision != "BUY":
@@ -163,7 +174,7 @@ class MetaAgentCoordinator:
         veto_assessment, risk_result = self.veto_agent.evaluate(
             capital=capital, current_exposure=current_exposure, open_positions=open_positions,
             daily_loss_pct=daily_loss_pct, consecutive_losses=consecutive_losses,
-            entry_price=entry_price, stop_price=stop_price, spec=spec,
+            entry_price=entry_price, stop_price=stop_price, spec=spec, current_drawdown_pct=current_drawdown_pct,
         )
         if not risk_result.approved:
             return {

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+from typing import get_args
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
@@ -20,9 +21,10 @@ from scripts.run_fo_session_calibration import (
 )
 from nexus_titan.research.stage60_purged_oos import REGIME_NAMES, summarize_regime_counts
 from nexus_titan.data.fo_manifest import iso_date
+from nexus_titan.data.provenance import DatasetClass
 from nexus_titan.self_improvement.engine import LearningRecord, LearningStore
 
-SCHEMA = "titan.fo.cross-batch-calibration.v1"
+SCHEMA = "titan.fo.cross-batch-calibration.v2"
 FIT_TOPIC = "fo-cross-batch-calibration-fit"
 RESULT_TOPIC = "fo-cross-batch-calibration-result"
 HOLDOUT_TOPIC = "fo-cross-batch-holdout-consumption"
@@ -50,6 +52,9 @@ def _market_cases(root, pin, market):
     cases = [row for row in report["training_cases"] if row["underlying"] == market]
     if len(cases) < MIN_DATES:
         raise ValueError("At least two inspected sessions in the selected market required")
+    classes = {claim for case in cases for claim in case["declared_dataset_classes"]}
+    if len(classes) != 1 or not classes <= set(get_args(DatasetClass)):
+        raise ValueError("Training requires one declared dataset class throughout the selected market cohort")
     return cases
 
 
@@ -71,10 +76,11 @@ def _validate_plan(plan):
     """Check stored fit economics and scope; a content hash is not authentication."""
     keys = {"schema", "fit_id", "underlying", "target", "discovery_index_sha256",
             "holdout_index_sha256", "evaluator_sha256", "discovery_sources",
-            "fit_calls", "fit_sessions", "regime_rates", "pooled_rate",
+            "declared_dataset_class", "fit_calls", "fit_sessions", "regime_rates", "pooled_rate",
             "regime_support_sessions", "strategy_promotion_authorized",
             "paper_order_authorized", "live_trading_authorized", "broker_orders_transmitted"}
     if (type(plan) is not dict or set(plan) != keys or plan["schema"] != SCHEMA
+            or plan["declared_dataset_class"] not in get_args(DatasetClass)
             or plan["underlying"] not in MARKETS
             or plan["target"] != "STAGE60_DIRECTIONAL_CALL_CORRECT"
             or any(plan[k] is not False for k in ("strategy_promotion_authorized",
@@ -130,11 +136,32 @@ def _validate_plan(plan):
         raise ValueError("Frozen fit identity mismatch")
 
 
-def _save(store, identity, topic, body):
-    return bool(store.add_learnings_once([LearningRecord(
-        identity, topic, _json(body), _digest(body), datetime.now(timezone.utc).isoformat(),
-        0.0, "Local directional calibration and negative evidence, research only.", ("research-only", topic),
-    )]))
+def _record(identity, topic, body, now):
+    return LearningRecord(identity, topic, _json(body), _digest(body), now,
+        0.0, "Local directional calibration and negative evidence, research only.", ("research-only", topic))
+
+
+def _checkpoint_phase(store, rows, market, sources, *, discovery):
+    """Check the opposite phase's original receipts and write under one SQLite lock.
+
+    Read prior-version receipts too. The shared store permits repeated discovery,
+    while the existing consumption keys keep each holdout exclusive to one fit.
+    """
+    opposite_topic = RESULT_TOPIC if discovery else FIT_TOPIC
+    source_field = "holdout_sources" if discovery else "discovery_sources"
+    fields = ("session_date", "normalized_training_sha256")
+    incoming = {(field, source[field]) for source in sources for field in fields}
+    with store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for row in db.execute("SELECT content,source FROM learnings WHERE topic=?", (opposite_topic,)):
+            prior = json.loads(row["content"])
+            if _digest(prior) != row["source"] or prior["underlying"] not in MARKETS:
+                raise ValueError("Archived calibration receipt integrity mismatch")
+            if prior["underlying"] == market and any(
+                (field, source[field]) in incoming for source in prior[source_field] for field in fields
+            ):
+                raise ValueError("Discovery and holdout evidence overlap across local experiments")
+        return bool(store._checkpoint_records(db, rows))
 
 
 def run_fit(root, *, discovery_sha256, holdout_sha256, underlying, memory):
@@ -159,13 +186,15 @@ def run_fit(root, *, discovery_sha256, holdout_sha256, underlying, memory):
             "target": "STAGE60_DIRECTIONAL_CALL_CORRECT",
             "discovery_index_sha256": discovery_pin, "holdout_index_sha256": holdout_pin,
             "evaluator_sha256": evaluator, "discovery_sources": sources,
+            "declared_dataset_class": cases[0]["declared_dataset_classes"][0],
             "fit_calls": total, "fit_sessions": len(cases), "regime_rates": rates,
             "pooled_rate": [correct + 1, total + 2] if total else None,
             "regime_support_sessions": dict(sorted(days.items())),
             "strategy_promotion_authorized": False, "paper_order_authorized": False,
             "live_trading_authorized": False, "broker_orders_transmitted": 0}
     _validate_plan(plan)
-    added = _save(LearningStore(memory), fit_id, FIT_TOPIC, plan)
+    record = _record(fit_id, FIT_TOPIC, plan, datetime.now(timezone.utc).isoformat())
+    added = _checkpoint_phase(LearningStore(memory), [record], underlying, sources, discovery=True)
     return {"status": "FROZEN_CROSS_BATCH_CALIBRATION", "fit_id": fit_id,
             "fit_sha256": _digest(plan), "plan": plan, "added": added}
 
@@ -179,11 +208,7 @@ def _commit_evaluation(store, result, identity):
     This is not independent holdout custody or a cross-database registry.
     """
     now = datetime.now(timezone.utc).isoformat()
-    def record(key, topic, body):
-        return LearningRecord(key, topic, _json(body), _digest(body), now, 0.0,
-            "Local directional calibration and negative evidence, research only.",
-            ("research-only", topic))
-    rows = [record(identity, RESULT_TOPIC, result)]
+    rows = [_record(identity, RESULT_TOPIC, result, now)]
     for source in result["holdout_sources"]:
         for field in ("session_date", "normalized_training_sha256"):
             key = _digest([HOLDOUT_SCHEMA, result["underlying"], field, source[field]])
@@ -192,9 +217,9 @@ def _commit_evaluation(store, result, identity):
                     "fit_id": result["fit_id"], "evaluation_id": identity,
                     "source": source, "strategy_promotion_authorized": False,
                     "live_trading_authorized": False}
-            rows.append(record(key, HOLDOUT_TOPIC, body))
+            rows.append(_record(key, HOLDOUT_TOPIC, body, now))
     try:
-        added = store.add_learnings_once(rows)
+        added = _checkpoint_phase(store, rows, result["underlying"], result["holdout_sources"], discovery=False)
     except ValueError as exc:
         raise ValueError("Holdout consumption or evaluation conflicts with existing local evidence") from exc
     return bool(added)
@@ -216,6 +241,8 @@ def run_evaluate(root, *, holdout_sha256, fit_id, fit_sha256, memory):
             or plan["holdout_index_sha256"] != holdout_pin):
         raise ValueError("Frozen fit, evaluator or holdout pin mismatch")
     cases = _market_cases(root, holdout_pin, plan["underlying"])
+    if cases[0]["declared_dataset_classes"][0] != plan["declared_dataset_class"]:
+        raise ValueError("Discovery and holdout declared dataset classes differ")
     sources = _sources(cases)
     discovery = plan["discovery_sources"]
     if discovery[-1]["session_date"] >= sources[0]["session_date"]:
@@ -234,6 +261,7 @@ def run_evaluate(root, *, holdout_sha256, fit_id, fit_sha256, memory):
     result = {"schema": SCHEMA, "fit_id": fit_id, "fit_sha256": fit_sha256,
               "underlying": plan["underlying"], "holdout_index_sha256": holdout_pin,
               "holdout_sources": sources, "daily": daily, "pooled": pooled, "disposition": disposition,
+              "declared_dataset_class": plan["declared_dataset_class"],
               "independent_test_verified": False, "market_data_authenticated": False,
               "options_pnl_verified": False, "strategy_promotion_authorized": False,
               "paper_order_authorized": False, "live_trading_authorized": False, "broker_orders_transmitted": 0}

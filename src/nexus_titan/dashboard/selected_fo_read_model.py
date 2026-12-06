@@ -105,6 +105,26 @@ class SelectedFOReadModel:
                 "synthetic_equity_cents":review.synthetic_equity_cents,
                 "unrealized_net_pnl_cents":review.unrealized_net_pnl_cents,
             }
+            portfolio_limit, underlying_limit = self._book.selected_fo_debit_limits()
+            debits = {"NIFTY": 0, "BANKNIFTY": 0}
+            for order in s.orders:
+                parts = (order.paid_notional_cents, order.entry_fees_cents, order.open_hold_cents)
+                if any(type(value) is not int or value < 0 for value in parts):
+                    raise ValueError("Invalid selected entry debit")
+                debits[order.underlying] += sum(parts)
+            if (sum(debits.values()) != s.gross_entry_commitment_cents
+                    or s.gross_entry_commitment_cents > portfolio_limit
+                    or any(debit > underlying_limit for debit in debits.values())):
+                raise ValueError("Selected account allocation mismatch")
+            result["account"]["gross_entry_allocation"] = {
+                "portfolio_limit_cents": portfolio_limit,
+                "portfolio_remaining_cents": portfolio_limit - s.gross_entry_commitment_cents,
+                "per_underlying_limit_cents": underlying_limit,
+                "by_underlying": {
+                    market: {"committed_cents": debit, "remaining_cents": underlying_limit - debit}
+                    for market, debit in debits.items()
+                },
+            }
             closed = [o for o in s.orders if o.filled_quantity and not o.open_quantity and not o.open_hold_cents]
             result["closed_order_diagnostics"] = {
                 "closed_orders": len(closed),

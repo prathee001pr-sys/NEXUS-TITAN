@@ -6,6 +6,7 @@ windows inside that phase's dates have labels. The caller supplies no scores.
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
+from importlib.util import find_spec
 import json
 
 from nexus_titan.ai_agents.agent_system import MarketAnalystAgent
@@ -13,9 +14,22 @@ from nexus_titan.data.fo_pilot import JAN_DAYS, read_pilot
 from nexus_titan.research.fo_regime_review import _digest
 from nexus_titan.self_improvement.engine import LearningRecord, LearningStore
 
-SCHEMA = "titan.fo.market-analyst-study.v1"
+SCHEMA = "titan.fo.market-analyst-study.v2"
 DATES = {"fit": JAN_DAYS[:4], "validate": JAN_DAYS[4:6], "audit": JAN_DAYS[6:]}
 MIN_CALLS = 30
+
+
+def _protocol_sha256():
+    """Bind the analyst, indicators, source reader and scoring implementation."""
+    pins = {}
+    for module in (__name__, "nexus_titan.ai_agents.agent_system",
+                   "nexus_titan.research.indicators", "nexus_titan.data.fo_pilot"):
+        spec = find_spec(module)
+        source = spec.loader.get_source(module) if spec and spec.loader else None
+        if source is None:
+            raise ValueError("Market analyst protocol source unavailable")
+        pins[module] = _digest(source)
+    return _digest(pins)
 
 
 def _observe(contracts, bars, dates, *, day_groups=None):
@@ -73,7 +87,7 @@ def _fit(groups):
     rates = {k: [v["hits"] + 1, v["n"] + 2] for k, v in groups.items() if v["n"] >= MIN_CALLS}
     weak = [k for k in rates if 2 * groups[k]["hits"] < groups[k]["n"]]
     withheld = min(weak, key=lambda k: (Fraction(groups[k]["hits"], groups[k]["n"]), k), default=None)
-    return {"laplace_rates": rates, "abstain_regime": withheld, "baseline": "SMA20_ATR14",
+    return {"laplace_rates": rates, "abstain_regime": withheld, "baseline": "SMA20_ATR14_DIRECTIONAL_EFFICIENCY20",
             "candidate": "ABSTAIN_ONE_DISCOVERY_REGIME",
             "hypothesis": "Withholding the weakest discovery regime improves next-minute directional hit rate.",
             "minimum_removed_and_retained": MIN_CALLS, "minimum_retained_fraction": "1/2",
@@ -203,7 +217,8 @@ def _learning_review(discovery, validation, audit):
     }
     # Use semantic cohort identities instead of file hashes so byte-order aliases
     # cannot turn the same experiment into a new learning observation.
-    identity = _digest([content["schema"], content["profile"], content["fit_cohort_sha256"],
+    content["protocol_sha256"] = discovery.get("protocol_sha256")
+    identity = _digest([content["schema"], content["protocol_sha256"], content["profile"], content["fit_cohort_sha256"],
                         validation["cohort_sha256"], audit["cohort_sha256"]])
     return identity, content
 
@@ -266,7 +281,8 @@ def _day_robustness(discovery, validation, audit, by_phase):
               "independent_test_verified": False, "strategy_promotion_authorized": False,
               "paper_order_authorized": False, "live_trading_authorized": False,
               "broker_orders_transmitted": 0}
-    identity = _digest([report["schema"], report["profile"], report["fit_cohort_sha256"],
+    report["protocol_sha256"] = discovery.get("protocol_sha256")
+    identity = _digest([report["schema"], report["protocol_sha256"], report["profile"], report["fit_cohort_sha256"],
                         validation["cohort_sha256"], audit["cohort_sha256"]])
     return identity, report
 
@@ -276,6 +292,7 @@ def run_study(path, profile, memory, phase, *, csv_sha256=None):
         raise ValueError("Unsupported study scope")
     contracts, bars, _, pin = read_pilot(path, profile, csv_sha256=csv_sha256)
     store = LearningStore(memory)
+    protocol = _protocol_sha256()
     parents = []
     receipts = []
     fit = None
@@ -287,8 +304,8 @@ def run_study(path, profile, memory, phase, *, csv_sha256=None):
         if not all(s["labels"] > 0 for s in sessions.values()):
             raise ValueError("Each expected contract and session needs a labeled window")
         cohort = _digest({key: row["observation_sha256"] for key, row in sessions.items()})
-        identity = _digest([SCHEMA, profile, pin, step])
-        record = {"schema": SCHEMA, "profile": profile, "source_sha256": pin, "phase": step,
+        identity = _digest([SCHEMA, protocol, profile, pin, step])
+        record = {"schema": SCHEMA, "protocol_sha256": protocol, "profile": profile, "source_sha256": pin, "phase": step,
                   "cohort_sha256": cohort, "parent_ids": list(parents), "dates": [d.isoformat() for d in dates],
                   "sessions": sessions, "by_regime": groups, "independent_test_verified": False,
                   "strategy_promotion_authorized": False, "paper_order_authorized": False,

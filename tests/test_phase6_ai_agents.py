@@ -75,3 +75,16 @@ class AIAgentSystemTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_choppy_series_abstains_and_bull_path_obeys_drawdown():
+    coordinator = MetaAgentCoordinator()
+    def rows(prices):
+        return [{"open": p, "high": p + 1, "low": p - 1, "close": p, "volume": 1000}
+                for p in prices]
+    choppy = coordinator.analyst.analyze(rows([100, 101] * 10))
+    assert choppy.decision == "HOLD" and choppy.directional_efficiency < 0.25
+    rising = rows(range(100, 125))
+    result = coordinator.process_cycle(rising, 50000, 0, 0, 0, 0, 120, current_drawdown_pct=11)
+    assert result["action"] == "VETO" and "drawdown" in result["reason"].lower()
+    assert result["analyst_assessment"].directional_efficiency == 1.0

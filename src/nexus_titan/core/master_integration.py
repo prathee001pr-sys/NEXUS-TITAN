@@ -37,6 +37,7 @@ from nexus_titan.simulation.execution_simulator import (
     simulate_execution,
 )
 from nexus_titan.virtual.order_manager import (
+    PaperAdmissionDenied,
     OrderState,
     TradingMode,
     VirtualAccount,
@@ -101,6 +102,7 @@ class MasterTradingOrchestrator:
         expected_edge_bps: float, target_price: float | None = None,
         virtual_account: VirtualAccount | None = None, stage_virtual_order: bool = False,
         instrument_type: str = "FUTURES", max_evidence_age_seconds: int = 300,
+        client_order_id: str | None = None,
     ) -> MasterCycleResult:
         """Verify payload integrity/freshness before adapting specialist evidence.
 
@@ -145,7 +147,7 @@ class MasterTradingOrchestrator:
             state=state, specialist_evidence=verified, risk_request=risk_request,
             execution_request=execution_request, expected_edge_bps=expected_edge_bps,
             target_price=target_price, virtual_account=virtual_account,
-            stage_virtual_order=stage_virtual_order, instrument_type=instrument_type,
+            stage_virtual_order=stage_virtual_order, instrument_type=instrument_type, client_order_id=client_order_id,
         )
 
     def run_cycle_from_evidence(
@@ -153,7 +155,7 @@ class MasterTradingOrchestrator:
         risk_request: RiskRequest | None, execution_request: ExecutionRequest | None,
         expected_edge_bps: float, target_price: float | None = None,
         virtual_account: VirtualAccount | None = None, stage_virtual_order: bool = False,
-        instrument_type: str = "FUTURES",
+        instrument_type: str = "FUTURES", client_order_id: str | None = None,
     ) -> MasterCycleResult:
         """Run the master cycle from validated role evidence, never inferred signals."""
         proposals = adapt_specialist_evidence(specialist_evidence)
@@ -161,7 +163,7 @@ class MasterTradingOrchestrator:
             state=state, proposals=proposals, risk_request=risk_request,
             execution_request=execution_request, expected_edge_bps=expected_edge_bps,
             target_price=target_price, virtual_account=virtual_account,
-            stage_virtual_order=stage_virtual_order, instrument_type=instrument_type,
+            stage_virtual_order=stage_virtual_order, instrument_type=instrument_type, client_order_id=client_order_id,
         )
 
     def run_cycle(
@@ -175,7 +177,7 @@ class MasterTradingOrchestrator:
         target_price: float | None = None,
         virtual_account: VirtualAccount | None = None,
         stage_virtual_order: bool = False,
-        instrument_type: str = "FUTURES",
+        instrument_type: str = "FUTURES", client_order_id: str | None = None,
     ) -> MasterCycleResult:
         """Evaluate one complete deterministic cycle without transmitting orders."""
         if type(stage_virtual_order) is not bool:
@@ -255,6 +257,7 @@ class MasterTradingOrchestrator:
                     symbol=symbol, pipeline=pipeline_result, red_team=red_team,
                     execution=execution, risk_request=risk_request,
                     account=virtual_account, instrument_type=instrument_type, target_price=target_price,
+                    client_order_id=client_order_id,
                 )
 
             return self._finish(
@@ -286,7 +289,7 @@ class MasterTradingOrchestrator:
     def _stage_manual_virtual_order(
         self, *, symbol: str, pipeline: PipelineResult, red_team: RedTeamReport,
         execution: ExecutionResult, risk_request: RiskRequest,
-        account: VirtualAccount | None, instrument_type: str, target_price: float | None,
+        account: VirtualAccount | None, instrument_type: str, target_price: float | None, client_order_id: str | None,
     ) -> MasterCycleResult:
         assert account is not None
         permission = self.core.authorize(Action.PAPER_TRADE)
@@ -310,17 +313,24 @@ class MasterTradingOrchestrator:
             )
         if instrument_type not in {"EQUITY_DELIVERY", "EQUITY_INTRADAY", "FUTURES", "OPTIONS"}:
             raise ValueError("unsupported virtual instrument_type")
-        order = account.submit_order(
-            symbol=symbol,
-            side=risk_request.side,
-            quantity=execution.filled_quantity,
-            order_type="MARKET",
-            entry_price=risk_request.entry_price,
-            stop_price=risk_request.stop_price,
-            target_price=target_price,
-            instrument_type=instrument_type,
-            lot_size=risk_request.lot_size,
-        )
+        try:
+            order = account.submit_order(
+                symbol=symbol,
+                side=risk_request.side,
+                quantity=execution.filled_quantity,
+                order_type="MARKET",
+                entry_price=risk_request.entry_price,
+                stop_price=risk_request.stop_price,
+                target_price=target_price,
+                instrument_type=instrument_type,
+                lot_size=risk_request.lot_size,
+                client_order_id=client_order_id,
+            )
+        except PaperAdmissionDenied as denial:
+            return self._finish(
+                symbol, MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED, pipeline,
+                red_team, execution, None, None, (str(denial),),
+            )
         if order.state is not OrderState.PENDING_APPROVAL:
             return self._finish(
                 symbol, MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED, pipeline,

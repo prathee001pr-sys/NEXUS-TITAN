@@ -105,6 +105,13 @@ async function main() {
   await load("agentFile", study);
   assert.equal(e("agentScores").textContent, "0.3000 / 0.2500");
   assert.equal(e("agentVerdict").textContent, "Rejected");
+  assert.equal(e("agentProtocol").textContent, "Legacy receipt");
+  const versioned = {...study, schema: "titan.fo.market-analyst-study.v2", protocol_sha256: "d".repeat(64)};
+  await load("agentFile", versioned);
+  assert.equal(e("agentProtocol").textContent, "d".repeat(16));
+  await load("agentFile", {...versioned, protocol_sha256: "invalid"});
+  assert.equal(e("agentProtocol").textContent, "—");
+  assert.equal(e("agentError").hidden, false);
   await load("agentFile", {...study, independent_test_verified: true});
   assert.equal(e("agentScores").textContent, "—");
   assert.equal(e("agentError").hidden, false);

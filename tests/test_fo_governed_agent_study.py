@@ -244,3 +244,27 @@ def test_daily_robustness_rejects_pooled_success_with_day_reversal():
         _day_robustness(discovery, v, a, {"validate": valid, "audit": audit})
     a = receipt(audit, "e")
     assert _day_robustness(discovery, v, a, {"validate": valid, "audit": audit})[1]["disposition"] == "FURTHER_PRIVATE_RESEARCH_ONLY"
+
+
+def test_updated_analyst_must_refit_and_preserves_prior_cohort_usage(tmp_path, monkeypatch):
+    import nexus_titan.research.fo_agent_study as study
+    path, db = tmp_path / "fixture.csv", tmp_path / "memory.sqlite"
+    pin = tape(path)
+    def phase(step):
+        return study.run_study(path, "NIFTY", db, step, csv_sha256=pin)
+    first = phase("fit")
+    phase("validate")
+    old_audit = phase("audit")
+    monkeypatch.setattr(study, "_protocol_sha256", lambda: "f"*64)
+    with pytest.raises(ValueError, match="prerequisite"):
+        phase("validate")
+    current = phase("fit")
+    phase("validate")
+    new_audit = phase("audit")
+    assert current["record_id"] != first["record_id"]
+    assert current["cohort_sha256"] == first["cohort_sha256"]
+    assert current["prior_distinct_registrations_in_this_store"] == 1
+    assert new_audit["learning_review_id"] != old_audit["learning_review_id"]
+    assert new_audit["day_robustness_id"] != old_audit["day_robustness_id"]
+    assert new_audit["learning_review"]["protocol_sha256"] == current["protocol_sha256"]
+    assert LearningStore(db).get_learning(old_audit["record_id"]).source == old_audit["record_sha256"]

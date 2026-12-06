@@ -470,11 +470,13 @@ class Stage55IsolatedSyntheticExecutionBook:
             if marker is not None or proofs:
                 raise Stage55SyntheticBookBlocked("Mandatory F&O boundary cannot be omitted")
             return
-        if marker != (self._scope, boundary.digest):
+        boundary_digest = boundary.digest
+        if marker != (self._scope, boundary_digest):
             raise Stage55SyntheticBookBlocked("Mandatory F&O boundary missing or changed")
         rows = conn.execute("SELECT seq,operation_id,kind,order_id,symbol,qty,price_cents,fee_cents,fee_buffer_cents,previous_sha FROM execution_events WHERE kind!='CANCEL' ORDER BY seq LIMIT ?", (_MAX_EVENTS+1,)).fetchall()
         if set(proofs) != {r[0] for r in rows}:
             raise Stage55SyntheticBookBlocked("Synthetic F&O risk journal coverage mismatch")
+        order_symbols = {k: v["symbol"] for k, v in orders.items()}
         try:
             for seq, op, kind, oid, sym, qty, price, fee, buffer, prev in rows:
                 if kind=='CLOSE':
@@ -487,10 +489,9 @@ class Stage55IsolatedSyntheticExecutionBook:
                     continue
                 permit = SyntheticFORiskPermit.decode(proofs[seq])
                 operation = SyntheticFOOperation(kind, op, oid, sym, qty, price, fee, buffer)
-                boundary.verify(permit, operation, scope=self._scope, revision=seq-1,
+                boundary._verify_for_digest(permit, operation, boundary_digest=boundary_digest, scope=self._scope, revision=seq-1,
                                 tip=prev, risk_revision=permit.risk_revision, now_epoch=permit.issued_epoch)
-                boundary.review(operation, permit.telemetry, permit.issued_epoch, False,
-                                {k: v['symbol'] for k, v in orders.items()})
+                boundary.review(operation, permit.telemetry, permit.issued_epoch, False, order_symbols)
         except (SyntheticFORiskBlocked, ValueError, TypeError) as exc:
             raise Stage55SyntheticBookBlocked("Synthetic F&O risk journal verification failed") from exc
 
@@ -630,6 +631,14 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked("Synthetic open-order reserves disagree")
         return orders, cash, reserved, paid_notional, paid_fees, len(events), previous
 
+    def selected_fo_debit_limits(self) -> tuple[int, int]:
+        """Gross lifetime entry limits in cents, for the portfolio and each underlying."""
+        if self._fo_boundary is None:
+            raise Stage55SyntheticBookBlocked("Selected F&O boundary required")
+        policy = self._fo_boundary.policy
+        return (self.starting_cents * policy.max_portfolio_debit_bps // 10000,
+                self.starting_cents * policy.max_per_underlying_debit_bps // 10000)
+
     def _check_fo_capital(self, orders, cash, reserved):
         """Selected account's gross paid premium + fees + open holds, under lock."""
         boundary = self._fo_boundary
@@ -637,7 +646,8 @@ class Stage55IsolatedSyntheticExecutionBook:
             return
         # Closing proceeds never replenish the originally reviewed allocation.
         committed = sum(o['paid_notional']+o['fee_spent'] for o in orders.values())+reserved
-        if committed * 10000 > self.starting_cents * boundary.policy.max_portfolio_debit_bps:
+        portfolio_limit, underlying_limit = self.selected_fo_debit_limits()
+        if committed > portfolio_limit:
             raise Stage55SyntheticBookBlocked("Selected F&O account committed-capital limit exceeded")
         markets = {}
         for spec in boundary.instruments:
@@ -656,8 +666,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             if units > spec.quantity:
                 raise Stage55SyntheticBookBlocked("Selected research allocation already committed")
             markets[spec.underlying] = markets.get(spec.underlying, 0) + debit
-        if any(debit * 10000 > self.starting_cents * boundary.policy.max_per_underlying_debit_bps
-               for debit in markets.values()):
+        if any(debit > underlying_limit for debit in markets.values()):
             raise Stage55SyntheticBookBlocked("Selected F&O underlying committed-capital limit exceeded")
 
     def _validated_clock_epoch(self) -> int:

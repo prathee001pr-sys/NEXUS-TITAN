@@ -329,3 +329,56 @@ def test_invalid_drift_windows_and_journal_tamper():
     memory._journal.pop()
     with pytest.raises(Stage73Blocked, match="integrity"):
         memory.review_drift(**drift_args())
+
+
+def test_walk_forward_blend_uses_only_available_labels_and_reports_degradation():
+    memory = Stage73FOExperienceMemory()
+    for i in range(5):
+        add(memory, i, "A", 1)
+        add(memory, i, "B", 0)
+    # The second result arrives at the third decision and cannot train its weight.
+    resolve(memory, 0)
+    resolve(memory, 1, when=START + timedelta(minutes=20))
+    resolve(memory, 2)
+    resolve(memory, 3, False)
+    resolve(memory, 4, False)
+    review = memory.compare(champion="A", challenger="B", underlying="NIFTY", min_paired_samples=2)
+    row, = review.walk_forward_blends
+    assert (row.underlying, row.regime, row.horizon_seconds) == ("NIFTY", "TREND", 300)
+    assert (row.selected_pairs, row.scored_pairs) == (5, 2)
+    assert row.mean_champion_weight == pytest.approx((1+.75)/2)
+    assert row.blend_brier == pytest.approx((1+.75**2)/2)
+    assert row.equal_weight_brier == .25 and row.challenger_brier == 0
+    assert row.blend_brier > row.equal_weight_brier
+    assert not review.model_weights_updated and not review.paper_order_authorized
+
+
+def test_regime_and_market_histories_stay_separate_and_alias_cannot_add_support():
+    memory = Stage73FOExperienceMemory()
+    for i, (market, regime) in enumerate([("NIFTY", "TREND")]*3 + [("BANKNIFTY", "TREND"), ("NIFTY", "RANGE")]):
+        r = stage72(i, market)
+        add(memory, i, "A", .5, report=r, regime=regime)
+        add(memory, i, "B", .9, report=r, regime=regime)
+        resolve(memory, i)
+    with pytest.raises(Stage73Blocked, match="another episode"):
+        add(memory, 100, "B", .9, report=stage72(0))
+    report = memory.compare(champion="A", challenger="B", min_paired_samples=2)
+    assert not report.research_review_suggested
+    assert "SEPARATE_UNDERLYING_REVIEWS_REQUIRED" in report.blockers
+    assert {(r.underlying, r.regime): r.scored_pairs for r in report.walk_forward_blends} == {
+        ("NIFTY", "TREND"): 1, ("BANKNIFTY", "TREND"): 0, ("NIFTY", "RANGE"): 0}
+    assert memory.compare(champion="A", challenger="B", underlying="NIFTY", min_paired_samples=2).paired_count == 4
+
+
+def test_unresolved_first_pair_occupies_its_window_before_any_label_selection():
+    memory = Stage73FOExperienceMemory()
+    for i, minute in enumerate((0, 2, 10, 20)):
+        r = replace(stage72(i), observation_time=START + timedelta(minutes=minute))
+        for model in ("A", "B"):
+            add(memory, i, model, .5, report=r)
+        if i:
+            resolve(memory, i)
+    report = memory.compare(champion="A", challenger="B", min_paired_samples=2)
+    row, = report.walk_forward_blends
+    assert (row.selected_pairs, row.overlapping_pairs_excluded, row.scored_pairs) == (3, 1, 0)
+    assert report.unresolved_count == 1 and row.blend_brier is None

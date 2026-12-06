@@ -38,6 +38,10 @@ def test_selected_account_separate_from_legacy(tmp_path):
     after=env["book"].snapshot_local_synthetic_portfolio()
     status=service.get_system_telemetry()["selected_fo"]
     assert status["account"]["initial_cents"]==before.initial_cents
+    allocation = status["account"]["gross_entry_allocation"]
+    assert allocation["by_underlying"]["NIFTY"]["committed_cents"] == after.reserved_cents
+    assert allocation["by_underlying"]["BANKNIFTY"]["committed_cents"] == 0
+    assert allocation["portfolio_limit_cents"] - allocation["portfolio_remaining_cents"] == after.reserved_cents
     assert status["account"]["reserved_cents"]==after.reserved_cents>0
     assert status["account"]["available_cents"]==after.available_cents
     assert status["combined_legacy_account_cash_cents"] is None
@@ -120,6 +124,11 @@ def test_closed_trade_scorecard_actual_replayed_positions(tmp_path):
     close(env, request(env, pe, bid=500, op="final-pe"))
     snap = env["book"].snapshot_local_synthetic_portfolio()
     result = view.snapshot()
+    allocation = result["account"]["gross_entry_allocation"]
+    for market, debit in allocation["by_underlying"].items():
+        assert debit["committed_cents"] == sum(
+            o.paid_notional_cents + o.entry_fees_cents for o in snap.orders if o.underlying == market)
+        assert debit["remaining_cents"] == allocation["per_underlying_limit_cents"] - debit["committed_cents"]
     score = result["closed_trade_scorecard"]
     overall = score["overall"]
     assert overall["completed_trades"] == 2
