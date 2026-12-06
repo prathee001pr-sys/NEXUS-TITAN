@@ -73,6 +73,9 @@ def test_study_restart_freezes_fit_and_counts_alias_reuse(tmp_path):
     day_lesson = LearningStore(db).get_learning(audit["day_robustness_id"])
     assert json.loads(day_lesson.content) == audit["day_robustness"]
     assert day_lesson.source == audit["day_robustness_sha256"]
+    assert replay["day_robustness"]["meta_learning"] == alias_audit["day_robustness"]["meta_learning"]
+    assert not audit["day_robustness"]["meta_learning"]["paper_order_authorized"]
+    assert audit["day_robustness"]["directional_regime_mix_total_variation"] == {"validate": 0.0, "audit": 0.0}
     assert len(LearningStore(db).list_learnings(topic="fo-market-analyst-day-robustness")) == 1
 
 
@@ -268,3 +271,59 @@ def test_updated_analyst_must_refit_and_preserves_prior_cohort_usage(tmp_path, m
     assert new_audit["day_robustness_id"] != old_audit["day_robustness_id"]
     assert new_audit["learning_review"]["protocol_sha256"] == current["protocol_sha256"]
     assert LearningStore(db).get_learning(old_audit["record_id"]).source == old_audit["record_sha256"]
+
+
+def _omega_phases(validation, audit):
+    def row(scores, n=60):
+        return {"matched_calls": n, "total_directional_calls": 60,
+                "brier": dict(zip(("neutral", "pooled", "rule", "fitted"), scores))}
+    return {
+        "validate": {"cohort_sha256": "a"*64, "days": {
+            str(i): row(scores, n) for i, (scores, n) in enumerate(validation)}},
+        "audit": {"cohort_sha256": "b"*64, "days": {
+            str(i): row(scores, n) for i, (scores, n) in enumerate(audit)}},
+    }
+
+
+def test_omega_meta_selection_frozen_and_rejects_audit_reversal():
+    from nexus_titan.research.fo_agent_study import _meta_learning_review
+    good = ((.25, .22, .21, .10), 60)
+    bad = ((.25, .22, .21, .40), 60)
+    success = _meta_learning_review(_omega_phases([good, good], [good, good]))
+    reversal = _meta_learning_review(_omega_phases([good, good], [good, bad]))
+    assert success["selected_method"] == reversal["selected_method"] == "fitted"
+    assert success["disposition"] == "FURTHER_PRIVATE_RESEARCH_ONLY"
+    assert reversal["disposition"] == "REJECT"
+    assert reversal["audit_days"]["1"]["alternative_minus_selected_brier"]["rule"] < 0
+    assert not reversal["strategy_promotion_authorized"]
+    assert not reversal["live_trading_authorized"]
+
+
+def test_omega_minimax_prevents_one_bad_validation_day_and_ties_keep_baseline():
+    from nexus_titan.research.fo_agent_study import _meta_learning_review
+    first = ((.25, .20, .22, .01), 60)
+    second = ((.25, .20, .22, .30), 60)
+    result = _meta_learning_review(_omega_phases([first, second], [second]))
+    assert result["selected_method"] == "pooled"
+    assert result["disposition"] == "BASELINE_RETAINED"
+    tie = ((.25, .25, .25, .25), 60)
+    assert _meta_learning_review(_omega_phases([tie], [tie]))["selected_method"] == "neutral"
+
+
+def test_omega_insufficient_coverage_never_confers_research_success():
+    from nexus_titan.research.fo_agent_study import _meta_learning_review
+    good = ((.25, .22, .21, .10), 60)
+    thin = ((.25, .22, .21, .10), 2)
+    assert _meta_learning_review(_omega_phases([good, thin], [good]))["selected_method"] is None
+    result = _meta_learning_review(_omega_phases([good], [good, thin]))
+    assert result["selected_method"] == "fitted"
+    assert result["disposition"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_omega_directional_regime_mix_shift():
+    from nexus_titan.research.fo_agent_study import _regime_mix_shift
+    fit = {"a": {"n": 50}, "b": {"n": 50}}
+    assert _regime_mix_shift(fit, {"a": {"n": 100}, "b": {"n": 100}}) == 0
+    assert _regime_mix_shift(fit, {"a": {"n": 100}}) == .5
+    assert _regime_mix_shift(fit, {"c": {"n": 100}}) == 1
+    assert _regime_mix_shift(fit, {}) is None
