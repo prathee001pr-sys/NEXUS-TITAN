@@ -102,13 +102,24 @@ class LLMResearchService:
         """
         if reviewer is None or reviewer is self.provider or self.provider is None:
             raise ValueError("Two distinct research provider instances are required.")
-        primary_config = getattr(self.provider, "config", None)
-        reviewer_config = getattr(reviewer, "config", None)
-        if primary_config is not None and reviewer_config is not None:
-            first = (primary_config.base_url.rstrip("/"), primary_config.model)
-            second = (reviewer_config.base_url.rstrip("/"), reviewer_config.model)
-            if first == second:
-                raise ValueError("Research model endpoint and model must differ.")
+        def provider_metadata(provider):
+            config = getattr(provider, "config", None)
+            if config is None:
+                return {"model": None, "endpoint_sha256": None,
+                        "identity_status": "UNATTESTED_ADAPTER"}
+            endpoint, model = config.base_url, config.model
+            if (type(endpoint) is not str or not endpoint.strip()
+                    or type(model) is not str or not model.strip() or len(model) > 200):
+                raise ValueError("Invalid research provider metadata")
+            endpoint = endpoint.rstrip("/")
+            if not endpoint.endswith("/chat/completions"):
+                endpoint += "/chat/completions"
+            return {"model": model, "endpoint_sha256": hashlib.sha256(endpoint.encode("utf-8")).hexdigest(),
+                    "identity_status": "CONFIGURED_NOT_ATTESTED"}
+
+        first, second = provider_metadata(self.provider), provider_metadata(reviewer)
+        if first["endpoint_sha256"] is not None and first == second:
+            raise ValueError("Research model endpoint and model must differ.")
         selected, prompt = self._prepare(documents)
         primary = self._request(self.provider, prompt)
         secondary = self._request(reviewer, prompt)
@@ -128,6 +139,8 @@ class LLMResearchService:
             "schema": "titan.evolve.multi-model-research.v1",
             "input_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
             "document_count": len(selected),
+            "primary_provider": first, "reviewer_provider": second,
+            "prompt_schema_sha256": hashlib.sha256(_SYSTEM.encode("utf-8")).hexdigest(),
             "primary_summary": primary["summary"],
             "reviewer_summary": secondary["summary"],
             "comparisons": comparisons,
@@ -139,11 +152,13 @@ class LLMResearchService:
             "live_trading_authorized": False,
             "broker_orders_transmitted": 0,
         }
-        record = self.engine.learn(
-            topic="llm-multi-model-research-review",
-            content=json.dumps(result, ensure_ascii=False, allow_nan=False),
-            source="llm-multi-model:" + result["input_sha256"],
-            evidence="Unverified model comparison; no approval or execution authority.",
-            confidence=0.0, tags=("llm-assisted", "unverified", "research"),
-        )
-        return {**result, "learning_id": record.learning_id}
+        from .engine import LearningRecord, _now, _skill_digest, _skill_json
+
+        digest = _skill_digest(result)
+        identity = "multi-model-review:" + digest
+        record = LearningRecord(
+            identity, "llm-multi-model-research-review", _skill_json(result), digest, _now(), 0.0,
+            "Unverified model comparison; no approval or execution authority.",
+            ("llm-assisted", "unverified", "research"))
+        added = self.engine.store.add_learnings_once([record])
+        return {**result, "learning_id": identity, "added": bool(added)}
