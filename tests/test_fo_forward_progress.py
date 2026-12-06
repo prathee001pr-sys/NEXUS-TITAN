@@ -241,3 +241,48 @@ def test_forward_extension_portable_cli_and_missing_pair(tmp_path):
                             cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["index_extension"]["appended_sessions"] == 1
+
+
+def _source_class(root, record, label):
+    path = root/record["session_date"]/"claim.json"
+    body = json.loads(path.read_bytes())
+    body["source_class"] = label
+    record["record_sha256"] = write(path,body)
+
+
+@pytest.mark.parametrize("first_operator", [False, True])
+def test_mixed_qa_and_operator_sources_block_cash_aggregation(tmp_path,first_operator):
+    plan,pin = setup(tmp_path)
+    a = claim(tmp_path,plan,pin,"2026-12-04")
+    b = claim(tmp_path,plan,pin,"2026-12-07",opening=9900)
+    _source_class(tmp_path,a if first_operator else b,"OPERATOR_DECLARED_PAPER")
+    with pytest.raises(ValueError,match="Mixed source"):
+        inspect(tmp_path,pin,[a,b],"2026-12-07T18:00:00+05:30")
+
+
+def test_operator_only_is_labelled_but_not_authenticated(tmp_path):
+    plan,pin = setup(tmp_path)
+    a = claim(tmp_path,plan,pin,"2026-12-04")
+    _source_class(tmp_path,a,"OPERATOR_DECLARED_PAPER")
+    r = inspect(tmp_path,pin,[a],"2026-12-04T18:00:00+05:30")
+    assert r["source_class"] == "OPERATOR_DECLARED_PAPER"
+    assert r["source_class_authenticated"] is False
+    assert r["forward_paper_performance_verified"] is False
+    assert r["contiguous_claimed_net_pnl_paise"] == -100
+
+
+def test_append_only_extension_cannot_switch_source_class(tmp_path):
+    _,pin,a,b,prior,_ = _extension_fixture(tmp_path)
+    _source_class(tmp_path,b,"OPERATOR_DECLARED_PAPER")
+    current = index(tmp_path,pin,[a,b])
+    with pytest.raises(ValueError,match="Mixed source"):
+        runner.inspect_extension(tmp_path,plan_sha256=pin,index_sha256=current,
+            as_of="2026-12-07T18:00:00+05:30",previous_index_sha256=prior,
+            previous_as_of="2026-12-04T18:00:00+05:30")
+
+
+def test_empty_forward_inventory_does_not_claim_source_class(tmp_path):
+    _,pin = setup(tmp_path)
+    report = inspect(tmp_path,pin,[],"2026-12-04T10:00:00+05:30")
+    assert report["source_class"] is None
+    assert report["source_class_authenticated"] is False

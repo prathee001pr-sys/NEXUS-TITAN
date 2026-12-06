@@ -146,6 +146,10 @@ def inspect_progress(root, *, plan_sha256, index_sha256, as_of, _index_filename=
     pins, seen = _load_index(root, index_sha256, plan_sha256, schedule, filename=_index_filename)
     claims = {day: _claim(root, day, pin, plan, plan_sha256, schedule[day][1], now, seen)
               for day, pin in pins.items()}
+    source_classes = {row["source_class"] for row in claims.values()}
+    if len(source_classes) > 1:
+        raise ValueError("Mixed source classes require separate forward trials")
+    source_class = next(iter(source_classes), None)
     days = []
     missing, pending = [], []
     prefix = True
@@ -195,6 +199,7 @@ def inspect_progress(root, *, plan_sha256, index_sha256, as_of, _index_filename=
                 "IN_PROGRESS_UNVERIFIED" if pending else "ALL_DECLARED_SESSIONS_RECORDED_UNVERIFIED"),
             "plan_sha256": plan_sha256, "index_sha256": index_sha256,
             "underlying": plan["underlying"], "scheduled_sessions": len(schedule),
+            "source_class": source_class, "source_class_authenticated": False,
             "due_sessions": due, "recorded_sessions": len(claims), "missing_due_dates": missing,
             "not_due_dates": pending, "review_required_sessions": review,
             "contiguous_flat_clean_sessions": prefix_count,
