@@ -89,3 +89,35 @@ def test_single_model_output_drops_unexpected_authority_fields(tmp_path):
     result = LLMResearchService(engine(tmp_path), FakeProvider(["finding"])).synthesize(docs())
     assert "live_trading_authorized" not in result and "unexpected" not in result
     assert result["verification_status"] == "UNVERIFIED_REQUIRES_HUMAN_REVIEW"
+
+
+def test_model_review_replay_is_content_addressed_and_provenance_bound(tmp_path):
+    from types import SimpleNamespace
+    e = engine(tmp_path)
+    primary = FakeProvider(["finding"])
+    reviewer = FakeProvider(["different"])
+    primary.config = SimpleNamespace(base_url="https://example.test/v1", model="first", api_key="not-for-storage")
+    reviewer.config = SimpleNamespace(base_url="https://example.test/v1", model="second", api_key="not-for-storage")
+    service = LLMResearchService(e, primary)
+    first = service.cross_review(docs(), reviewer)
+    assert first["added"] and first["primary_provider"]["model"] == "first"
+    assert first["reviewer_provider"]["model"] == "second"
+    record = e.store.get_learning(first["learning_id"])
+    assert "not-for-storage" not in record.content
+    assert "example.test" not in record.content
+    replay = LLMResearchService(TitanEvolveEngine(LearningStore(e.store.db_path)), primary).cross_review(docs(), reviewer)
+    assert replay == {**first, "added": False}
+    reviewer.findings = ["new result"]
+    later = service.cross_review(docs(), reviewer)
+    assert later["added"] and later["learning_id"] != first["learning_id"]
+    assert len(e.store.list_learnings(topic="llm-multi-model-research-review")) == 2
+
+
+def test_same_canonical_model_endpoint_is_rejected(tmp_path):
+    from types import SimpleNamespace
+    primary, reviewer = FakeProvider(["first"]), FakeProvider(["second"])
+    primary.config = SimpleNamespace(base_url="https://example.test/v1/", model="same")
+    reviewer.config = SimpleNamespace(base_url="https://example.test/v1/chat/completions", model="same")
+    with pytest.raises(ValueError, match="must differ"):
+        LLMResearchService(engine(tmp_path), primary).cross_review(docs(), reviewer)
+    assert not primary.calls and not reviewer.calls

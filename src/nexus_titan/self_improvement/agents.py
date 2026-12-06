@@ -623,6 +623,38 @@ class EvolutionAgentCoordinator:
         context.shared["final_outcomes"] = outcomes
         return outcomes
 
+    def run_improvement_review(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Dispatch only the three existing local review operations.
+
+        This deliberately bypasses the general agent cycle: diagnostics cannot
+        trigger model calls, skill/code proposals, or changes to the roster.
+        Requests cannot supply an agent implementation or change risk settings.
+        """
+        if not isinstance(request, Mapping):
+            raise ValueError("A specialist review request must be a mapping")
+        operation = request.get("operation")
+        if operation in ("health", "checkpoint"):
+            if set(request) - {"operation", "window"}:
+                raise ValueError("Unexpected specialist review request fields")
+            window = request.get("window", 30)
+            result = (self.health_report(window=window) if operation == "health"
+                      else self.checkpoint_improvement_review(window=window))
+        elif operation == "evaluate":
+            if set(request) != {"operation", "learning_id"}:
+                raise ValueError("Evaluation requires one archived review ID")
+            result = self.evaluate_improvement_review(request["learning_id"])
+        else:
+            raise ValueError("Unsupported specialist review operation")
+        return {
+            "schema": "titan.evolve.isolated-review.v1",
+            "operation": operation, "result": result,
+            "agent_cycle_executed": False, "provider_requests": 0,
+            "automatic_agent_mutation_authorized": False,
+            "strategy_promotion_authorized": False,
+            "paper_order_authorized": False,
+            "live_trading_authorized": False,
+        }
+
     def checkpoint_improvement_review(self, *, window: int = 30) -> dict[str, Any]:
         """Explicitly persist research review tasks without running or modifying agents."""
         return self.engine.store.checkpoint_specialist_review(self.agent_ids, window=window)

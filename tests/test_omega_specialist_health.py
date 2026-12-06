@@ -292,3 +292,38 @@ def test_completed_error_review_cannot_return_to_waiting_after_history_deletion(
                    (completed["later"]["newest_audit_id"],))
     with pytest.raises(ValueError, match="window is incomplete"):
         store.evaluate_specialist_error_review(task)
+
+
+def test_isolated_review_workflow_connects_health_checkpoint_and_evaluation(tmp_path):
+    class NeverCall:
+        def complete_json(self, *args, **kwargs):
+            raise AssertionError("provider must not be called")
+    store = LearningStore(tmp_path / "memory.sqlite")
+    coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), NeverCall())
+    for _ in range(5):
+        event(store, "DEEP_RESEARCH", "ERROR")
+    health = coordinator.run_improvement_review({"operation": "health", "window": 5})
+    assert health["result"]["agents"]["DEEP_RESEARCH"]["error_events"] == 5
+    assert not health["agent_cycle_executed"] and health["provider_requests"] == 0
+    checkpoint = coordinator.run_improvement_review({"operation": "checkpoint", "window": 5})
+    task = next(row for row in checkpoint["result"]["tasks"] if row["agent_id"] == "DEEP_RESEARCH")
+    for _ in range(5):
+        event(store, "DEEP_RESEARCH", "COMPLETED")
+    result = coordinator.run_improvement_review({"operation": "evaluate", "learning_id": task["learning_id"]})
+    assert result["result"]["disposition"] == "LOWER_OBSERVED_ERROR_RATE"
+    assert not result["strategy_promotion_authorized"] and not result["live_trading_authorized"]
+    assert coordinator.health_report(window=5)["agents"]["DEEP_RESEARCH"]["events"] == 5
+
+
+@pytest.mark.parametrize("review_request", [
+    {"operation": "checkpoint", "promote_skill": True},
+    {"operation": "evaluate", "learning_id": "bad", "window": 5},
+    {"operation": "run_agent"}, {"operation": "health", "window": True},
+    {"operation": "health", "agents": ["A"]},
+])
+def test_isolated_review_rejects_mixed_or_invalid_requests(tmp_path, review_request):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
+    with pytest.raises(ValueError):
+        coordinator.run_improvement_review(review_request)
+    assert not store.list_learnings()
