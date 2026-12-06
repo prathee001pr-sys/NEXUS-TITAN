@@ -148,3 +148,48 @@ def test_empty_and_blocked_scorecard_do_not_invent_performance(tmp_path):
     assert empty["closed_trade_profit_factor"] is empty["closed_trade_expectancy_cents"] is None
     assert view.snapshot()["live_trading_enabled"] is False
     assert DashboardBackendService(VirtualAccount("LEGACY",1000)).get_selected_fo_status()["closed_trade_scorecard"] is None
+
+
+@pytest.mark.parametrize("limit,reason",[
+    ({"max_drawdown_bps":1},"Journal-derived realized drawdown"),
+    ({"max_consecutive_losses":1},"Journal-derived closed loss streak"),
+    ({"max_daily_loss_bps":1},"Locally realized session loss"),
+])
+def test_dashboard_reports_same_local_veto_as_execution_after_restart(tmp_path,limit,reason):
+    from nexus_titan.operations.stage76_fo_portfolio_risk_fence import Stage76FOResearchPolicy
+    from nexus_titan.operations.isolated_atomic_execution_book import Stage55SyntheticBookBlocked
+    from nexus_titan.operations.synthetic_fo_execution import SyntheticFOExecutionGateway
+    close_helpers = runpy.run_path(str(Path(__file__).parent/"test_stage89_synthetic_option_close.py"))
+    env = close_helpers["setup"](tmp_path,policy=Stage76FOResearchPolicy(**limit))
+    initial = SelectedFOReadModel(env["book"]).snapshot()
+    assert initial["risk"]["local_realized_or_stop_veto_active"] is False
+    assert initial["risk"]["all_other_admission_checks_verified"] is False
+    oid = close_helpers["enter"](env)
+    close_helpers["close"](env,close_helpers["request"](env,oid,bid=500))
+    env["book"] = reopen(env)
+    before = env["book"].snapshot_local_synthetic_portfolio()
+    view = SelectedFOReadModel(env["book"]).snapshot()
+    assert view["risk"]["local_realized_or_stop_veto_active"] is True
+    assert any(reason in r for r in view["risk"]["local_realized_or_stop_veto_reasons"])
+    assert view["paper_order_actions_enabled"] is False
+    op = opening(env,"blocked-bank","BANKNIFTY")
+    with pytest.raises(Stage55SyntheticBookBlocked,match=reason):
+        SyntheticFOExecutionGateway(env["book"]).apply(op,risk_permit=issue(env,op))
+    assert env["book"].snapshot_local_synthetic_portfolio() == before
+
+
+def test_dashboard_local_stop_never_claims_full_admission(tmp_path):
+    env=environment(tmp_path)
+    env["book"].set_local_synthetic_kill_switch(active=True,operation_id="stop")
+    risk=SelectedFOReadModel(reopen(env)).snapshot()["risk"]
+    assert risk["local_realized_or_stop_veto_active"] is True
+    assert risk["local_realized_or_stop_veto_reasons"] == ["Local kill switch active"]
+    assert risk["all_other_admission_checks_verified"] is False
+
+
+def test_dashboard_rejects_corrupt_realized_metrics(tmp_path,monkeypatch):
+    env=environment(tmp_path)
+    snap=env["book"].snapshot_local_synthetic_portfolio()
+    bad=replace(snap,realized_risk=replace(snap.realized_risk,current_drawdown_bps=1,maximum_drawdown_bps=0))
+    monkeypatch.setattr(env["book"],"snapshot_local_synthetic_portfolio",lambda:bad)
+    assert SelectedFOReadModel(env["book"]).snapshot()["status"] == "BLOCKED_LOCAL_EVIDENCE"
