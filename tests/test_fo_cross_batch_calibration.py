@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from scripts import run_fo_cross_batch_calibration as calibration
+from scripts import inspect_fo_cross_batch_coverage as cross_batch
 from scripts.inspect_fo_cross_batch_coverage import run as inspect
 from nexus_titan.self_improvement.agents import EvolutionAgentContext, LearningMemoryAgent
 from nexus_titan.self_improvement.engine import LearningStore, TitanEvolveEngine
@@ -108,6 +109,24 @@ def test_cross_batch_training_rejects_redated_duplicate_within_index(cohorts):
     assert inspect(later, expected_sha256=later_pin)["inspected_sessions"] == 2
     with pytest.raises(ValueError, match="price series reused"):
         inspect(later, expected_sha256=later_pin, include_training_cases=True)
+
+
+def test_cross_batch_training_normalizes_once_but_rechecks_every_batch(cohorts, monkeypatch):
+    _, _, discovery, _, pin = cohorts
+    fingerprint = cross_batch._training_fingerprint
+    audit = cross_batch.inspect_historical_coverage
+    observed = []
+    def fingerprint_once(*args):
+        observed.append("fingerprint")
+        return fingerprint(*args)
+    def audit_again(*args, **kwargs):
+        observed.append("audit")
+        return audit(*args, **kwargs)
+    monkeypatch.setattr(cross_batch, "_training_fingerprint", fingerprint_once)
+    monkeypatch.setattr(cross_batch, "inspect_historical_coverage", audit_again)
+    report = inspect(discovery, expected_sha256=pin, include_training_cases=True)
+    assert len(report["training_cases"]) == 2
+    assert observed == ["audit", "audit", "fingerprint", "fingerprint", "audit", "audit"]
 
 
 def test_cross_batch_training_rejects_redated_discovery_reuse(cohorts):

@@ -105,7 +105,7 @@ def run(root, *, expected_sha256, include_training_cases=False):
         assigned |= keys
         prepared.append((folder, digest, keys, plan))
 
-    def inspect_one(folder, digest, keys, plan):
+    def inspect_one(folder, digest, keys, _plan):
         report = inspect_historical_coverage(folder, expected_sha256=digest)
         if (report["coverage_manifest_sha256"] != digest
                 or report["expected_sessions"] != len(keys)
@@ -124,15 +124,18 @@ def run(root, *, expected_sha256, include_training_cases=False):
                 or bool(missing) != (report["status"] == "INCOMPLETE_DECLARED_COVERAGE")
                 or (profile == "session-oos") != ("session_oos" in report)):
             raise ValueError("Batch coverage receipt mismatch")
-        if include_training_cases:
-            declarations = {_key(case): case for case in plan["cases"]}
-            report = {**report, "cases": [
-                {**case, "normalized_training_sha256": _training_fingerprint(folder, declarations[_key(case)], case)}
-                for case in report["cases"]
-            ]}
         return report
 
-    reports = [inspect_one(*item) for item in prepared]
+    validated_reports = [inspect_one(*item) for item in prepared]
+    reports = validated_reports
+    if include_training_cases:
+        reports = []
+        for (folder, _, _, plan), report in zip(prepared, validated_reports, strict=True):
+            declarations = {_key(case): case for case in plan["cases"]}
+            reports.append({**report, "cases": [
+                {**case, "normalized_training_sha256": _training_fingerprint(folder, declarations[_key(case)], case)}
+                for case in report["cases"]
+            ]})
     observed, source_pins, training_pins = {}, set(), set()
     for report in reports:
         for case in report["cases"]:
@@ -148,9 +151,9 @@ def run(root, *, expected_sha256, include_training_cases=False):
                     raise ValueError("Normalized training price series reused within one market")
                 training_pins.add(training_pin)
 
-    # The second pass detects changes during later batches; no filesystem lock
-    # or external source authenticity is implied.
-    if any(inspect_one(*item) != report for item, report in zip(prepared, reports, strict=True)):
+    # Reopen and validate every batch again. A matching audited source digest
+    # binds the normalization to the same bytes without a second fingerprint parse.
+    if any(inspect_one(*item) != report for item, report in zip(prepared, validated_reports, strict=True)):
         raise ValueError("Batch evidence changed during audit")
     if read_manifest(path)[1] != pin:
         raise ValueError("Coverage index changed")
