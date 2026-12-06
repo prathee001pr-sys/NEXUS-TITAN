@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -225,6 +225,81 @@ class LearningStore:
             return None
         return LearningRecord(row["learning_id"], row["topic"], row["content"], row["source"],
                               row["learned_at"], row["confidence"], row["evidence"], tuple(json.loads(row["tags_json"])))
+
+    def market_analyst_lineage(self, learning_id: str) -> dict[str, Any]:
+        """Read a bounded v2 fit/validate/audit evidence graph in one snapshot.
+
+        Verify local content and parent identities; this is not authentication
+        of market data, a skill evidence approval, or a trading permission.
+        """
+        def sha(value):
+            return (type(value) is str and len(value) == 64
+                    and all(c in "0123456789abcdef" for c in value))
+
+        if not sha(learning_id):
+            raise ValueError("Canonical Market Analyst learning ID required")
+        phases = ("fit", "validate", "audit")
+        schema = "titan.fo.market-analyst-study.v2"
+
+        def read(db, identity):
+            row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (identity,)).fetchone()
+            if (row is None or row["topic"] != "fo-market-analyst-study"
+                    or row["confidence"] != 0.0 or len(row["content"]) > 2_000_000):
+                raise ValueError("Market Analyst lineage record missing or invalid")
+            body = json.loads(row["content"])
+            if type(body) is not dict:
+                raise ValueError("Invalid Market Analyst lineage body")
+            phase, profile = body.get("phase"), body.get("profile")
+            parents, dates = body.get("parent_ids"), body.get("dates")
+            pins = [body.get(key) for key in ("protocol_sha256", "source_sha256", "cohort_sha256")]
+            if (body.get("schema") != schema or phase not in phases
+                    or profile not in ("NIFTY", "BANKNIFTY")
+                    or not all(sha(pin) for pin in pins)
+                    or type(parents) is not list or len(parents) != phases.index(phase)
+                    or not all(sha(parent) for parent in parents)
+                    or len(set(parents + [identity])) != len(parents) + 1
+                    or type(dates) is not list or not 1 <= len(dates) <= 64
+                    or any(type(day) is not str or len(day) != 10
+                           or date.fromisoformat(day).isoformat() != day for day in dates)
+                    or dates != sorted(set(dates))
+                    or any(body.get(flag) is not False for flag in (
+                        "independent_test_verified", "strategy_promotion_authorized",
+                        "paper_order_authorized", "live_trading_authorized"))
+                    or type(body.get("broker_orders_transmitted")) is not int
+                    or body["broker_orders_transmitted"] != 0
+                    or json.loads(row["tags_json"]) != ["research-only", phase, profile]
+                    or row["source"] != _skill_digest(body)
+                    or identity != _skill_digest([schema, pins[0], profile, pins[1], phase])):
+                raise ValueError("Market Analyst lineage integrity mismatch")
+            return body
+
+        with self._connect() as db:
+            db.execute("BEGIN")
+            root = read(db, learning_id)
+            ids = root["parent_ids"] + [learning_id]
+            nodes = []
+            previous_end = None
+            for index, identity in enumerate(ids):
+                body = root if identity == learning_id else read(db, identity)
+                if (body["phase"] != phases[index] or body["parent_ids"] != ids[:index]
+                        or any(body[key] != root[key] for key in (
+                            "profile", "source_sha256", "protocol_sha256"))
+                        or (previous_end is not None and body["dates"][0] <= previous_end)):
+                    raise ValueError("Market Analyst lineage chronology or parent mismatch")
+                previous_end = body["dates"][-1]
+                nodes.append({"learning_id": identity, "phase": body["phase"],
+                              "cohort_sha256": body["cohort_sha256"], "dates": body["dates"]})
+        return {
+            "schema": "titan.fo.market-analyst-lineage.v1",
+            "root_id": learning_id, "profile": root["profile"],
+            "source_sha256": root["source_sha256"], "protocol_sha256": root["protocol_sha256"],
+            "nodes": nodes,
+            "edges": [{"parent_id": parent, "child_id": node["learning_id"]}
+                      for index, node in enumerate(nodes) for parent in ids[:index]],
+            "local_lineage_consistent": True, "independent_test_verified": False,
+            "strategy_promotion_authorized": False, "paper_order_authorized": False,
+            "live_trading_authorized": False, "broker_orders_transmitted": 0,
+        }
 
     def list_learnings(self, topic: str | None = None, limit: int = 100) -> list[LearningRecord]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
