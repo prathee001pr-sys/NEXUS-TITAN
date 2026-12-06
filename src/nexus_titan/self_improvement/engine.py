@@ -413,7 +413,10 @@ class LearningStore:
                 "scope": "local error-rate comparison; workload and causality unverified",
                 **flags,
             }
+            identity = "specialist-error-review:" + _skill_digest([learning_id, result["schema"]])
             if len(later_rows) < window:
+                if db.execute("SELECT 1 FROM learnings WHERE learning_id=?", (identity,)).fetchone():
+                    raise ValueError("Previously recorded specialist review window is incomplete")
                 return {**result, "disposition": "AWAITING_FIXED_WINDOW", "record_id": None, "added": False}
             if min(baseline["active_events"], later["active_events"]) < 5:
                 disposition = "INSUFFICIENT_ACTIVE_EVIDENCE"
@@ -423,7 +426,6 @@ class LearningStore:
                 disposition = ("LOWER_OBSERVED_ERROR_RATE" if right < left else
                                "HIGHER_OBSERVED_ERROR_RATE" if right > left else "UNCHANGED_ERROR_RATE")
             result["disposition"] = disposition
-            identity = "specialist-error-review:" + _skill_digest([learning_id, result["schema"]])
             record = LearningRecord(identity, "evolve-specialist-error-review", _skill_json(result),
                                     _skill_digest(result), _now(), 0.0,
                                     "Local retrospective operational comparison; no causal improvement claim.",
