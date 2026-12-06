@@ -110,7 +110,9 @@ class StrategyExperimentRunner:
         template = AVAILABLE_STRATEGIES[strategy_key]()
         oos_results, report = rolling_walk_forward_validation(
             candles,
-            lambda _train: (lambda index, data: AVAILABLE_STRATEGIES[strategy_key]().get_signal(index, data)),
+            # All built-in strategies are frozen, stateless signal evaluators.
+            # Reuse the instance rather than constructing one for every candle.
+            lambda _train: template.get_signal,
             num_folds=num_folds,
             min_trades_gate=1,
             starting_capital=starting_capital,
