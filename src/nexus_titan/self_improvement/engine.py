@@ -381,6 +381,78 @@ class LearningStore:
                 raise ValueError("Market Analyst lineage integrity mismatch")
             return body
 
+        def no_authority(body):
+            return (all(body.get(flag) is False for flag in (
+                        "independent_test_verified", "strategy_promotion_authorized",
+                        "paper_order_authorized", "live_trading_authorized"))
+                    and type(body.get("broker_orders_transmitted")) is int
+                    and body["broker_orders_transmitted"] == 0)
+
+        def linked_reviews(db, root, nodes):
+            """Resolve both atomically stored derived reviews by semantic identity."""
+            if root["phase"] != "audit":
+                return []
+            fit, validation, audit = nodes
+            cohorts = [node["cohort_sha256"] for node in nodes]
+            dispositions = {"REJECT", "FURTHER_PRIVATE_RESEARCH_ONLY", "INSUFFICIENT_EVIDENCE"}
+            result = []
+            for kind in ("learning-review", "day-robustness"):
+                review_schema = "titan.fo.market-analyst-" + kind + ".v1"
+                topic = "fo-market-analyst-" + kind
+                identity = _skill_digest([review_schema, root["protocol_sha256"], root["profile"], *cohorts])
+                row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (identity,)).fetchone()
+                if (row is None or row["topic"] != topic or row["confidence"] != 0.0
+                        or len(row["content"]) > 2_000_000):
+                    raise ValueError("Market Analyst linked review missing or invalid")
+                body = json.loads(row["content"])
+                if (type(body) is not dict or body.get("schema") != review_schema
+                        or body.get("profile") != root["profile"]
+                        or body.get("protocol_sha256") != root["protocol_sha256"]
+                        or body.get("fit_cohort_sha256") != fit["cohort_sha256"]
+                        or not no_authority(body) or row["source"] != _skill_digest(body)):
+                    raise ValueError("Market Analyst linked review integrity mismatch")
+                phase_key = "comparisons" if kind == "learning-review" else "phases"
+                phases = body.get(phase_key)
+                if (type(phases) is not dict or set(phases) != {"validate", "audit"}
+                        or any(type(phases[name]) is not dict
+                               or phases[name].get("cohort_sha256") != node["cohort_sha256"]
+                               for name, node in (("validate", validation), ("audit", audit)))):
+                    raise ValueError("Market Analyst linked review cohort mismatch")
+                if kind == "learning-review":
+                    verdict = body.get("calibration_disposition")
+                    abstention = body.get("abstention_disposition")
+                    if verdict not in dispositions or abstention not in dispositions or abstention != root.get("disposition"):
+                        raise ValueError("Market Analyst linked review disposition mismatch")
+                    tags = ["research-only", root["profile"], verdict, abstention]
+                    summary = {"calibration_disposition": verdict, "abstention_disposition": abstention}
+                else:
+                    verdict = body.get("disposition")
+                    if verdict not in dispositions:
+                        raise ValueError("Market Analyst linked review disposition mismatch")
+                    for name, node in (("validate", validation), ("audit", audit)):
+                        days = phases[name].get("days")
+                        if type(days) is not dict or set(days) != set(node["dates"]):
+                            raise ValueError("Market Analyst linked review dates mismatch")
+                    tags = ["research-only", root["profile"], verdict]
+                    summary = {"daily_disposition": verdict}
+                    # Older v2 receipts predate the optional meta-learning diagnostic.
+                    meta = body.get("meta_learning")
+                    if meta is not None:
+                        if (type(meta) is not dict or not no_authority(meta)
+                                or meta.get("schema") != "titan.fo.market-analyst-meta-learning.v1"
+                                or meta.get("validation_cohort_sha256") != cohorts[1]
+                                or meta.get("audit_cohort_sha256") != cohorts[2]
+                                or meta.get("disposition") not in dispositions | {"BASELINE_RETAINED"}
+                                or meta.get("selected_method") not in (None, "neutral", "pooled", "rule", "fitted")):
+                            raise ValueError("Market Analyst linked meta-learning mismatch")
+                        summary["meta_learning_disposition"] = meta["disposition"]
+                        summary["selected_method"] = meta["selected_method"]
+                if json.loads(row["tags_json"]) != tags:
+                    raise ValueError("Market Analyst linked review tags mismatch")
+                result.append({"learning_id": identity, "content_sha256": row["source"],
+                               "kind": kind, **summary})
+            return result
+
         with self._connect() as db:
             db.execute("BEGIN")
             root = read(db, learning_id)
@@ -397,11 +469,15 @@ class LearningStore:
                 previous_end = body["dates"][-1]
                 nodes.append({"learning_id": identity, "phase": body["phase"],
                               "cohort_sha256": body["cohort_sha256"], "dates": body["dates"]})
+            reviews = linked_reviews(db, root, nodes)
         return {
             "schema": "titan.fo.market-analyst-lineage.v1",
             "root_id": learning_id, "profile": root["profile"],
             "source_sha256": root["source_sha256"], "protocol_sha256": root["protocol_sha256"],
             "nodes": nodes,
+            "linked_reviews": reviews,
+            "review_links": [{"parent_id": node["learning_id"], "child_id": review["learning_id"]}
+                             for review in reviews for node in nodes],
             "edges": [{"parent_id": parent, "child_id": node["learning_id"]}
                       for index, node in enumerate(nodes) for parent in ids[:index]],
             "local_lineage_consistent": True, "independent_test_verified": False,
