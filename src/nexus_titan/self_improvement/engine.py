@@ -193,6 +193,7 @@ class LearningStore:
                 counts = {}
                 durations = []
                 active = []
+                completed_durations = []
                 invalid = 0
                 for row in rows:
                     try:
@@ -209,6 +210,8 @@ class LearningStore:
                     if status != "IDLE":
                         active.append(status)
                         durations.append(duration)
+                    if status == "COMPLETED":
+                        completed_durations.append(duration)
                 streak = 0
                 for status in active:
                     if status not in failure_statuses:
@@ -221,7 +224,23 @@ class LearningStore:
                           "REPEATED_FAILURE_REVIEW" if streak >= 3 else
                           "ERROR_REVIEW" if errors else
                           "NO_ACTIVE_HISTORY" if not active else "NO_RECORDED_ERROR_IN_WINDOW")
+                # Compare like-labelled completed outcomes, not idle/error latency.
+                # Workload size is not recorded, so this is a diagnostic, not proof
+                # of a regression or a prediction of future failures.
+                recent_median = previous_median = None
+                latency_review = False
+                if not invalid and len(completed_durations) >= 10:
+                    recent_median = sorted(completed_durations[:5])[2]
+                    previous_median = sorted(completed_durations[5:10])[2]
+                    latency_review = (recent_median >= 2 * previous_median
+                                      and recent_median - previous_median >= 100)
                 reports[agent] = {
+                    "completed_latency_comparison": {
+                        "recent_median_ms": recent_median,
+                        "previous_median_ms": previous_median,
+                        "sample_per_group": 5,
+                        "review_required": latency_review,
+                    },
                     "events": len(rows), "active_events": len(active),
                     "idle_events": counts.get("IDLE", 0), "invalid_events": invalid,
                     "status_counts": counts, "error_events": errors,
@@ -229,8 +248,26 @@ class LearningStore:
                     "active_duration_p95_ms": p95,
                     "health": health,
                 }
+        backlog = []
+        actions = {
+            "EVIDENCE_INVALID": (0, "RECONCILE_AUDIT_HISTORY"),
+            "REPEATED_FAILURE_REVIEW": (1, "REPRODUCE_REPEATED_FAILURE"),
+            "ERROR_REVIEW": (2, "REPRODUCE_RECORDED_ERROR"),
+            "NO_ACTIVE_HISTORY": (4, "COLLECT_SUPERVISED_OPERATIONAL_EVIDENCE"),
+        }
+        for agent, row in reports.items():
+            if row["health"] in actions:
+                priority, action = actions[row["health"]]
+                backlog.append({"agent_id": agent, "priority": priority, "action": action,
+                                "basis": row["health"]})
+            if row["completed_latency_comparison"]["review_required"]:
+                backlog.append({"agent_id": agent, "priority": 3,
+                                "action": "PROFILE_MATCHED_WORKLOAD_BEFORE_OPTIMIZATION",
+                                "basis": "COMPLETED_LATENCY_SHIFT"})
+        backlog.sort(key=lambda item: (item["priority"], item["agent_id"], item["action"]))
         return {"schema": "titan.evolve.specialist-health.v1", "window_per_agent": window,
-                "agents": reports, "scope": "local operational audit; not predictive accuracy",
+                "agents": reports, "research_review_backlog": backlog,
+                "scope": "local operational audit; not predictive accuracy",
                 "automatic_agent_mutation_authorized": False,
                 "strategy_promotion_authorized": False, "live_trading_authorized": False}
 
