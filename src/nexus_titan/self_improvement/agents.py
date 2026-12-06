@@ -627,6 +627,10 @@ class EvolutionAgentCoordinator:
         """Explicitly persist research review tasks without running or modifying agents."""
         return self.engine.store.checkpoint_specialist_review(self.agent_ids, window=window)
 
+    def evaluate_improvement_review(self, learning_id: str) -> dict[str, Any]:
+        """Evaluate an archived error review without activating changes."""
+        return self.engine.store.evaluate_specialist_error_review(learning_id)
+
     def health_report(self, *, window: int = 30) -> dict[str, Any]:
         """Read operational history without invoking agents or changing their roster."""
         return self.engine.store.specialist_health(self.agent_ids, window=window)
