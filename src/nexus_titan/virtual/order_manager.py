@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -151,6 +152,7 @@ class VirtualOrder:
     is_emergency: bool = False
     risk_policy_fingerprint: str | None = None
     reservation_price: float | None = None
+    submission_sha256: str | None = None
 
     @property
     def remaining_qty(self) -> int:
@@ -166,6 +168,8 @@ class VirtualOrder:
             raw += ":" + self.risk_policy_fingerprint
         if self.reservation_price is not None:
             raw += f":reserve:{self.reservation_price}"
+        if self.submission_sha256 is not None:
+            raw += f":request:{self.submission_sha256}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict:
@@ -188,7 +192,7 @@ class VirtualOrder:
             created_at=data.get("created_at", ""), updated_at=data.get("updated_at", ""),
             reject_reason=data.get("reject_reason"), is_emergency=data.get("is_emergency", False),
             risk_policy_fingerprint=data.get("risk_policy_fingerprint"),
-            reservation_price=data.get("reservation_price"),
+            reservation_price=data.get("reservation_price"), submission_sha256=data.get("submission_sha256"),
         )
 
 
@@ -343,7 +347,11 @@ class VirtualAccount:
                 OrderState.PENDING_APPROVAL, OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED,
             ):
                 continue
-            price = order.reservation_price or order.limit_price
+            if (type(order.quantity) is not int or type(order.filled_qty) is not int
+                    or not 0 <= order.filled_qty < order.quantity
+                    or order.filled_qty != sum(f.quantity for f in order.fills)):
+                raise PaperAdmissionDenied("Inconsistent pending BUY quantity or fills")
+            price = order.reservation_price if order.reservation_price is not None else order.limit_price
             if price is None:
                 raise PaperAdmissionDenied("Unpriced pending BUY requires cancellation or completion before new exposure")
             exposure, debit = self._buy_commitment(order.instrument_type, _mark_price(price), order.remaining_qty)
@@ -458,6 +466,17 @@ class VirtualAccount:
                         "Legacy account cannot silently upgrade to strict paper; use enable_strict_paper_mode on empty account"
                     )
                 self.strict_paper_mode = (saved_strict == 1)
+                if self.strict_paper_mode and (
+                    not all(math.isfinite(getattr(self, field)) for field in (
+                        "added_capital", "withdrawn_capital", "cash_balance", "blocked_margin",
+                        "realized_pnl", "total_fees", "peak_equity"))
+                    or not 0 < self.risk_per_trade_pct <= 100
+                    or not 0 < self.max_portfolio_exposure_pct <= 100
+                    or not 1 <= self.initial_margin_pct <= 100
+                    or st["kill_switched"] not in (0, 1)
+                    or st["require_pretrade_risk_check"] != 1
+                ):
+                    raise PermissionError("Invalid durable strict paper capital or risk configuration")
                 saved_gateway = st.get("gateway_only_mode", 0)
                 if saved_gateway not in (0, 1) or (saved_gateway == 1 and not self.strict_paper_mode):
                     raise PermissionError("Persisted gateway-only policy is invalid")
@@ -754,13 +773,19 @@ class VirtualAccount:
         self._sync_durable_store()
         return order
 
+    def _new_order_id(self) -> str:
+        oid = f"ORD-{uuid4().hex[:8].upper()}"
+        if oid in self.orders:
+            raise PaperAdmissionDenied("Order identifier already exists; retry submission")
+        return oid
+
     @_serialized
     def submit_order(
         self, symbol: str, side: OrderSide | str, quantity: int,
         order_type: OrderType | str = OrderType.MARKET, limit_price: float | None = None,
         stop_price: float | None = None, instrument_type: InstrumentType = "EQUITY_DELIVERY",
         lot_size: int = 1, is_emergency: bool = False, entry_price: float | None = None,
-        target_price: float | None = None,
+        target_price: float | None = None, *, client_order_id: str | None = None,
     ) -> VirtualOrder:
         if is_emergency is not False:
             raise PermissionError(
@@ -791,6 +816,23 @@ class VirtualAccount:
             raise ValueError("LIMIT orders require limit_price.")
         if type_enum == OrderType.STOP_LOSS and stop_price is None:
             raise ValueError("STOP_LOSS orders require stop_price.")
+        # A retry addresses the same account-local intent, even after cancellation.
+        oid = None
+        submission_sha = None
+        if client_order_id is not None:
+            if (type(client_order_id) is not str or not 1 <= len(client_order_id) <= 200
+                    or not client_order_id.isprintable() or client_order_id.strip() != client_order_id):
+                raise ValueError("Invalid client_order_id")
+            identity = json.dumps([self.account_id, client_order_id], separators=(",", ":"))
+            oid = "REQ-" + hashlib.sha256(identity.encode()).hexdigest()
+            prices = [None if p is None else float(p) for p in (limit_price, stop_price, entry_price, target_price)]
+            terms = [symbol.strip().upper(), side_enum.value, type_enum.value, quantity, instrument_type, lot_size, prices]
+            submission_sha = hashlib.sha256(json.dumps(terms, separators=(",", ":")).encode()).hexdigest()
+            previous = self.orders.get(oid)
+            if previous is not None:
+                if previous.submission_sha256 != submission_sha:
+                    raise PaperAdmissionDenied("Order request conflicts with its previously recorded terms")
+                return previous
         if self.strict_paper_mode and side_enum is OrderSide.SELL:
             key = symbol.strip().upper()
             position = self.positions.get(key)
@@ -814,7 +856,9 @@ class VirtualAccount:
                 indicative = max(indicative, limit_price or 0) if type_enum == OrderType.LIMIT else indicative
                 pending, reserved, symbols = self._pending_commitments()
                 occupied.update(symbols)
-                _, debit = self._buy_commitment(instrument_type, indicative, quantity)
+                exposure, debit = self._buy_commitment(instrument_type, indicative, quantity)
+                if self.current_exposure + pending + exposure > self.current_capital * self.max_portfolio_exposure_pct / 100:
+                    raise PaperAdmissionDenied("Authoritative risk gate rejected order: portfolio exposure cap")
                 if debit + reserved > self.cash_balance:
                     raise PaperAdmissionDenied("Insufficient uncommitted cash/margin for pending BUY")
             risk_result = self.risk_engine.size_and_validate(
@@ -833,13 +877,14 @@ class VirtualAccount:
                 raise PaperAdmissionDenied(f"Authoritative risk gate rejected order: {risk_result.reason}")
             if quantity > risk_result.quantity:
                 raise PaperAdmissionDenied(
-                    f"Authoritative risk gate rejected order. "
+                    "Authoritative risk gate rejected order. "
                     f"Requested quantity {quantity}; maximum permitted {risk_result.quantity}."
                 )
-        oid = f"ORD-{uuid4().hex[:8].upper()}"
+        oid = oid or self._new_order_id()
         order = VirtualOrder(oid, symbol.strip().upper(), side_enum, type_enum, quantity,
                              instrument_type, lot_size, limit_price=limit_price,
                              stop_price=stop_price, target_price=target_price, is_emergency=is_emergency)
+        order.submission_sha256 = submission_sha
         if self.strict_paper_mode and side_enum is OrderSide.BUY:
             order.reservation_price = float(indicative)
         if self.gateway_only_mode and side_enum is OrderSide.BUY:
@@ -869,6 +914,7 @@ class VirtualAccount:
             raise ValueError("Protective close position no longer matches account")
         # A crash may leave a persisted protective intent without a fill.
         # Replace it against the recovered remaining inventory in one snapshot.
+        oid = self._new_order_id()
         for prior in self.orders.values():
             if (prior.is_emergency and prior.symbol == position.symbol
                     and prior.state in (OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED)):
@@ -877,7 +923,7 @@ class VirtualAccount:
                 prior.updated_at = _now()
                 self._internal_emergency_order_ids.discard(prior.order_id)
         order = VirtualOrder(
-            f"ORD-{uuid4().hex[:8].upper()}", position.symbol, OrderSide.SELL,
+            oid, position.symbol, OrderSide.SELL,
             OrderType.MARKET, position.quantity,
             instrument_type=position.instrument_type,
             lot_size=1, is_emergency=True,
@@ -1013,6 +1059,13 @@ class VirtualAccount:
                     exposure, debit = self._buy_commitment(order.instrument_type, price, remainder)
                     pending += exposure
                     reserved += debit
+                position = self.positions.get(order.symbol)
+                # Filling reprices every previously held unit of this contract.
+                repricing = (max(0.0, fill_price - position.current_ltp) * position.quantity
+                             if position is not None else 0.0)
+                pending += repricing
+                if self.current_exposure + pending + fill_price * qty > self.current_capital * self.max_portfolio_exposure_pct / 100:
+                    return self._reject(order, "Pre-trade risk check rejected fill: portfolio exposure cap.")
             if self.require_pretrade_risk_check and not order.is_emergency:
                 indicative_stop = order.stop_price or (fill_price * 0.98)
                 result = self.risk_engine.size_and_validate(

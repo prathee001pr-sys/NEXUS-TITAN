@@ -298,3 +298,71 @@ def test_identity_provider_requires_exact_approval_and_terms_remain_current(tmp_
     with pytest.raises(ValueError, match="pending"):
         a.approve_order(order.order_id, "OWNER")
     assert _account(tmp_path).orders[order.order_id].state is OrderState.CANCELLED
+
+
+def test_repricing_existing_inventory_cannot_exceed_exposure_cap(tmp_path):
+    account = _account(tmp_path, max_portfolio_exposure_pct=2)
+    first = account.submit_order("ABC", "BUY", 8, entry_price=100, stop_price=99)
+    account.approve_order(first.order_id, "OWNER")
+    account.execute_fill(first.order_id, 100)
+    addition = account.submit_order("ABC", "BUY", 1, entry_price=100, stop_price=99)
+    account.approve_order(addition.order_id, "OWNER")
+    assert account.execute_fill(addition.order_id, 115).state is OrderState.REJECTED
+    assert "exposure cap" in addition.reject_reason
+    assert account.positions["ABC"].quantity == 8
+    assert _account(tmp_path).paper_commitments()["pending_notional"] == 0
+
+
+def test_request_retry_after_restart_and_terminal_states(tmp_path):
+    account = _account(tmp_path)
+    terms = dict(entry_price=100, stop_price=99, client_order_id="strategy-run-15")
+    first = account.submit_order("ABC", "BUY", 2, **terms)
+    restored = _account(tmp_path)
+    before = restored.paper_commitments()
+    assert restored.submit_order("ABC", "BUY", 2, **terms).order_id == first.order_id
+    assert restored.paper_commitments() == before
+    with pytest.raises(ValueError, match="conflicts"):
+        restored.submit_order("ABC", "BUY", 1, **terms)
+    restored.cancel_order(first.order_id)
+    assert restored.submit_order("ABC", "BUY", 2, **terms).state is OrderState.CANCELLED
+    assert len(_account(tmp_path).orders) == 1
+
+
+def test_failed_order_write_releases_budget_and_retry_is_unique(tmp_path):
+    account = _account(tmp_path)
+    path = account.durable_store.db_path
+    terms = dict(entry_price=100, stop_price=99, client_order_id="interrupted")
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TRIGGER simulated_failure BEFORE INSERT ON orders BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        account.submit_order("ABC", "BUY", 2, **terms)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TRIGGER simulated_failure")
+    restored = _account(tmp_path)
+    assert restored.paper_commitments()["pending_notional"] == 0
+    assert restored.submit_order("ABC", "BUY", 2, **terms).state is OrderState.PENDING_APPROVAL
+    assert len(_account(tmp_path).orders) == 1
+
+
+def test_malformed_pending_quantity_fails_closed(tmp_path):
+    import json
+    account = _account(tmp_path)
+    order = _buy(account)
+    with sqlite3.connect(account.durable_store.db_path) as db:
+        row = json.loads(db.execute("SELECT order_json FROM orders WHERE order_id=?", (order.order_id,)).fetchone()[0])
+        row["filled_qty"] = 2
+        db.execute("UPDATE orders SET order_json=? WHERE order_id=?", (json.dumps(row), order.order_id))
+    restored = _account(tmp_path)
+    assert restored.paper_commitments()["status"] == "UNAVAILABLE_PENDING_ORDER_TERMS"
+    with pytest.raises(ValueError, match="Inconsistent"):
+        _buy(restored)
+
+
+@pytest.mark.parametrize("column,value", [("initial_margin_pct", -20), ("kill_switched", 2),
+                                          ("require_pretrade_risk_check", 2), ("cash_balance", float("inf"))])
+def test_invalid_durable_strict_policy_cannot_resume(tmp_path, column, value):
+    account = _account(tmp_path)
+    with sqlite3.connect(account.durable_store.db_path) as db:
+        db.execute(f"UPDATE account_state SET {column}=?", (value,))
+    with pytest.raises(PermissionError, match="Invalid durable strict"):
+        _account(tmp_path)

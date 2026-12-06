@@ -165,14 +165,15 @@ def test_master_cycles_compete_for_same_strict_account_budget(tmp_path):
                              strict_paper_mode=True, trading_mode=TradingMode.MANUAL_APPROVAL,
                              max_portfolio_exposure_pct=0.2, approval_authorizer=lambda *_: True)
     orchestrator = MasterTradingOrchestrator(core=core)
-    def cycle():
+    def cycle(key=None):
         return orchestrator.run_cycle(
             state=valid_state(), proposals=proposals(), risk_request=risk_request(),
             execution_request=execution_request(), expected_edge_bps=20,
-            virtual_account=account, stage_virtual_order=True,
+            virtual_account=account, stage_virtual_order=True, client_order_id=key,
         )
     try:
-        first = cycle()
+        first = cycle("session1")
+        assert cycle("session1").virtual_order_id == first.virtual_order_id
         assert first.status is MasterCycleStatus.VIRTUAL_ORDER_PENDING_APPROVAL
         denied = cycle()
         assert denied.status is MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED

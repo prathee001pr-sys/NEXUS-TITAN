@@ -631,6 +631,14 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked("Synthetic open-order reserves disagree")
         return orders, cash, reserved, paid_notional, paid_fees, len(events), previous
 
+    def selected_fo_debit_limits(self) -> tuple[int, int]:
+        """Gross lifetime entry limits in cents, for the portfolio and each underlying."""
+        if self._fo_boundary is None:
+            raise Stage55SyntheticBookBlocked("Selected F&O boundary required")
+        policy = self._fo_boundary.policy
+        return (self.starting_cents * policy.max_portfolio_debit_bps // 10000,
+                self.starting_cents * policy.max_per_underlying_debit_bps // 10000)
+
     def _check_fo_capital(self, orders, cash, reserved):
         """Selected account's gross paid premium + fees + open holds, under lock."""
         boundary = self._fo_boundary
@@ -638,7 +646,8 @@ class Stage55IsolatedSyntheticExecutionBook:
             return
         # Closing proceeds never replenish the originally reviewed allocation.
         committed = sum(o['paid_notional']+o['fee_spent'] for o in orders.values())+reserved
-        if committed * 10000 > self.starting_cents * boundary.policy.max_portfolio_debit_bps:
+        portfolio_limit, underlying_limit = self.selected_fo_debit_limits()
+        if committed > portfolio_limit:
             raise Stage55SyntheticBookBlocked("Selected F&O account committed-capital limit exceeded")
         markets = {}
         for spec in boundary.instruments:
@@ -657,8 +666,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             if units > spec.quantity:
                 raise Stage55SyntheticBookBlocked("Selected research allocation already committed")
             markets[spec.underlying] = markets.get(spec.underlying, 0) + debit
-        if any(debit * 10000 > self.starting_cents * boundary.policy.max_per_underlying_debit_bps
-               for debit in markets.values()):
+        if any(debit > underlying_limit for debit in markets.values()):
             raise Stage55SyntheticBookBlocked("Selected F&O underlying committed-capital limit exceeded")
 
     def _validated_clock_epoch(self) -> int:
