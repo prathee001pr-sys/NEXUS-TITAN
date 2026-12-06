@@ -143,3 +143,85 @@ def test_latency_review_does_not_use_malformed_evidence(tmp_path):
     report = store.specialist_health(("A",))
     assert report["agents"]["A"]["completed_latency_comparison"]["recent_median_ms"] is None
     assert [row["action"] for row in report["research_review_backlog"]] == ["RECONCILE_AUDIT_HISTORY"]
+
+
+def test_review_checkpoint_is_idempotent_across_restart(tmp_path):
+    import json
+    path = tmp_path / "memory.sqlite"
+    store = LearningStore(path)
+    for _ in range(3):
+        event(store, "A", "ERROR")
+    first = store.checkpoint_specialist_review(("A",))
+    assert first["new_records"] == 1 and first["reused_records"] == 0
+    assert first["tasks"][0]["action"] == "REPRODUCE_REPEATED_FAILURE"
+    identity = first["tasks"][0]["learning_id"]
+    record = store.get_learning(identity)
+    body = json.loads(record.content)
+    assert body["status"] == "UNTESTED_RESEARCH_REVIEW"
+    assert body["observation"]["consecutive_active_errors"] == 3
+    assert len(body["observation"]["audit_window_sha256"]) == 64
+    assert record.confidence == 0.0
+    assert body["independent_test_verified"] is False
+    assert body["paper_order_authorized"] is False
+    reopened = LearningStore(path)
+    repeated = reopened.checkpoint_specialist_review(("A",))
+    assert repeated["tasks"] == first["tasks"]
+    assert repeated["new_records"] == 0 and repeated["reused_records"] == 1
+    assert reopened.get_learning(identity) == record
+
+
+def test_new_audit_event_creates_new_review_without_rewriting_old(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for _ in range(3):
+        event(store, "A", "ERROR")
+    first = store.checkpoint_specialist_review(("A",), window=3)
+    old = store.get_learning(first["tasks"][0]["learning_id"])
+    event(store, "A", "ERROR")
+    later = store.checkpoint_specialist_review(("A",), window=3)
+    assert later["new_records"] == 1
+    assert later["tasks"][0]["learning_id"] != old.learning_id
+    assert store.get_learning(old.learning_id) == old
+    assert len(store.list_learnings(topic="evolve-specialist-review-task")) == 2
+
+
+def test_checkpoint_uses_pinned_audit_content_not_private_summary(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    store.audit("EVOLVE_AGENT_RUN", "agent", "A",
+                {"status": "ERROR", "duration_ms": 1, "summary": "private payload"})
+    first = store.checkpoint_specialist_review(("A",))
+    row = store.get_learning(first["tasks"][0]["learning_id"])
+    assert "private payload" not in row.content
+    with store._connect() as db:
+        db.execute("UPDATE audit_log SET details_json=? WHERE audit_id=1",
+                   ('{"status":"ERROR","duration_ms":1,"summary":"changed"}',))
+    second = store.checkpoint_specialist_review(("A",))
+    assert second["new_records"] == 1
+    assert second["tasks"][0]["learning_id"] != row.learning_id
+
+
+def test_coordinator_checkpoint_does_not_run_or_modify_specialists(tmp_path):
+    class MustNotRun(SpecialistAgent):
+        agent_id = "FIXTURE"
+        def run(self, context):
+            raise AssertionError("must not run")
+    store = LearningStore(tmp_path / "memory.sqlite")
+    engine = TitanEvolveEngine(store)
+    coordinator = EvolutionAgentCoordinator(engine, llm_enabled=False)
+    coordinator.agents = (MustNotRun(),)
+    before = coordinator.health_report()
+    review = coordinator.checkpoint_improvement_review()
+    assert review["tasks"][0]["action"] == "COLLECT_SUPERVISED_OPERATIONAL_EVIDENCE"
+    assert coordinator.health_report() == before
+    assert coordinator.agent_ids == ("FIXTURE",)
+    assert not engine.list_active_skills()
+    assert review["automatic_agent_mutation_authorized"] is False
+    with store._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM proposals").fetchone()[0] == 0
+
+
+def test_healthy_history_has_no_review_tasks(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    event(store, "A", "COMPLETED", 10)
+    result = store.checkpoint_specialist_review(("A",))
+    assert result["tasks"] == [] and result["new_records"] == 0
+    assert not store.list_learnings()

@@ -188,7 +188,7 @@ class LearningStore:
             db.execute("BEGIN")
             for agent in agent_ids:
                 rows = db.execute(
-                    "SELECT details_json FROM audit_log WHERE event='EVOLVE_AGENT_RUN' "
+                    "SELECT audit_id, details_json FROM audit_log WHERE event='EVOLVE_AGENT_RUN' "
                     "AND entity_type='agent' AND entity_id=? ORDER BY audit_id DESC LIMIT ?",
                     (agent, window)).fetchall()
                 counts = {}
@@ -235,7 +235,13 @@ class LearningStore:
                     previous_median = sorted(completed_durations[5:10])[2]
                     latency_review = (recent_median >= 2 * previous_median
                                       and recent_median - previous_median >= 100)
+                # Pin the exact bounded input window without exposing raw audit text.
+                evidence = [[row["audit_id"], hashlib.sha256(
+                    row["details_json"].encode("utf-8")).hexdigest()] for row in rows]
                 reports[agent] = {
+                    "audit_window_sha256": _skill_digest(evidence),
+                    "newest_audit_id": rows[0]["audit_id"] if rows else None,
+                    "oldest_audit_id": rows[-1]["audit_id"] if rows else None,
                     "completed_latency_comparison": {
                         "recent_median_ms": recent_median,
                         "previous_median_ms": previous_median,
@@ -269,6 +275,45 @@ class LearningStore:
         return {"schema": "titan.evolve.specialist-health.v1", "window_per_agent": window,
                 "agents": reports, "research_review_backlog": backlog,
                 "scope": "local operational audit; not predictive accuracy",
+                "automatic_agent_mutation_authorized": False,
+                "strategy_promotion_authorized": False, "live_trading_authorized": False}
+
+    def checkpoint_specialist_review(self, agent_ids: tuple[str, ...], *,
+                                     window: int = 30) -> dict[str, Any]:
+        """Archive bounded review tasks as research memory, never as skill proposals.
+
+        Content-addressed records make repeat inspection idempotent. A later
+        audit event produces a new observation, not a rewrite of the previous
+        evidence. No task is executed or marked resolved by this method.
+        """
+        report = self.specialist_health(agent_ids, window=window)
+        records = []
+        tasks = []
+        for task in report["research_review_backlog"]:
+            agent = task["agent_id"]
+            observation = report["agents"][agent]
+            body = {
+                "schema": "titan.evolve.specialist-review-task.v1",
+                "task": task, "window_per_agent": window,
+                "observation": observation,
+                "status": "UNTESTED_RESEARCH_REVIEW",
+                "automatic_agent_mutation_authorized": False,
+                "independent_test_verified": False,
+                "strategy_promotion_authorized": False,
+                "paper_order_authorized": False,
+                "live_trading_authorized": False,
+            }
+            digest = _skill_digest(body)
+            identity = "specialist-review:" + digest
+            records.append(LearningRecord(
+                identity, "evolve-specialist-review-task", _skill_json(body), digest,
+                _now(), 0.0, "Local operational diagnostic; no tested improvement.",
+                ("research-only", agent, task["action"])))
+            tasks.append({"learning_id": identity, **task})
+        added = self.add_learnings_once(records) if records else 0
+        return {"schema": "titan.evolve.specialist-review-checkpoint.v1",
+                "tasks": tasks, "new_records": added,
+                "reused_records": len(tasks) - added,
                 "automatic_agent_mutation_authorized": False,
                 "strategy_promotion_authorized": False, "live_trading_authorized": False}
 
