@@ -147,6 +147,9 @@ class LearningMemoryAgent(SpecialistAgent):
     purpose = "Persist explicit observations and retrieve relevant prior learnings."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        lineage_id = context.get("memory_lineage_id")
+        lineage = (context.engine.store.market_analyst_lineage(lineage_id)
+                   if lineage_id is not None else None)
         item = context.get("learning_record")
         saved_id = None
         if item:
@@ -160,11 +163,14 @@ class LearningMemoryAgent(SpecialistAgent):
         found = context.engine.store.search_learnings(query, limit=10) if query else []
         context.shared["memory_references"] = list(dict.fromkeys(
             ([saved_id] if saved_id else []) + [r.learning_id for r in found]))
-        if saved_id is None and not query:
+        if saved_id is None and not query and lineage is None:
             return self.outcome("IDLE", "No explicit learning record or retrieval query supplied.")
+        artifacts = {"saved_learning_id": saved_id, "retrieved_ids": [r.learning_id for r in found]}
+        if lineage is not None:
+            # Inspection is deliberately not added to skill approval references.
+            artifacts["research_lineage"] = lineage
         return self.outcome("COMPLETED", "Learning memory operation completed.",
-                            (f"Retrieved {len(found)} matching record(s).",),
-                            {"saved_learning_id": saved_id, "retrieved_ids": [r.learning_id for r in found]})
+                            (f"Retrieved {len(found)} matching record(s).",), artifacts)
 
 
 class SelfAnalysisAgent(SpecialistAgent):
@@ -518,8 +524,11 @@ class ValidationPromotionAgent(SpecialistAgent):
         if any(not draft.get(key) for key in required) or context.get("human_approved") is not True:
             return self.outcome("BLOCKED", "Promotion requires explicit human_approved=true and a named approver.")
         reviews = context.shared.get("agent_outcomes", [])
+        expected = tuple(agent.agent_id for agent in DEFAULT_SPECIALIST_AGENTS[:-1])
+        observed = tuple(item["agent_id"] for item in reviews)
         statuses = {item["agent_id"]: item["status"] for item in reviews}
-        if (statuses.get("QUALITY_ASSURANCE") != "PASS"
+        if (observed != expected or context.shared.get("default_specialist_roster") is not True
+                or statuses.get("QUALITY_ASSURANCE") != "PASS"
                 or statuses.get("ADVERSARIAL_RED_TEAM") != "CLEAR_WITHIN_CHECKED_SCOPE"
                 or any(status in {"ERROR", "PROVIDER_ERROR", "BLOCKED", "PROMOTION_BLOCKED"}
                        for status in statuses.values())):
@@ -562,6 +571,9 @@ class EvolutionAgentCoordinator:
         isolated = bool(fo_research_operations(cycle_payload))
         context = EvolutionAgentContext(self.engine, {} if isolated else cycle_payload, root,
                                         llm_provider=None if isolated else self.llm_provider)
+        context.shared["default_specialist_roster"] = (
+            tuple((type(a), a.agent_id) for a in self.agents)
+            == tuple((type(a), a.agent_id) for a in DEFAULT_SPECIALIST_AGENTS))
         # Even rejected mixed requests must never reach other specialists.
         research_context = EvolutionAgentContext(self.engine, cycle_payload, root) if isolated else context
         outcomes: list[AgentOutcome] = []
@@ -570,6 +582,8 @@ class EvolutionAgentCoordinator:
             try:
                 agent_context = research_context if agent.agent_id == ExperimentationAgent.agent_id else context
                 raw = agent.run(agent_context)
+                if type(raw) is not AgentOutcome or raw.agent_id != agent.agent_id:
+                    raise ValueError("Specialist outcome identity mismatch")
                 outcome = AgentOutcome(raw.agent_id, raw.status, raw.summary, raw.evidence,
                                        raw.artifacts, round((time.perf_counter() - started) * 1000, 3))
             except Exception as exc:
