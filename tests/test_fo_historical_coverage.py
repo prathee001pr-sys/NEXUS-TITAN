@@ -800,3 +800,62 @@ def test_historical_coverage_reads_pinned_parquet_future(scenario):
     assert report["status"] == "DECLARED_COVERAGE_STRUCTURAL_ONLY"
     assert report["cases"][0]["futures_sha256"] == sha(parquet)
     assert report["cases"][0]["directional_oos"]["candidate_labels"] == 232
+
+
+def _cross_batch_index(root, discovery, validation):
+    entries = [{"directory": name, "manifest_sha256": pin}
+               for name, pin in (("discovery",discovery),("validation",validation))]
+    expected = [{"underlying":"NIFTY","session_date":d} for d in ("2026-11-02","2026-11-03")]
+    return {"schema":"titan.fo.cross-batch-coverage.v1","research_profile":"session-oos",
+            "expected":expected,"batches":entries}
+
+
+def _save_cross_batch(root, index):
+    path = root/"coverage-index.json"
+    path.write_text(json.dumps(index),encoding="utf-8")
+    return sha(path)
+
+
+def test_cross_batch_actual_session_aggregation(weakness_cohorts):
+    from scripts.inspect_fo_cross_batch_coverage import run
+    root, discovery, validation = weakness_cohorts
+    idx = _cross_batch_index(root, discovery, validation)
+    pin = _save_cross_batch(root, idx)
+    report = run(root, expected_sha256=pin)
+    assert report["status"] == "DECLARED_COVERAGE_STRUCTURAL_ONLY"
+    assert report["inspected_sessions"] == 2
+    assert report["by_underlying"]["NIFTY"]["directional"]["candidate_labels"] == 464
+    assert report["by_underlying"]["BANKNIFTY"]["inspected"] == 0
+    assert report["real_market_performance_verified"] is False
+    assert report == run(root, expected_sha256=pin)
+
+
+def test_cross_batch_unassigned_session_blocks_completion(weakness_cohorts):
+    from scripts.inspect_fo_cross_batch_coverage import run
+    root, discovery, validation = weakness_cohorts
+    idx = _cross_batch_index(root, discovery, validation)
+    idx["expected"].append({"underlying":"BANKNIFTY","session_date":"2026-11-03"})
+    result = run(root, expected_sha256=_save_cross_batch(root, idx))
+    assert result["status"] == "INCOMPLETE_DECLARED_COVERAGE"
+    assert result["missing_sessions"] == result["unassigned_sessions"] == idx["expected"][-1:]
+
+
+@pytest.mark.parametrize("fault",["overlap","pin","profile","changed-data"])
+def test_cross_batch_rejects_bad_evidence(weakness_cohorts,fault):
+    from scripts.inspect_fo_cross_batch_coverage import run
+    root, discovery, validation = weakness_cohorts
+    idx = _cross_batch_index(root, discovery, validation)
+    if fault == "overlap":
+        shutil.copytree(root/"discovery",root/"copy")
+        manifest = root/"copy"/"coverage.json"
+        manifest.write_bytes(manifest.read_bytes()+b"\n")
+        idx["batches"][1] = {"directory":"copy","manifest_sha256":sha(manifest)}
+    elif fault == "pin":
+        idx["batches"][1]["manifest_sha256"] = "0"*64
+    elif fault == "profile":
+        idx["research_profile"] = "structural"
+    else:
+        path = root/"validation/session/future/future.csv"
+        path.write_bytes(path.read_bytes()+b"changed")
+    with pytest.raises(ValueError):
+        run(root, expected_sha256=_save_cross_batch(root, idx))

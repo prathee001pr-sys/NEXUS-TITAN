@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The bundled scripts are the same entry points used from a source checkout.
 sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "scripts")]
 
-from scripts import research_fo_contract_minutes, run_fo_agent_study, run_fo_session_calibration
+from scripts import research_fo_contract_minutes, run_fo_agent_study, run_fo_session_calibration, inspect_fo_cross_batch_coverage
 from scripts import prepare_fo_intake, run_fo_local_intake, verify_fo_cash_sequence, reconcile_fo_forward_replay
 from scripts import verify_fo_replay_batch, verify_prepared_fo_replay, compare_fo_reference, compare_prepared_fo_reference, compare_fo_reference_batch, inspect_fo_forward_progress
 from scripts import screen_fo_vendor_sample, screen_fo_vendor_rows, audit_fo_session_pair, inspect_fo_historical_coverage, review_fo_weakness_hypotheses, inspect_fo_research_memory
@@ -78,6 +78,7 @@ COMMANDS = {
     "compare-reference-batch": (compare_fo_reference_batch.main, "compare pinned private references across sessions"),
     "research-memory": (inspect_fo_research_memory.main, "rebuild pinned private research history"),
     "weakness-review": (review_fo_weakness_hypotheses.main, "review one-change hypotheses against a later cohort"),
+    "cross-batch-coverage": (inspect_fo_cross_batch_coverage.main, "audit larger pinned private session inventories"),
     "historical-coverage": (inspect_fo_historical_coverage.main, "audit declared private historical sessions"),
     "forward-reconcile": (reconcile_fo_forward_replay.main, "reconcile forward claims against fresh selected replays"),
     "forward-progress": (inspect_fo_forward_progress.main, "inspect private forward session progress"),
