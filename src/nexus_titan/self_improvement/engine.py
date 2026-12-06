@@ -317,6 +317,122 @@ class LearningStore:
                 "automatic_agent_mutation_authorized": False,
                 "strategy_promotion_authorized": False, "live_trading_authorized": False}
 
+    def evaluate_specialist_error_review(self, learning_id: str) -> dict[str, Any]:
+        """Compare the pinned error-review window with the first later fixed window.
+
+        Uses local audit observations only. Different workloads or versions may
+        explain a change in errors; this is not causal evidence or a skill test.
+        A complete comparison is immutable; no repair or permission is applied.
+        """
+        prefix = "specialist-review:"
+        if (type(learning_id) is not str or not learning_id.startswith(prefix)
+                or len(learning_id) != len(prefix) + 64
+                or any(c not in "0123456789abcdef" for c in learning_id[len(prefix):])):
+            raise ValueError("Canonical specialist review ID required")
+        flags = {
+            "automatic_agent_mutation_authorized": False,
+            "independent_test_verified": False,
+            "strategy_promotion_authorized": False,
+            "paper_order_authorized": False,
+            "live_trading_authorized": False,
+        }
+        failure = {"ERROR", "PROVIDER_ERROR"}
+        known = failure | {
+            "IDLE", "COMPLETED", "LLM_SYNTHESIS_UNVERIFIED", "REVIEW_REQUIRED",
+            "PROPOSED", "BLOCKED", "PROPOSED_FOR_REVIEW", "PROMOTION_BLOCKED",
+            "RESEARCH_ONLY", "ELIGIBLE_FOR_REVIEW", "PASS", "INCOMPLETE_OR_FAILED",
+            "CLEAR_WITHIN_CHECKED_SCOPE", "PROMOTED",
+        }
+
+        def summarize(rows):
+            active = errors = 0
+            pins = []
+            for row in rows:
+                raw = row["details_json"]
+                if type(raw) is not str:
+                    raise ValueError("Invalid specialist audit evidence")
+                pins.append([row["audit_id"], hashlib.sha256(raw.encode("utf-8")).hexdigest()])
+                item = json.loads(raw)
+                if type(item) is not dict:
+                    raise ValueError("Invalid specialist audit evidence")
+                status, duration = item.get("status"), item.get("duration_ms")
+                if (type(status) is not str or status not in known
+                        or type(duration) not in (float, int)
+                        or not 0 <= duration <= 1e12 or not math.isfinite(duration)):
+                    raise ValueError("Invalid specialist audit evidence")
+                active += status != "IDLE"
+                errors += status in failure
+            return {"events": len(rows), "active_events": active, "error_events": errors,
+                    "audit_window_sha256": _skill_digest(pins),
+                    "oldest_audit_id": min((r["audit_id"] for r in rows), default=None),
+                    "newest_audit_id": max((r["audit_id"] for r in rows), default=None)}
+
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (learning_id,)).fetchone()
+            if (row is None or row["topic"] != "evolve-specialist-review-task"
+                    or row["confidence"] != 0.0 or len(row["content"]) > 100000):
+                raise ValueError("Specialist review task missing or invalid")
+            body = json.loads(row["content"])
+            if (type(body) is not dict or body.get("schema") != "titan.evolve.specialist-review-task.v1"
+                    or body.get("status") != "UNTESTED_RESEARCH_REVIEW"
+                    or any(body.get(key) is not value for key, value in flags.items())
+                    or row["source"] != _skill_digest(body)
+                    or learning_id != prefix + row["source"]):
+                raise ValueError("Specialist review integrity mismatch")
+            task, observation, window = body.get("task"), body.get("observation"), body.get("window_per_agent")
+            if type(task) is not dict or type(observation) is not dict:
+                raise ValueError("Invalid specialist review task")
+            agent, action = task.get("agent_id"), task.get("action")
+            if (type(agent) is not str or not agent.strip() or len(agent) > 128
+                    or action not in ("REPRODUCE_REPEATED_FAILURE", "REPRODUCE_RECORDED_ERROR")
+                    or json.loads(row["tags_json"]) != ["research-only", agent, action]
+                    or type(window) is not int or not 1 <= window <= 100):
+                raise ValueError("Only bounded error-review tasks can be compared")
+            boundary = observation.get("newest_audit_id")
+            if type(boundary) is not int or boundary < 1:
+                raise ValueError("Invalid specialist review audit boundary")
+            query = ("SELECT audit_id, details_json FROM audit_log WHERE event='EVOLVE_AGENT_RUN' "
+                     "AND entity_type='agent' AND entity_id=? ")
+            baseline_rows = db.execute(query + "AND audit_id<=? ORDER BY audit_id DESC LIMIT ?",
+                                       (agent, boundary, window)).fetchall()
+            baseline = summarize(baseline_rows)
+            if any(observation.get(key) != value for key, value in baseline.items()):
+                raise ValueError("Pinned specialist audit window changed")
+            if not baseline["error_events"]:
+                raise ValueError("Error review has no baseline error")
+            later_rows = db.execute(query + "AND audit_id>? ORDER BY audit_id ASC LIMIT ?",
+                                    (agent, boundary, window)).fetchall()
+            # Digest ordering follows the health report's descending audit order.
+            later = summarize(list(reversed(later_rows)))
+            result = {
+                "schema": "titan.evolve.specialist-error-review.v1",
+                "task_id": learning_id, "task_sha256": row["source"], "agent_id": agent,
+                "window_per_agent": window, "baseline": baseline, "later": later,
+                "minimum_active_events_per_window": 5,
+                "scope": "local error-rate comparison; workload and causality unverified",
+                **flags,
+            }
+            identity = "specialist-error-review:" + _skill_digest([learning_id, result["schema"]])
+            if len(later_rows) < window:
+                if db.execute("SELECT 1 FROM learnings WHERE learning_id=?", (identity,)).fetchone():
+                    raise ValueError("Previously recorded specialist review window is incomplete")
+                return {**result, "disposition": "AWAITING_FIXED_WINDOW", "record_id": None, "added": False}
+            if min(baseline["active_events"], later["active_events"]) < 5:
+                disposition = "INSUFFICIENT_ACTIVE_EVIDENCE"
+            else:
+                left = baseline["error_events"] * later["active_events"]
+                right = later["error_events"] * baseline["active_events"]
+                disposition = ("LOWER_OBSERVED_ERROR_RATE" if right < left else
+                               "HIGHER_OBSERVED_ERROR_RATE" if right > left else "UNCHANGED_ERROR_RATE")
+            result["disposition"] = disposition
+            record = LearningRecord(identity, "evolve-specialist-error-review", _skill_json(result),
+                                    _skill_digest(result), _now(), 0.0,
+                                    "Local retrospective operational comparison; no causal improvement claim.",
+                                    ("research-only", agent, disposition))
+            added = self._checkpoint_records(db, [record])
+            return {**result, "record_id": identity, "added": bool(added)}
+
     def add_learning(self, record: LearningRecord) -> None:
         with self._connect() as db:
             self._insert_learning(db, record)

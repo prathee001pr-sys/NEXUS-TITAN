@@ -83,6 +83,13 @@ class DashboardBackendService:
             return unattached_stage50_dashboard()
         return self.stage50_paper_dashboard.snapshot()
 
+    def get_evolve_health(self, *, window: int = 30) -> dict[str, Any]:
+        """Read existing local EVOLVE history; never run agents or contact providers."""
+        from nexus_titan.self_improvement.agents import DEFAULT_SPECIALIST_AGENTS
+
+        return self.evolve_engine.store.specialist_health(
+            tuple(agent.agent_id for agent in DEFAULT_SPECIALIST_AGENTS), window=window)
+
     def get_system_telemetry(self) -> dict[str, Any]:
         account_snapshot = self.account.dashboard_account_snapshot()
         module_names = [
@@ -123,6 +130,7 @@ class DashboardBackendService:
             "modules": modules,
             "self_improvement": self.evolve_engine.get_status(),
             "self_improvement_agents": coordinator.status(),
+            "self_improvement_health": self.get_evolve_health(),
             "self_improvement_capabilities": [
                 {"name": "Provenance-backed learning memory", "status": "AVAILABLE"},
                 {"name": "Allow-listed research ingestion", "status": "AVAILABLE", "network_enabled": False},
@@ -186,7 +194,7 @@ class DashboardBackendService:
             instrument_type="EQUITY_DELIVERY",
         )
         _, walk = rolling_walk_forward_validation(
-            candles, lambda _: (lambda i, rows: AVAILABLE_STRATEGIES[strategy_key]().get_signal(i, rows)),
+            candles, lambda _: strategy.get_signal,
             num_folds=3, min_trades_gate=5, starting_capital=self.account.current_capital,
         )
         monte = run_monte_carlo_simulation(

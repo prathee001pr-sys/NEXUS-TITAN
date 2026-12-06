@@ -225,3 +225,70 @@ def test_healthy_history_has_no_review_tasks(tmp_path):
     result = store.checkpoint_specialist_review(("A",))
     assert result["tasks"] == [] and result["new_records"] == 0
     assert not store.list_learnings()
+
+
+def test_fixed_error_review_waits_then_records_and_never_reselects(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for status in ("ERROR", "COMPLETED", "ERROR", "COMPLETED", "ERROR"):
+        event(store, "A", status)
+    task = store.checkpoint_specialist_review(("A",), window=5)["tasks"][0]["learning_id"]
+    for _ in range(4):
+        event(store, "A", "COMPLETED")
+    waiting = store.evaluate_specialist_error_review(task)
+    assert waiting["disposition"] == "AWAITING_FIXED_WINDOW"
+    assert waiting["record_id"] is None
+    event(store, "A", "ERROR")
+    result = store.evaluate_specialist_error_review(task)
+    assert result["disposition"] == "LOWER_OBSERVED_ERROR_RATE"
+    assert result["baseline"]["error_events"] == 3
+    assert result["later"]["error_events"] == 1
+    assert result["added"] and not result["independent_test_verified"]
+    assert not result["strategy_promotion_authorized"]
+    for _ in range(5):
+        event(store, "A", "ERROR")
+    replay = LearningStore(store.db_path).evaluate_specialist_error_review(task)
+    assert replay == {**result, "added": False}
+
+
+def test_error_review_refuses_changed_baseline(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for _ in range(5):
+        event(store, "A", "ERROR")
+    task = store.checkpoint_specialist_review(("A",), window=5)["tasks"][0]["learning_id"]
+    with store._connect() as db:
+        db.execute("UPDATE audit_log SET details_json=? WHERE audit_id=1",
+                   ('{"status":"COMPLETED","duration_ms":1}',))
+    with pytest.raises(ValueError, match="Pinned specialist audit window"):
+        store.evaluate_specialist_error_review(task)
+    assert not store.list_learnings(topic="evolve-specialist-error-review")
+
+
+@pytest.mark.parametrize("later_status,expected", [
+    ("ERROR", "HIGHER_OBSERVED_ERROR_RATE"),
+    ("IDLE", "INSUFFICIENT_ACTIVE_EVIDENCE"),
+])
+def test_error_review_preserves_negative_and_thin_results(tmp_path, later_status, expected):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for status in ("ERROR", "COMPLETED", "COMPLETED", "COMPLETED", "COMPLETED"):
+        event(store, "A", status)
+    task = store.checkpoint_specialist_review(("A",), window=5)["tasks"][0]["learning_id"]
+    for _ in range(5):
+        event(store, "A", later_status)
+    result = store.evaluate_specialist_error_review(task)
+    assert result["disposition"] == expected and result["added"]
+    assert not result["automatic_agent_mutation_authorized"]
+
+
+def test_completed_error_review_cannot_return_to_waiting_after_history_deletion(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for _ in range(5):
+        event(store, "A", "ERROR")
+    task = store.checkpoint_specialist_review(("A",), window=5)["tasks"][0]["learning_id"]
+    for _ in range(5):
+        event(store, "A", "COMPLETED")
+    completed = store.evaluate_specialist_error_review(task)
+    with store._connect() as db:
+        db.execute("DELETE FROM audit_log WHERE audit_id=?",
+                   (completed["later"]["newest_audit_id"],))
+    with pytest.raises(ValueError, match="window is incomplete"):
+        store.evaluate_specialist_error_review(task)
