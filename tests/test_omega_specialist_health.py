@@ -99,3 +99,47 @@ def test_recorded_agent_failure_excludes_private_payload(tmp_path):
     report = coordinator.health_report()
     assert report["agents"]["BROKEN_FIXTURE"]["health"] == "REPEATED_FAILURE_REVIEW"
     assert "private fixture content" not in str(report)
+
+
+def test_health_backlog_prioritizes_integrity_and_failures(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    event(store, "A", "COMPLETED", True)
+    for _ in range(3):
+        event(store, "B", "ERROR")
+    event(store, "C", "PROVIDER_ERROR")
+    for duration in [10] * 5 + [210] * 5:
+        event(store, "D", "COMPLETED", duration)
+    event(store, "E", "IDLE")
+    report = store.specialist_health(("E", "D", "C", "B", "A"))
+    assert [row["agent_id"] for row in report["research_review_backlog"]] == ["A", "B", "C", "D", "E"]
+    assert report["agents"]["D"]["completed_latency_comparison"] == {
+        "recent_median_ms": 210, "previous_median_ms": 10,
+        "sample_per_group": 5, "review_required": True}
+    assert not report["automatic_agent_mutation_authorized"]
+    assert not store.list_learnings()
+
+
+def test_latency_review_excludes_idle_and_errors_and_requires_two_groups(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for _ in range(5):
+        event(store, "A", "COMPLETED", 10)
+        event(store, "A", "IDLE", 5000)
+        event(store, "A", "ERROR", 1000)
+    for _ in range(4):
+        event(store, "A", "COMPLETED", 220)
+    thin = store.specialist_health(("A",))["agents"]["A"]["completed_latency_comparison"]
+    assert thin["recent_median_ms"] is None
+    event(store, "A", "COMPLETED", 220)
+    report = store.specialist_health(("A",))["agents"]["A"]["completed_latency_comparison"]
+    assert report["review_required"] and report["previous_median_ms"] == 10
+    assert report["recent_median_ms"] == 220
+
+
+def test_latency_review_does_not_use_malformed_evidence(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for duration in [10] * 5 + [210] * 5:
+        event(store, "A", "COMPLETED", duration)
+    event(store, "A", "COMPLETED", True)
+    report = store.specialist_health(("A",))
+    assert report["agents"]["A"]["completed_latency_comparison"]["recent_median_ms"] is None
+    assert [row["action"] for row in report["research_review_backlog"]] == ["RECONCILE_AUDIT_HISTORY"]
