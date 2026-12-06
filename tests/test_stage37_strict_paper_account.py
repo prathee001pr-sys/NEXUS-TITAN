@@ -366,3 +366,16 @@ def test_invalid_durable_strict_policy_cannot_resume(tmp_path, column, value):
         db.execute(f"UPDATE account_state SET {column}=?", (value,))
     with pytest.raises(PermissionError, match="Invalid durable strict"):
         _account(tmp_path)
+
+
+def test_changed_pending_price_cannot_release_budget_before_cancellation(tmp_path):
+    account = _account(tmp_path, max_portfolio_exposure_pct=2)
+    order = account.submit_order("A", "BUY", 10, entry_price=100, stop_price=99)
+    order.reservation_price = 10
+    assert account.paper_commitments()["status"] == "UNAVAILABLE_PENDING_ORDER_TERMS"
+    with pytest.raises(ValueError, match="reserved terms"):
+        _buy(account)
+    with pytest.raises(ValueError, match="reserved terms"):
+        account.approve_order(order.order_id, "OWNER")
+    account.cancel_order(order.order_id)
+    assert _buy(account).state is OrderState.PENDING_APPROVAL

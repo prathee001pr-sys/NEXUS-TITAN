@@ -153,6 +153,7 @@ class VirtualOrder:
     risk_policy_fingerprint: str | None = None
     reservation_price: float | None = None
     submission_sha256: str | None = None
+    admission_sha256: str | None = None
 
     @property
     def remaining_qty(self) -> int:
@@ -193,6 +194,7 @@ class VirtualOrder:
             reject_reason=data.get("reject_reason"), is_emergency=data.get("is_emergency", False),
             risk_policy_fingerprint=data.get("risk_policy_fingerprint"),
             reservation_price=data.get("reservation_price"), submission_sha256=data.get("submission_sha256"),
+            admission_sha256=data.get("admission_sha256"),
         )
 
 
@@ -339,21 +341,35 @@ class VirtualAccount:
         fees = calculate_indian_trade_costs("BUY", price, quantity, instrument).total_charges
         return notional, principal + fees
 
+    @staticmethod
+    def _validate_open_buy(order):
+        if (type(order.quantity) is not int or type(order.filled_qty) is not int
+                or not 0 <= order.filled_qty < order.quantity
+                or any(f.order_id != order.order_id or type(f.quantity) is not int or f.quantity <= 0
+                       for f in order.fills)
+                or order.filled_qty != sum(f.quantity for f in order.fills)):
+            raise PaperAdmissionDenied("Inconsistent pending BUY quantity or fills")
+        if order.state in (OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED) and (
+                order.approval is None or order.approval.order_id != order.order_id
+                or order.approval.order_snapshot_hash != order.compute_snapshot_hash()):
+            raise PaperAdmissionDenied("Pending BUY terms disagree with manual approval")
+
     def _pending_commitments(self, *, exclude=None):
         notional = cash = 0.0
         symbols = set()
         for order in self.orders.values():
-            if order.order_id == exclude or order.side != OrderSide.BUY or order.state not in (
+            if order.order_id == exclude or order.state not in (
                 OrderState.PENDING_APPROVAL, OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED,
             ):
                 continue
-            if (type(order.quantity) is not int or type(order.filled_qty) is not int
-                    or not 0 <= order.filled_qty < order.quantity
-                    or order.filled_qty != sum(f.quantity for f in order.fills)):
-                raise PaperAdmissionDenied("Inconsistent pending BUY quantity or fills")
             price = order.reservation_price if order.reservation_price is not None else order.limit_price
-            if price is None:
+            if order.side is OrderSide.BUY and price is None:
                 raise PaperAdmissionDenied("Unpriced pending BUY requires cancellation or completion before new exposure")
+            if order.admission_sha256 is not None and order.admission_sha256 != order.compute_snapshot_hash():
+                raise PaperAdmissionDenied("Pending order no longer matches its reserved terms")
+            if order.side is not OrderSide.BUY:
+                continue
+            self._validate_open_buy(order)
             exposure, debit = self._buy_commitment(order.instrument_type, _mark_price(price), order.remaining_qty)
             notional += exposure
             cash += debit
@@ -832,6 +848,8 @@ class VirtualAccount:
             if previous is not None:
                 if previous.submission_sha256 != submission_sha:
                     raise PaperAdmissionDenied("Order request conflicts with its previously recorded terms")
+                if previous.admission_sha256 is not None and previous.admission_sha256 != previous.compute_snapshot_hash():
+                    raise PaperAdmissionDenied("Recorded order no longer matches its reserved terms")
                 return previous
         if self.strict_paper_mode and side_enum is OrderSide.SELL:
             key = symbol.strip().upper()
@@ -889,6 +907,8 @@ class VirtualAccount:
             order.reservation_price = float(indicative)
         if self.gateway_only_mode and side_enum is OrderSide.BUY:
             order.risk_policy_fingerprint=self._risk_policy_fingerprint()
+        if self.strict_paper_mode and side_enum is OrderSide.BUY:
+            order.admission_sha256 = order.compute_snapshot_hash()
         if self.kill_switched and not is_emergency:
             return self._reject(order, "Trading is locked by the emergency kill switch.")
         if self.trading_mode == TradingMode.MANUAL_APPROVAL and not is_emergency:
@@ -941,6 +961,8 @@ class VirtualAccount:
             if order is None or order.state != OrderState.PENDING_APPROVAL:
                 raise ValueError("Order is missing or is not pending approval.")
             self._assert_buy_policy_evidence(order)
+            if order.admission_sha256 is not None and order.admission_sha256 != order.compute_snapshot_hash():
+                raise PaperAdmissionDenied("Pending order no longer matches its reserved terms")
             if self.kill_switched:
                 raise PermissionError("Emergency kill switch prohibits order approval")
             return order
@@ -1049,6 +1071,7 @@ class VirtualAccount:
             pending = reserved = 0.0
             occupied = set(self.positions)
             if self.strict_paper_mode:
+                self._validate_open_buy(order)
                 pending, reserved, symbols = self._pending_commitments(exclude=order_id)
                 occupied.update(symbols)
                 remainder = order.remaining_qty - qty

@@ -45,10 +45,14 @@ immediately. Legacy migration test also uses a genuinely persisted baseline.
 2. Per-account Python dictionaries, risk configuration and callback are still
    writable by the process. This is **not** trusted identity, external
    signature verification or a secure broker-side order authorization.
-3. Durable account writes currently use last-writer-wins SQLite snapshots
-   without a per-account compare-and-swap revision. Multiple processes may
-   overwrite each other's work. **Stage38 must address this before any
-   multi-process paper validation claim.**
+3. Stage38 added SQLite compare-and-swap revisions. A competing writer or
+   failed save requires a fresh handle. Current strict accounts reserve gross
+   exposure and cash or futures margin plus estimated entry fees for unfinished
+   BUY orders. The dashboard exposes these commitments from one revision.
+   Submit retries can supply the same `client_order_id`. A retry with identical
+   terms returns the existing order, including its terminal state. A changed
+   request is rejected. Cancel a legacy unpriced pending BUY to free admission
+   when its original terms cannot be recovered.
 4. `VirtualAccount` and the research options ledger are still separate,
    non-atomic accounts; equality of their IDs means no shared portfolio.
 5. Risk calculations depend on caller-provided prices, exposures and market

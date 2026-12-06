@@ -68,3 +68,12 @@ keys in the same local LearningStore. Rejected and insufficient evaluations
 consume these keys too. Exact replay is idempotent; conflicting new campaigns
 are refused. This is a prospective local registry, not a migration of older
 receipts or a guarantee of independent custody across databases.
+
+Cross-batch calibration v2 requires one declared dataset class throughout each
+selected market's discovery and holdout. The portable runner derives the class
+from the pinned futures and options manifests and records it in both receipts.
+A licensed-history declaration still requires independent rights and source
+verification. Within one learning database, discovery also checks earlier
+holdouts, and holdouts check earlier discovery. The check covers the market date
+and normalized futures closes, including archived cross-batch receipts. Keep
+earlier fits with their original evaluator when reproducing them.
