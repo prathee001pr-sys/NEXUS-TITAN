@@ -55,13 +55,19 @@ class TradingIntelligencePipeline:
     """
 
     def __init__(self, consensus: ConsensusEngine | None = None,
-                 risk_engine: AuthoritativeRiskEngine | None = None) -> None:
+                 risk_engine: AuthoritativeRiskEngine | None = None, *,
+                 expected_roles: tuple[str, ...] | None = None) -> None:
+        # Trusted workflow configuration; never inferred from incoming proposals.
+        self._expected_roles = expected_roles
         self.consensus = consensus or ConsensusEngine()
         self.risk_engine = risk_engine or AuthoritativeRiskEngine()
 
     def evaluate(self, state: MarketState, proposals: Iterable[SignalProposal],
                  risk_request: RiskRequest | None = None) -> PipelineResult:
-        consensus = self.consensus.evaluate(state, proposals)
+        if self._expected_roles is None:
+            consensus = self.consensus.evaluate(state, proposals)
+        else:
+            consensus = self.consensus.evaluate(state, proposals, expected_roles=self._expected_roles)
         if consensus.decision is Decision.DATA_INVALID:
             return PipelineResult(PipelineStatus.DATA_INVALID, consensus, None, 0,
                                   "Market-state quality gate failed.")
