@@ -7,6 +7,7 @@ strategy promotion. Hash-chain is local/tamper-evident, not signed or durable.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import re
@@ -70,6 +71,72 @@ class FORegimeScore:
 
 
 @dataclass(frozen=True, slots=True)
+class FOWalkForwardBlend:
+    underlying: str
+    regime: str
+    horizon_seconds: float
+    selected_pairs: int
+    overlapping_pairs_excluded: int
+    scored_pairs: int
+    mean_champion_weight: float | None
+    blend_brier: float | None
+    equal_weight_brier: float | None
+    champion_brier: float | None
+    challenger_brier: float | None
+
+
+def _walk_forward_blends(shared, champion, challenger, outcomes, minimum):
+    """Fit a bounded linear pool on labels resolved strictly before each forecast."""
+    groups = {}
+    for episode in shared:
+        f = champion[episode]
+        key = (f.underlying, f.regime, (f.horizon_at - f.predicted_at).total_seconds())
+        groups.setdefault(key, []).append(f)
+    reports = []
+    for (market, regime, horizon), rows in sorted(groups.items()):
+        pending = []
+        prior_count = selected = scored = 0
+        numerator = denominator = weight_sum = 0.0
+        blend_loss = equal_loss = champion_loss = challenger_loss = 0.0
+        last_horizon = None
+        for f in sorted(rows, key=lambda row: (row.predicted_at, row.episode_id)):
+            if last_horizon is not None and f.predicted_at < last_horizon:
+                continue
+            last_horizon = f.horizon_at
+            selected += 1
+            while pending and pending[0][0] < f.predicted_at:
+                _, _, cross, square = heapq.heappop(pending)
+                numerator += cross
+                denominator += square
+                prior_count += 1
+            a, b = f.probability_up, challenger[f.episode_id].probability_up
+            outcome = outcomes.get(f.episode_id)
+            if outcome is None:
+                continue
+            y = float(outcome.up)
+            if prior_count >= minimum:
+                # Least-squares weight minimizing prior paired Brier loss.
+                w = min(1.0, max(0.0, numerator / denominator)) if denominator else 0.5
+                blend_loss += (b + w * (a-b) - y)**2
+                equal_loss += ((a+b)/2 - y)**2
+                champion_loss += (a-y)**2
+                challenger_loss += (b-y)**2
+                weight_sum += w
+                scored += 1
+            heapq.heappush(pending, (outcome.resolved_at, f.episode_id, (a-b)*(y-b), (a-b)**2))
+        reports.append(FOWalkForwardBlend(
+            underlying=market, regime=regime, horizon_seconds=horizon,
+            selected_pairs=selected, overlapping_pairs_excluded=len(rows)-selected, scored_pairs=scored,
+            mean_champion_weight=weight_sum/scored if scored else None,
+            blend_brier=blend_loss/scored if scored else None,
+            equal_weight_brier=equal_loss/scored if scored else None,
+            champion_brier=champion_loss/scored if scored else None,
+            challenger_brier=challenger_loss/scored if scored else None,
+        ))
+    return tuple(reports)
+
+
+@dataclass(frozen=True, slots=True)
 class FOEvolveReview:
     champion: str
     challenger: str
@@ -97,6 +164,7 @@ class FOEvolveReview:
     live_trading_enabled: bool = False
     broker_orders_transmitted: int = 0
     verdict: str = "STAGE73_RESEARCH_ONLY_NO_GO"
+    walk_forward_blends: tuple[FOWalkForwardBlend, ...] = ()
 
 
 def _aware(t: datetime, name: str) -> datetime:
@@ -235,6 +303,11 @@ class Stage73FOExperienceMemory:
         )
         for prior in self._forecasts.values():
             if prior.episode_id != episode:
+                if (prior.underlying == rec.underlying and
+                    ((prior.observed_at, prior.horizon_at) == (rec.observed_at, rec.horizon_at)
+                     or (prior.stage72_sha256, prior.stage71_sha256, prior.horizon_at-prior.predicted_at)
+                     == (rec.stage72_sha256, rec.stage71_sha256, rec.horizon_at-rec.predicted_at))):
+                    raise Stage73Blocked("Same forecast evidence or market window already registered under another episode")
                 continue
             for field in (
                 "underlying", "regime", "stage72_sha256", "stage71_sha256",
@@ -271,7 +344,7 @@ class Stage73FOExperienceMemory:
 
     def compare(
         self, *, champion: str, challenger: str,
-        min_paired_samples: int = 100,
+        min_paired_samples: int = 100, underlying: str | None = None,
     ) -> FOEvolveReview:
         if not self.verify_local_integrity():
             raise Stage73Blocked("Local research journal integrity failed")
@@ -280,12 +353,20 @@ class Stage73FOExperienceMemory:
             raise Stage73Blocked("Distinct model IDs required")
         if type(min_paired_samples) is not int or not 2 <= min_paired_samples <= 10000:
             raise Stage73Blocked("Invalid minimum paired sample count")
-        by_model: dict[str, dict[str, FOForecast]] = {a: {}, b: {}}
+        if underlying is not None and underlying not in ("NIFTY", "BANKNIFTY"):
+            raise Stage73Blocked("Unsupported F&O underlying")
+        forecasts: dict[str, dict[str, FOForecast]] = {a: {}, b: {}}
+        unresolved = set()
         for (ep, model), f in self._forecasts.items():
-            if model in by_model and ep in self._outcomes:
-                if f.evidence_split != "OUT_OF_SAMPLE":
-                    raise Stage73Blocked("Only held-out OOS evidence accepted")
-                by_model[model][ep] = f
+            if model not in forecasts or (underlying is not None and f.underlying != underlying):
+                continue
+            if f.evidence_split != "OUT_OF_SAMPLE":
+                raise Stage73Blocked("Only held-out OOS evidence accepted")
+            forecasts[model][ep] = f
+            if ep not in self._outcomes:
+                unresolved.add(ep)
+        by_model = {model: {ep: f for ep, f in rows.items() if ep in self._outcomes}
+                    for model, rows in forecasts.items()}
         shared = sorted(set(by_model[a]) & set(by_model[b]))
         unmatched = set(by_model[a]) ^ set(by_model[b])
         calibrations = {}
@@ -321,10 +402,17 @@ class Stage73FOExperienceMemory:
         a_brier, b_brier = paired_brier(a), paired_brier(b)
         delta = b_brier - a_brier if a_brier is not None and b_brier is not None else None
         improved = delta is not None and delta < 0
-        enough = len(shared) >= min_paired_samples and not unmatched
+        markets = {f.underlying for forecasts in by_model.values() for f in forecasts.values()}
+        blends = _walk_forward_blends(forecasts[a].keys() & forecasts[b].keys(),
+                                      forecasts[a], forecasts[b], self._outcomes, min_paired_samples)
+        enough = len(shared) >= min_paired_samples and not unmatched and not unresolved and len(markets) == 1
         blockers = []
         if not enough:
             blockers.append("INSUFFICIENT_OR_UNPAIRED_OUT_OF_SAMPLE_EVIDENCE")
+        if len(markets) > 1:
+            blockers.append("SEPARATE_UNDERLYING_REVIEWS_REQUIRED")
+        if unresolved:
+            blockers.append("REQUESTED_MODEL_OUTCOMES_PENDING")
         if not improved:
             blockers.append("NO_OBSERVED_PAIRED_BRIER_IMPROVEMENT")
         blockers.extend((
@@ -333,14 +421,14 @@ class Stage73FOExperienceMemory:
         ))
         audit = _hash(json.dumps(
             [self.journal_head_sha256, a, b, shared, min_paired_samples,
-             a_brier, b_brier], separators=(",", ":"), allow_nan=False,
+             a_brier, b_brier, underlying, [asdict(row) for row in blends]], separators=(",", ":"), allow_nan=False,
         ))
         return FOEvolveReview(
             champion=a, challenger=b,
             champion_calibration=calibrations[a],
             challenger_calibration=calibrations[b],
             paired_count=len(shared), unpaired_count=len(unmatched),
-            unresolved_count=len({ep for ep, _ in self._forecasts} - set(self._outcomes)),
+            unresolved_count=len(unresolved), walk_forward_blends=blends,
             champion_paired_brier=a_brier, challenger_paired_brier=b_brier,
             challenger_minus_champion_brier=delta,
             lower_challenger_brier_observed=improved,
