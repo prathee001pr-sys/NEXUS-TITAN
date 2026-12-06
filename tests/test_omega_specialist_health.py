@@ -315,15 +315,15 @@ def test_isolated_review_workflow_connects_health_checkpoint_and_evaluation(tmp_
     assert coordinator.health_report(window=5)["agents"]["DEEP_RESEARCH"]["events"] == 5
 
 
-@pytest.mark.parametrize("request", [
+@pytest.mark.parametrize("review_request", [
     {"operation": "checkpoint", "promote_skill": True},
     {"operation": "evaluate", "learning_id": "bad", "window": 5},
     {"operation": "run_agent"}, {"operation": "health", "window": True},
     {"operation": "health", "agents": ["A"]},
 ])
-def test_isolated_review_rejects_mixed_or_invalid_requests(tmp_path, request):
+def test_isolated_review_rejects_mixed_or_invalid_requests(tmp_path, review_request):
     store = LearningStore(tmp_path / "memory.sqlite")
     coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
     with pytest.raises(ValueError):
-        coordinator.run_improvement_review(request)
+        coordinator.run_improvement_review(review_request)
     assert not store.list_learnings()
