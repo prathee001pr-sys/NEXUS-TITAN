@@ -404,3 +404,52 @@ def test_omega_coordinator_rejects_mismatched_outcome_identity(tmp_path):
     coordinator.agents = (Mislabelled(),)
     outcome = coordinator.run_cycle()[0]
     assert outcome.agent_id == "RESEARCH_PROBE" and outcome.status == "ERROR"
+
+
+def test_omega_audit_lineage_resolves_reviews_and_meta_learning(tmp_path):
+    path, db = tmp_path / "source.csv", tmp_path / "memory.sqlite"
+    pin = tape(path)
+    fit, validate, audit = (run_study(path, "NIFTY", db, phase, csv_sha256=pin)
+                            for phase in ("fit", "validate", "audit"))
+    store = LearningStore(db)
+    graph = store.market_analyst_lineage(audit["record_id"])
+    reviews = {row["kind"]: row for row in graph["linked_reviews"]}
+    assert reviews["learning-review"]["learning_id"] == audit["learning_review_id"]
+    assert reviews["day-robustness"]["learning_id"] == audit["day_robustness_id"]
+    assert reviews["learning-review"]["calibration_disposition"] == audit["learning_review"]["calibration_disposition"]
+    assert reviews["day-robustness"]["selected_method"] == audit["day_robustness"]["meta_learning"]["selected_method"]
+    assert len(graph["review_links"]) == 6
+    assert len(graph["edges"]) == 3
+    assert not graph["paper_order_authorized"]
+    assert store.market_analyst_lineage(fit["record_id"])["linked_reviews"] == []
+    assert store.market_analyst_lineage(validate["record_id"])["linked_reviews"] == []
+    assert LearningStore(db).market_analyst_lineage(audit["record_id"]) == graph
+
+
+@pytest.mark.parametrize("change", ["missing", "cohort", "authority", "dates", "meta_authority"])
+def test_omega_linked_review_integrity_fails_closed(tmp_path, change):
+    from contextlib import closing
+    from nexus_titan.research.fo_regime_review import _digest
+    path, db = tmp_path / "source.csv", tmp_path / "memory.sqlite"
+    pin = tape(path)
+    _, _, audit = (run_study(path, "NIFTY", db, phase, csv_sha256=pin)
+                    for phase in ("fit", "validate", "audit"))
+    store = LearningStore(db)
+    identity = audit["day_robustness_id"]
+    body = json.loads(store.get_learning(identity).content)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        if change == "missing":
+            conn.execute("DELETE FROM learnings WHERE learning_id=?", (identity,))
+        else:
+            if change == "cohort":
+                body["phases"]["audit"]["cohort_sha256"] = "b" * 64
+            elif change == "authority":
+                body["paper_order_authorized"] = True
+            elif change == "dates":
+                body["phases"]["audit"]["days"].pop(next(iter(body["phases"]["audit"]["days"])))
+            else:
+                body["meta_learning"]["strategy_promotion_authorized"] = True
+            conn.execute("UPDATE learnings SET content=?, source=? WHERE learning_id=?",
+                         (json.dumps(body), _digest(body), identity))
+    with pytest.raises(ValueError, match="linked"):
+        store.market_analyst_lineage(audit["record_id"])
