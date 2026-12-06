@@ -485,6 +485,11 @@ class EvolutionManagerAgent(SpecialistAgent):
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
         outcomes = context.shared.get("agent_outcomes", [])
         counts = Counter(item.get("status", "UNKNOWN") if isinstance(item, Mapping) else getattr(item, "status", "UNKNOWN") for item in outcomes)
+        health = None
+        if context.get("specialist_health_window") is not None:
+            health = context.engine.store.specialist_health(
+                tuple(agent.agent_id for agent in DEFAULT_SPECIALIST_AGENTS),
+                window=context.get("specialist_health_window"))
         request = context.get("new_agent_idea")
         proposal_id = None
         creation_record = None
@@ -518,10 +523,8 @@ class EvolutionManagerAgent(SpecialistAgent):
                   "new_agent_proposal_id": proposal_id, "agent_creation": creation_record,
                   "agent_creation_status": creation_status,
                   "agent_creation_policy": "declarative sandbox prototype only; no code execution, dynamic import, or automatic registration"}
-        if context.get("specialist_health_window") is not None:
-            report["specialist_health"] = context.engine.store.specialist_health(
-                tuple(agent.agent_id for agent in DEFAULT_SPECIALIST_AGENTS),
-                window=context.get("specialist_health_window"))
+        if health is not None:
+            report["specialist_health"] = health
         context.shared["evolution_manager_report"] = report
         return self.outcome("COMPLETED", "Coordinated specialist outputs and consolidated cycle status.",
                             artifacts=report)
