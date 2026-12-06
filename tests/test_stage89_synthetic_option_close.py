@@ -587,3 +587,34 @@ def test_custom_legacy_indexes_are_not_silently_destroyed_by_schema_upgrade(tmp_
     with closing(sqlite3.connect(env['path'])) as db, db:
         assert db.execute("SELECT name FROM sqlite_master WHERE name='external_review_index'").fetchone()
         assert db.execute('SELECT revision FROM execution_head').fetchone()[0]==2
+
+
+@pytest.mark.parametrize("starting,steps,expected", [
+    (1000000, [(1,-1,-1)], (1,1,1,1)),
+    (1000000, [(1,-100,-100)], (1,1,1,1)),
+    (1000000, [(1,-101,-101)], (2,2,2,1)),
+    (1000000, [(1,-101,None),(2,101,0)], (0,0,2,0)),
+    (1000000, [(1,100000,100000),(2,-1,-1)], (0,1,1,1)),
+    (1000000, [], (0,0,0,0)),
+])
+def test_realized_risk_conservative_bps_and_partial_close_semantics(starting,steps,expected):
+    from nexus_titan.operations.isolated_atomic_execution_book import _realized_risk
+    r = _realized_risk({"one":{"realized_steps":steps}},starting)
+    assert (r.realized_loss_bps,r.current_drawdown_bps,r.maximum_drawdown_bps,
+            r.consecutive_closed_losses) == expected
+
+
+def test_sub_basis_point_realized_loss_vetoes_additional_exposure(tmp_path):
+    env = setup(tmp_path, policy=Stage76FOResearchPolicy(max_drawdown_bps=1))
+    oid = enter(env)
+    # Same entry and exit price; only fees produce a tiny realized loss.
+    close(env,request(env,oid,bid=550,fee=1))
+    env["book"] = reopen(env)
+    before = gateway(env).snapshot()
+    assert before.realized_net_pnl_cents == -11
+    assert 0 < -before.realized_net_pnl_cents*10000 < before.initial_cents
+    assert before.realized_risk.current_drawdown_bps == 1
+    operation = opening(env,"bank-new","BANKNIFTY")
+    with pytest.raises(Stage55SyntheticBookBlocked,match="realized drawdown"):
+        gateway(env).apply(operation,risk_permit=issue(env,operation))
+    assert gateway(env).snapshot() == before

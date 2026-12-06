@@ -98,11 +98,13 @@ def _realized_risk(orders, starting_cents):
     for _, net, closed_parent_pnl in steps:
         equity += net
         peak = max(peak, equity)
-        drawdown = (peak - equity) * 10000 // peak
+        # Round exposure metrics upward, consistent with the Stage76 budget
+        # screen. Never display a positive realized loss as zero basis points.
+        drawdown = ((peak - equity) * 10000 + peak - 1) // peak
         maximum_drawdown = max(maximum_drawdown, drawdown)
         if closed_parent_pnl is not None:
             streak = streak + 1 if closed_parent_pnl < 0 else 0
-    loss = max(0, starting_cents - equity) * 10000 // starting_cents
+    loss = (max(0, starting_cents - equity) * 10000 + starting_cents - 1) // starting_cents
     return SyntheticFORealizedRisk(loss, drawdown, maximum_drawdown, streak)
 
 
