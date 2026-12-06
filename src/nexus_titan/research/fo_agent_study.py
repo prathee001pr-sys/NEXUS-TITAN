@@ -223,6 +223,94 @@ def _learning_review(discovery, validation, audit):
     return identity, content
 
 
+def _meta_learning_review(phases):
+    """Select a frozen scoring method on validation only; audit without refitting.
+
+    Minimize worst-day matched Brier rather than optimizing pooled accuracy.
+    Retrospective diagnostics only; no independent evidence or trading authority.
+    """
+    methods = ("neutral", "pooled", "rule", "fitted")
+    validation = phases["validate"]["days"]
+    audit = phases["audit"]["days"]
+
+    def covered(days):
+        return bool(days) and all(
+            row["matched_calls"] >= MIN_CALLS
+            and row["matched_calls"] * 2 >= row["total_directional_calls"]
+            and all(row["brier"][method] is not None for method in methods)
+            for row in days.values()
+        )
+
+    validation_worst = (
+        {method: max(row["brier"][method] for row in validation.values())
+         for method in methods} if covered(validation) else {}
+    )
+    # Near ties prefer the simpler fixed baseline, in the stated order.
+    selected = None
+    if validation_worst:
+        best = min(validation_worst.values())
+        selected = next(method for method in methods
+                        if validation_worst[method] <= best + 1e-12)
+
+    audit_comparisons = {}
+    for day, row in sorted(audit.items()):
+        if selected is None or not covered({day: row}):
+            audit_comparisons[day] = {"outcome": "INSUFFICIENT_COVERAGE"}
+            continue
+        scores = row["brier"]
+        selected_loss = scores[selected]
+        # Paired counterfactual scores, not simulated trading returns.
+        deltas = {method: scores[method] - selected_loss for method in methods
+                  if method != selected}
+        audit_comparisons[day] = {
+            "outcome": ("WORSE_THAN_ALTERNATIVE" if min(deltas.values()) < -1e-12
+                        else "BETTER_THAN_ALL" if min(deltas.values()) > 1e-12
+                        else "TIED_OR_MATCHED"),
+            "selected_brier": selected_loss,
+            "alternative_minus_selected_brier": deltas,
+        }
+    outcomes = [row["outcome"] for row in audit_comparisons.values()]
+    if selected is None:
+        disposition = "INSUFFICIENT_EVIDENCE"
+    elif "WORSE_THAN_ALTERNATIVE" in outcomes:
+        disposition = "REJECT"
+    elif not outcomes or "INSUFFICIENT_COVERAGE" in outcomes:
+        disposition = "INSUFFICIENT_EVIDENCE"
+    elif selected != "fitted":
+        disposition = "BASELINE_RETAINED"
+    elif all(outcome == "BETTER_THAN_ALL" for outcome in outcomes):
+        disposition = "FURTHER_PRIVATE_RESEARCH_ONLY"
+    else:
+        disposition = "REJECT"
+    return {
+        "schema": "titan.fo.market-analyst-meta-learning.v1",
+        "selection_rule": "MINIMUM_VALIDATION_WORST_DAY_MATCHED_BRIER",
+        "validation_cohort_sha256": phases["validate"]["cohort_sha256"],
+        "audit_cohort_sha256": phases["audit"]["cohort_sha256"],
+        "validation_worst_day_brier": validation_worst,
+        "selected_method": selected,
+        "audit_days": audit_comparisons,
+        "disposition": disposition,
+        "independent_test_verified": False,
+        "strategy_promotion_authorized": False,
+        "paper_order_authorized": False,
+        "live_trading_authorized": False,
+        "broker_orders_transmitted": 0,
+    }
+
+
+def _regime_mix_shift(discovery, later):
+    """Descriptive total variation of directional-call regime mix, not concept drift."""
+    before = sum(row["n"] for row in discovery.values())
+    after = sum(row["n"] for row in later.values())
+    if not before or not after:
+        return None
+    regimes = sorted(discovery.keys() | later.keys())
+    distance = sum(abs(Fraction(discovery.get(k, {}).get("n", 0), before)
+                       - Fraction(later.get(k, {}).get("n", 0), after)) for k in regimes)
+    return float(distance / 2)
+
+
 def _day_robustness(discovery, validation, audit, by_phase):
     """Check each later calendar day, grouping contracts to avoid pseudo-replication.
 
@@ -281,6 +369,11 @@ def _day_robustness(discovery, validation, audit, by_phase):
               "independent_test_verified": False, "strategy_promotion_authorized": False,
               "paper_order_authorized": False, "live_trading_authorized": False,
               "broker_orders_transmitted": 0}
+    report["meta_learning"] = _meta_learning_review(phases)
+    report["directional_regime_mix_total_variation"] = {
+        phase: _regime_mix_shift(discovery["by_regime"], receipt["by_regime"])
+        for phase, receipt in (("validate", validation), ("audit", audit))
+    }
     report["protocol_sha256"] = discovery.get("protocol_sha256")
     identity = _digest([report["schema"], report["protocol_sha256"], report["profile"], report["fit_cohort_sha256"],
                         validation["cohort_sha256"], audit["cohort_sha256"]])
