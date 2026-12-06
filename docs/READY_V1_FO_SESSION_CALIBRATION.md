@@ -61,3 +61,10 @@ no-authority flags before holdout evaluation. A locally recomputed content hash
 alone does not authenticate a fit. The evaluator source pin changes with this
 revision; earlier frozen fits remain archival and cannot be evaluated with a
 changed evaluator.
+
+From the holdout-consumption register revision onward, each evaluation atomically
+records its result and exclusive per-market session-date and normalized-price
+keys in the same local LearningStore. Rejected and insufficient evaluations
+consume these keys too. Exact replay is idempotent; conflicting new campaigns
+are refused. This is a prospective local registry, not a migration of older
+receipts or a guarantee of independent custody across databases.

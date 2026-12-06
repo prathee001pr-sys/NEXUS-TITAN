@@ -25,6 +25,8 @@ from nexus_titan.self_improvement.engine import LearningRecord, LearningStore
 SCHEMA = "titan.fo.cross-batch-calibration.v1"
 FIT_TOPIC = "fo-cross-batch-calibration-fit"
 RESULT_TOPIC = "fo-cross-batch-calibration-result"
+HOLDOUT_TOPIC = "fo-cross-batch-holdout-consumption"
+HOLDOUT_SCHEMA = "titan.fo.holdout-consumption.v1"
 MARKETS = ("NIFTY", "BANKNIFTY")
 
 
@@ -168,6 +170,36 @@ def run_fit(root, *, discovery_sha256, holdout_sha256, underlying, memory):
             "fit_sha256": _digest(plan), "plan": plan, "added": added}
 
 
+def _commit_evaluation(store, result, identity):
+    """Atomically record one evaluation and exclusive local holdout consumption.
+
+    These keys deliberately exclude the evaluator version, fit identity and
+    index layout. Same-market dates and normalized closes cannot be credited
+    to a different fit in this database, including rejected evaluations.
+    This is not independent holdout custody or a cross-database registry.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    def record(key, topic, body):
+        return LearningRecord(key, topic, _json(body), _digest(body), now, 0.0,
+            "Local directional calibration and negative evidence, research only.",
+            ("research-only", topic))
+    rows = [record(identity, RESULT_TOPIC, result)]
+    for source in result["holdout_sources"]:
+        for field in ("session_date", "normalized_training_sha256"):
+            key = _digest([HOLDOUT_SCHEMA, result["underlying"], field, source[field]])
+            body = {"schema": HOLDOUT_SCHEMA, "underlying": result["underlying"],
+                    "key_type": field, "key_value": source[field],
+                    "fit_id": result["fit_id"], "evaluation_id": identity,
+                    "source": source, "strategy_promotion_authorized": False,
+                    "live_trading_authorized": False}
+            rows.append(record(key, HOLDOUT_TOPIC, body))
+    try:
+        added = store.add_learnings_once(rows)
+    except ValueError as exc:
+        raise ValueError("Holdout consumption or evaluation conflicts with existing local evidence") from exc
+    return bool(added)
+
+
 def run_evaluate(root, *, holdout_sha256, fit_id, fit_sha256, memory):
     holdout_pin = _hash(holdout_sha256)
     store = LearningStore(memory)
@@ -207,7 +239,7 @@ def run_evaluate(root, *, holdout_sha256, fit_id, fit_sha256, memory):
               "paper_order_authorized": False, "live_trading_authorized": False, "broker_orders_transmitted": 0}
     identity = _digest([SCHEMA, "result", fit_id])
     return {**result, "result_id": identity, "result_sha256": _digest(result),
-            "added": _save(store, identity, RESULT_TOPIC, result)}
+            "added": _commit_evaluation(store, result, identity)}
 
 
 def main(argv=None):
