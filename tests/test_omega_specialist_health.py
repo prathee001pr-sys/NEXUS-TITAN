@@ -1,0 +1,101 @@
+"""Offline operational health checks; not trading performance measurements."""
+import pytest
+
+from nexus_titan.self_improvement.agents import EvolutionAgentCoordinator, SpecialistAgent
+from nexus_titan.self_improvement.engine import LearningStore, TitanEvolveEngine
+
+
+def event(store, agent, status, duration=1):
+    store.audit("EVOLVE_AGENT_RUN", "agent", agent,
+                {"status": status, "duration_ms": duration, "summary": "fixture"})
+
+
+def test_no_history_and_idle_are_not_performance_evidence(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    event(store, "A", "IDLE")
+    report = store.specialist_health(("A", "B"))
+    assert report["agents"]["A"]["idle_events"] == 1
+    for row in report["agents"].values():
+        assert row["health"] == "NO_ACTIVE_HISTORY"
+        assert row["active_duration_p95_ms"] is None
+    assert not report["automatic_agent_mutation_authorized"]
+    assert not report["live_trading_authorized"]
+
+
+def test_recent_active_failure_streak_survives_restart(tmp_path):
+    path = tmp_path / "memory.sqlite"
+    store = LearningStore(path)
+    for status, duration in (("COMPLETED", 10), ("ERROR", 20), ("IDLE", 1000),
+                             ("PROVIDER_ERROR", 30), ("ERROR", 40)):
+        event(store, "A", status, duration)
+    event(store, "B", "COMPLETED", 500)
+    store.audit("OTHER_EVENT", "agent", "A", {"status": "ERROR", "duration_ms": 999})
+    report = LearningStore(path).specialist_health(("A",), window=4)["agents"]["A"]
+    assert report["events"] == 4 and report["active_events"] == 3
+    assert report["error_events"] == report["consecutive_active_errors"] == 3
+    assert report["active_duration_p95_ms"] == 40
+    assert report["health"] == "REPEATED_FAILURE_REVIEW"
+    event(store, "A", "COMPLETED", 5)
+    updated = store.specialist_health(("A",), window=5)["agents"]["A"]
+    assert updated["consecutive_active_errors"] == 0
+    assert updated["health"] == "ERROR_REVIEW"
+
+
+def test_blocked_status_is_not_an_execution_failure(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    event(store, "A", "BLOCKED", 2)
+    event(store, "A", "PROMOTION_BLOCKED", 3)
+    row = store.specialist_health(("A",))["agents"]["A"]
+    assert row["error_events"] == 0
+    assert row["status_counts"] == {"PROMOTION_BLOCKED": 1, "BLOCKED": 1}
+    assert row["health"] == "NO_RECORDED_ERROR_IN_WINDOW"
+
+
+def test_malformed_history_fails_diagnostic_closed(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    event(store, "A", "COMPLETED", True)
+    event(store, "A", "UNKNOWN_STATUS")
+    event(store, "A", "COMPLETED", 5)
+    with store._connect() as db:
+        db.execute("UPDATE audit_log SET details_json='{' WHERE audit_id=1")
+    row = store.specialist_health(("A",))["agents"]["A"]
+    assert row["invalid_events"] == 2
+    assert row["health"] == "EVIDENCE_INVALID"
+
+
+@pytest.mark.parametrize("ids,window", [((), 30), (("A", "A"), 30), (("A",), True),
+                                         (("A",), 101), (("A",), 0), (("",), 30)])
+def test_health_scope_bounds(tmp_path, ids, window):
+    with pytest.raises(ValueError, match="scope"):
+        LearningStore(tmp_path / "memory.sqlite").specialist_health(ids, window=window)
+
+
+def test_coordinator_health_is_read_only(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
+    roster = coordinator.agent_ids
+    before = coordinator.health_report()
+    assert set(before["agents"]) == set(roster)
+    outcomes = coordinator.run_cycle({"specialist_health_window": 5})
+    manager = next(row for row in outcomes if row.agent_id == "EVOLUTION_MANAGER")
+    assert manager.artifacts["specialist_health"]["window_per_agent"] == 5
+    after = coordinator.health_report()
+    assert all(row["events"] == 1 for row in after["agents"].values())
+    assert coordinator.health_report() == after
+    assert coordinator.agent_ids == roster
+    assert not store.list_learnings()
+
+
+def test_recorded_agent_failure_excludes_private_payload(tmp_path):
+    class Broken(SpecialistAgent):
+        agent_id = "BROKEN_FIXTURE"
+        def run(self, context):
+            raise RuntimeError("private fixture content")
+    store = LearningStore(tmp_path / "memory.sqlite")
+    coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
+    coordinator.agents = (Broken(),)
+    for _ in range(3):
+        coordinator.run_cycle()
+    report = coordinator.health_report()
+    assert report["agents"]["BROKEN_FIXTURE"]["health"] == "REPEATED_FAILURE_REVIEW"
+    assert "private fixture content" not in str(report)
