@@ -108,6 +108,24 @@ def _realized_risk(orders, starting_cents):
     return SyntheticFORealizedRisk(loss, drawdown, maximum_drawdown, streak)
 
 
+def _realized_veto_reasons(realized, policy):
+    """Same selected-book realized thresholds for mutation and read-only display."""
+    if (type(realized) is not SyntheticFORealizedRisk
+            or any(type(v) is not int or not 0 <= v <= 10000 for v in (
+                realized.realized_loss_bps, realized.current_drawdown_bps,
+                realized.maximum_drawdown_bps, realized.consecutive_closed_losses))
+            or realized.current_drawdown_bps > realized.maximum_drawdown_bps):
+        raise Stage55SyntheticBookBlocked("Malformed realized risk metrics")
+    reasons = []
+    if realized.realized_loss_bps >= policy.max_daily_loss_bps:
+        reasons.append("Locally realized session loss vetoes additional exposure")
+    if realized.current_drawdown_bps >= policy.max_drawdown_bps:
+        reasons.append("Journal-derived realized drawdown vetoes additional exposure")
+    if realized.consecutive_closed_losses >= policy.max_consecutive_losses:
+        reasons.append("Journal-derived closed loss streak vetoes additional exposure")
+    return tuple(reasons)
+
+
 @dataclass(frozen=True, slots=True)
 class Stage83LocalSyntheticLedgerSnapshot:
     account_id: str
@@ -692,13 +710,9 @@ class Stage55IsolatedSyntheticExecutionBook:
                     raise Stage55SyntheticBookBlocked("Local synthetic kill switch stops reserve and fill")
                 if self._fo_boundary is not None and kind in ('OPEN','FILL'):
                     realized = _realized_risk(orders, self.starting_cents)
-                    policy = self._fo_boundary.policy
-                    if realized.realized_loss_bps >= policy.max_daily_loss_bps:
-                        raise Stage55SyntheticBookBlocked('Locally realized session loss vetoes additional exposure')
-                    if realized.current_drawdown_bps >= policy.max_drawdown_bps:
-                        raise Stage55SyntheticBookBlocked("Journal-derived realized drawdown vetoes additional exposure")
-                    if realized.consecutive_closed_losses >= policy.max_consecutive_losses:
-                        raise Stage55SyntheticBookBlocked("Journal-derived closed loss streak vetoes additional exposure")
+                    reasons = _realized_veto_reasons(realized, self._fo_boundary.policy)
+                    if reasons:
+                        raise Stage55SyntheticBookBlocked(reasons[0])
                 if kind=='CLOSE':
                     if (self._fo_boundary is None or not isinstance(close_request,SyntheticCloseRequest)
                             or not isinstance(close_authorization,SyntheticCloseAuthorization)
@@ -1017,6 +1031,12 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked("Unknown selected F&O research contract")
         p = packets[0]
         return p.source_stage71_sha256, p.source_stage72_sha256, p.stage73_review_sha256
+
+    def selected_fo_realized_veto_reasons(self, realized):
+        """Read-only policy projection, not permission to open or fill."""
+        if self._fo_boundary is None:
+            raise Stage55SyntheticBookBlocked("Selected F&O contract required")
+        return _realized_veto_reasons(realized, self._fo_boundary.policy)
 
     def selected_fo_lot_size(self, symbol: str) -> int:
         """Return the pinned lot for the selected synthetic option."""

@@ -124,7 +124,12 @@ class SelectedFOReadModel:
                 "maximum_marked_equity_drawdown_pct":None,
                 "actual_market_performance_verified":False,
             }
+            realized_reasons = self._book.selected_fo_realized_veto_reasons(s.realized_risk)
+            reasons = (("Local kill switch active",) if s.kill_switch_active else ()) + realized_reasons
             result["risk"]={"kill_switch_active":s.kill_switch_active,
+                            "local_realized_or_stop_veto_active":bool(reasons),
+                            "local_realized_or_stop_veto_reasons":list(reasons),
+                            "all_other_admission_checks_verified":False,
                             "risk_revision":s.risk_revision,
                             "journal_realized_risk":asdict(s.realized_risk),
                             "local_journal_integrity_verified":True}
