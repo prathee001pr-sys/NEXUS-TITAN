@@ -181,3 +181,49 @@ def test_invalid_frozen_fit_rejected_even_with_recomputed_content_hash(cohorts, 
     with pytest.raises(ValueError):
         calibration.run_evaluate(later, holdout_sha256=later_pin, fit_id=fit["fit_id"],
                                  fit_sha256=pin,memory=memory)
+
+
+def test_holdout_consumption_blocks_other_fit_and_rolls_back_result(cohorts):
+    source, plan, discovery, later, discovery_pin = cohorts
+    later_pin = index(later, source, plan, (
+        ("2026-11-04","0.10",True), ("2026-11-05","0.15",True),
+    ))
+    other = source/"other-discovery"
+    other_pin = index(other, source, plan, (
+        ("2026-11-02","0.20",False), ("2026-11-03","0.25",False),
+    ))
+    memory = source/"learning.sqlite"
+    def fit(root,pin):
+        return calibration.run_fit(root, discovery_sha256=pin,
+            holdout_sha256=later_pin,underlying="NIFTY",memory=memory)
+    a,b = fit(discovery,discovery_pin),fit(other,other_pin)
+    def evaluate(f):
+        return calibration.run_evaluate(later,holdout_sha256=later_pin,
+            fit_id=f["fit_id"],fit_sha256=f["fit_sha256"],memory=memory)
+    first = evaluate(a)
+    assert first["added"]
+    assert not evaluate(a)["added"]
+    with pytest.raises(ValueError,match="Holdout consumption"):
+        evaluate(b)
+    store = LearningStore(memory)
+    assert len(store.list_learnings(calibration.HOLDOUT_TOPIC)) == 4
+    assert store.get_learning(calibration._digest([calibration.SCHEMA,"result",b["fit_id"]])) is None
+    assert len(store.list_learnings(calibration.RESULT_TOPIC)) == 1
+
+
+@pytest.mark.parametrize("alias",["date","series"])
+def test_holdout_keys_catch_overlap_and_are_market_specific(tmp_path,alias):
+    store = LearningStore(tmp_path/"memory.sqlite")
+    def body(fit,market,day,series):
+        return {"fit_id":fit,"underlying":market,"holdout_sources":[{
+            "session_date":day,"normalized_training_sha256":series,
+            "futures_sha256":"a"*64,"options_source_manifest_sha256":"b"*64}]}
+    original = body("1"*64,"NIFTY","2026-11-04","c"*64)
+    assert calibration._commit_evaluation(store,original,"2"*64)
+    changed = body("3"*64,"NIFTY","2026-11-04" if alias=="date" else "2026-11-05",
+                   "d"*64 if alias=="date" else "c"*64)
+    with pytest.raises(ValueError,match="Holdout consumption"):
+        calibration._commit_evaluation(store,changed,"4"*64)
+    assert store.get_learning("4"*64) is None
+    assert len(store.list_learnings(calibration.HOLDOUT_TOPIC)) == 2
+    assert calibration._commit_evaluation(store,dict(changed,underlying="BANKNIFTY"),"5"*64)
