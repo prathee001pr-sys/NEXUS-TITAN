@@ -379,3 +379,17 @@ def test_changed_pending_price_cannot_release_budget_before_cancellation(tmp_pat
         account.approve_order(order.order_id, "OWNER")
     account.cancel_order(order.order_id)
     assert _buy(account).state is OrderState.PENDING_APPROVAL
+
+
+def test_partial_completion_at_full_position_count_needs_no_extra_slot(tmp_path):
+    a = _account(tmp_path)
+    limit = a.risk_engine.config.max_concurrent_positions
+    orders = [a.submit_order(f"QA-{i}", "BUY", 2, entry_price=100, stop_price=99) for i in range(limit)]
+    first = orders[0]
+    a.approve_order(first.order_id, "OWNER")
+    assert a.execute_fill(first.order_id, 100, 1).state is OrderState.PARTIALLY_FILLED
+    a = _account(tmp_path)
+    with pytest.raises(ValueError, match="concurrent positions"):
+        a.submit_order("NEW", "BUY", 1, entry_price=100, stop_price=99)
+    assert a.execute_fill(first.order_id, 100, 1).state is OrderState.FILLED
+    assert a.reconcile().is_reconciled

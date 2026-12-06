@@ -13,6 +13,7 @@ from typing import Callable, Literal
 from nexus_titan.cost.charges import IndianCostConfig, InstrumentType, calculate_indian_trade_costs, validate_indian_cost_config
 from nexus_titan.data.canonical import load_canonical_data
 from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
+from nexus_titan.research.v6_strategies import prepare_backtest_signal
 from nexus_titan.risk.portfolio_risk import PortfolioRiskConfig
 
 
@@ -400,6 +401,7 @@ def run_backtest(
                 return True
         return False
 
+    prepared_signal = prepare_backtest_signal(signal, candles)
     for index in range(len(candles) - 1):
         next_candle = candles[index + 1]
         next_open = next_candle["open"]
@@ -426,7 +428,10 @@ def run_backtest(
             exposure_ratios.append(0.0)
             continue
 
-        action = signal(index, _CandleHistoryView(candles, index + 1)) if signal else 0
+        if prepared_signal is None:
+            action = signal(index, _CandleHistoryView(candles, index + 1)) if signal else 0
+        else:
+            action = prepared_signal(index)
         if isinstance(action, bool) or action not in (-1, 0, 1):
             raise ValueError(f"Strategy signal at index {index} must be exactly -1, 0, or 1.")
         # Resting opening-gap protection executes first. A decision based on

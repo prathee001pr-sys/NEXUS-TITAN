@@ -874,6 +874,7 @@ class VirtualAccount:
                 indicative = max(indicative, limit_price or 0) if type_enum == OrderType.LIMIT else indicative
                 pending, reserved, symbols = self._pending_commitments()
                 occupied.update(symbols)
+                occupied.discard(symbol.strip().upper())  # one position slot per symbol
                 exposure, debit = self._buy_commitment(instrument_type, indicative, quantity)
                 if self.current_exposure + pending + exposure > self.current_capital * self.max_portfolio_exposure_pct / 100:
                     raise PaperAdmissionDenied("Authoritative risk gate rejected order: portfolio exposure cap")
@@ -1074,6 +1075,7 @@ class VirtualAccount:
                 self._validate_open_buy(order)
                 pending, reserved, symbols = self._pending_commitments(exclude=order_id)
                 occupied.update(symbols)
+                occupied.discard(order.symbol)
                 remainder = order.remaining_qty - qty
                 if remainder:
                     price = order.reservation_price or order.limit_price
