@@ -13,7 +13,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
-    "scripts": ("fo_runner", "run_fo_agent_study", "run_fo_session_calibration", "research_fo_contract_minutes", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
+    "scripts": ("fo_runner", "run_fo_agent_study", "run_fo_session_calibration", "run_fo_cross_batch_calibration", "research_fo_contract_minutes", "prepare_fo_intake", "audit_fo_session_pair", "screen_fo_vendor_sample",
                 "screen_fo_vendor_rows", "compare_fo_reference", "compare_prepared_fo_reference", "compare_fo_reference_batch", "inspect_fo_forward_progress", "inspect_fo_historical_coverage", "inspect_fo_cross_batch_coverage", "review_fo_weakness_hypotheses", "inspect_fo_research_memory",
                 "run_fo_local_intake", "run_stage26_fo_bundle_preflight", "run_stage44_historical_fo_catalog",
                 "verify_prepared_fo_replay", "verify_fo_replay_batch", "verify_fo_cash_sequence", "reconcile_fo_forward_replay"),

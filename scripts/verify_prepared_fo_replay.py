@@ -18,6 +18,7 @@ sys.path.insert(0,str(ROOT))
 sys.path.insert(0,str(ROOT/"src"))
 from nexus_titan.data.bounded_source import read_bounded_regular_file
 from nexus_titan.data.fo_manifest import read_manifest
+from nexus_titan.data.fo_prepare_intake import DECLARED_SOURCE_CLASSES
 from scripts.run_fo_local_intake import run_local_intake
 
 FILES={
@@ -31,6 +32,7 @@ FILES={
     "intake.json":128*1024,
 }
 SHA=re.compile(r"[0-9a-f]{64}")
+UNCLASSIFIED = "UNCLASSIFIED_LOCAL_REPLAY"
 
 
 def _digest(value):
@@ -42,6 +44,14 @@ def _safe(root,name):
     if any(p.is_symlink() for p in (path,*path.parents)):
         raise ValueError("Linked path blocked")
     return path
+
+
+def preparation_source_class(evidence):
+    source_class = evidence.get("source_class", UNCLASSIFIED)
+    if (source_class not in (*DECLARED_SOURCE_CLASSES, UNCLASSIFIED)
+            or evidence.get("source_class_authenticated", False) is not False):
+        raise ValueError("Invalid replay preparation source class")
+    return source_class
 
 
 def run_prepared_replay(root,*,expected_evidence_sha256,research_cash_paise=None):
@@ -71,6 +81,7 @@ def run_prepared_replay(root,*,expected_evidence_sha256,research_cash_paise=None
             or type(evidence.get("broker_orders_transmitted")) is not int
             or evidence["broker_orders_transmitted"]!=0):
         raise ValueError("Preparation evidence scope mismatch")
+    source_class = preparation_source_class(evidence)
     hashes=evidence.get("generated_sha256")
     if type(hashes) is not dict or set(hashes)!=set(FILES) or not all(_digest(v) for v in hashes.values()):
         raise ValueError("Unexpected generated file inventory")
@@ -117,6 +128,8 @@ def run_prepared_replay(root,*,expected_evidence_sha256,research_cash_paise=None
             "schema":"titan.fo.prepared-replay-verification.v1",
             "status":"OFFLINE_RESEARCH_REPLAY_ONLY",
             "preparation_evidence_sha256":digest,
+            "source_class": source_class,
+            "source_class_authenticated": False,
             "verified_input_count":len(FILES),
             "quote_replay":replay,
             "official_contract_metadata_verified":False,

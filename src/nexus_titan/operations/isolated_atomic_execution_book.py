@@ -80,6 +80,30 @@ class Stage83LocalSyntheticOrder:
     lot_size: int = 0
     last_fill_epoch: int = 0
     closing_events: tuple[SyntheticCloseAccounting,...] = ()
+    underlying: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SyntheticFORealizedRisk:
+    realized_loss_bps: int
+    current_drawdown_bps: int
+    maximum_drawdown_bps: int
+    consecutive_closed_losses: int
+
+
+def _realized_risk(orders, starting_cents):
+    steps = sorted(step for order in orders.values() for step in order["realized_steps"])
+    equity = peak = starting_cents
+    drawdown = maximum_drawdown = streak = 0
+    for _, net, closed_parent_pnl in steps:
+        equity += net
+        peak = max(peak, equity)
+        drawdown = (peak - equity) * 10000 // peak
+        maximum_drawdown = max(maximum_drawdown, drawdown)
+        if closed_parent_pnl is not None:
+            streak = streak + 1 if closed_parent_pnl < 0 else 0
+    loss = max(0, starting_cents - equity) * 10000 // starting_cents
+    return SyntheticFORealizedRisk(loss, drawdown, maximum_drawdown, streak)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +135,7 @@ class Stage83LocalSyntheticLedgerSnapshot:
     realized_gross_pnl_cents: int = 0
     realized_net_pnl_cents: int = 0
     gross_entry_commitment_cents: int = 0
+    realized_risk: SyntheticFORealizedRisk | None = None
 
 
 class Stage55SyntheticBookBlocked(PermissionError):
@@ -490,7 +515,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                     paid_notional=0,
                     closed=0, open_premium=0, open_fees=0, exit_fees=0,
                     exit_proceeds=0, realized_gross=0, realized_net=0,
-                    last_fill_epoch=0, closes=[],
+                    last_fill_epoch=0, closes=[], realized_steps=[],
                 )
                 reserved += held
             elif kind == "FILL":
@@ -559,6 +584,8 @@ class Stage55IsolatedSyntheticExecutionBook:
                 net=gross-entry_fee-fee
                 order['realized_gross']+=gross
                 order['realized_net']+=net
+                complete = order['realized_net'] if order['closed'] == order['filled'] else None
+                order['realized_steps'].append((seq, net, complete))
                 order['closes'].append(SyntheticCloseAccounting(op,oid,qty,allocated,entry_fee,
                     proceeds,fee,gross,net,held_qty-qty,order['open_premium'],order['open_fees']))
                 cash+=proceeds-fee
@@ -662,9 +689,14 @@ class Stage55IsolatedSyntheticExecutionBook:
                 if risk_row[1] and kind not in ("CANCEL","CLOSE"):
                     raise Stage55SyntheticBookBlocked("Local synthetic kill switch stops reserve and fill")
                 if self._fo_boundary is not None and kind in ('OPEN','FILL'):
-                    realized=sum(o['realized_net'] for o in orders.values())
-                    if max(0,-realized)*10000>=self.starting_cents*self._fo_boundary.policy.max_daily_loss_bps:
+                    realized = _realized_risk(orders, self.starting_cents)
+                    policy = self._fo_boundary.policy
+                    if realized.realized_loss_bps >= policy.max_daily_loss_bps:
                         raise Stage55SyntheticBookBlocked('Locally realized session loss vetoes additional exposure')
+                    if realized.current_drawdown_bps >= policy.max_drawdown_bps:
+                        raise Stage55SyntheticBookBlocked("Journal-derived realized drawdown vetoes additional exposure")
+                    if realized.consecutive_closed_losses >= policy.max_consecutive_losses:
+                        raise Stage55SyntheticBookBlocked("Journal-derived closed loss streak vetoes additional exposure")
                 if kind=='CLOSE':
                     if (self._fo_boundary is None or not isinstance(close_request,SyntheticCloseRequest)
                             or not isinstance(close_authorization,SyntheticCloseAuthorization)
@@ -881,7 +913,7 @@ class Stage55IsolatedSyntheticExecutionBook:
             realized_gross_pnl_cents=item['realized_gross'],realized_net_pnl_cents=item['realized_net'],
             contract_sha256=contract.get('contract_sha256',''),option_type=contract.get('option_type',''),
             lot_size=contract.get('lot_size',0),last_fill_epoch=item['last_fill_epoch'],
-            closing_events=tuple(item['closes']))
+            closing_events=tuple(item['closes']), underlying=contract.get("underlying", ""))
 
     def synthetic_mark_to_market(self, quotes):
         if self._fo_boundary is None:
@@ -943,6 +975,7 @@ class Stage55IsolatedSyntheticExecutionBook:
                     realized_gross_pnl_cents=sum(o.realized_gross_pnl_cents for o in rows),
                     realized_net_pnl_cents=sum(o.realized_net_pnl_cents for o in rows),
                     gross_entry_commitment_cents=sum(o.paid_notional_cents+o.entry_fees_cents for o in rows)+reserved,
+                    realized_risk=_realized_risk(entries, self.starting_cents) if self._fo_boundary is not None else None,
                 )
         except sqlite3.Error as exc:
             raise Stage55SyntheticBookBlocked("Local portfolio snapshot unavailable") from exc
@@ -982,6 +1015,12 @@ class Stage55IsolatedSyntheticExecutionBook:
             raise Stage55SyntheticBookBlocked("Unknown selected F&O research contract")
         p = packets[0]
         return p.source_stage71_sha256, p.source_stage72_sha256, p.stage73_review_sha256
+
+    def selected_fo_lot_size(self, symbol: str) -> int:
+        """Return the pinned lot for the selected synthetic option."""
+        if self._fo_boundary is None:
+            raise Stage55SyntheticBookBlocked("Selected F&O contract required")
+        return self._fo_boundary.position_contract(symbol)["lot_size"]
 
     def set_local_synthetic_kill_switch(
         self, *, active: bool, operation_id: str,

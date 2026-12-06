@@ -67,6 +67,13 @@ OPERATOR_PAUSED. Use OPERATOR_DECLARED_PAPER only for actual operator
 claims; do not label synthetic data as actual. Never upload these files
 or private source evidence to a public repository.
 
+For operator-declared traded claims, set `plan.source_class` to
+`OPERATOR_DECLARED_PAPER` when preparing the replay. Set
+`replay_evidence_sha256` in the claim to the resulting preparation digest.
+Forward replay reconciliation requires the same market, declaration and
+preparation digest throughout the cash sequence. Keep fabricated QA in
+separate sequences. Source declarations record operator attribution.
+
 ```sh
 python scripts/inspect_fo_forward_progress.py --root PRIVATE_ROOT --plan-sha256 PLAN_SHA --index-sha256 INDEX_SHA --as-of ISO_TIMESTAMP_WITH_OFFSET
 python dist/nexus_titan_fo.pyz forward-progress --root PRIVATE_ROOT --plan-sha256 PLAN_SHA --index-sha256 INDEX_SHA --as-of ISO_TIMESTAMP_WITH_OFFSET

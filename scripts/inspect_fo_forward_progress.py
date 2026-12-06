@@ -98,7 +98,7 @@ def _load_index(root, pin, plan_pin, schedule, *, filename="forward-index.json")
 def _claim(root, day, pin, plan, plan_pin, close, as_of, seen):
     folder = root / day.isoformat()
     row = _pinned(folder / "claim.json", pin)
-    require_fields(row, FIELDS)
+    require_fields(row, FIELDS, ("replay_evidence_sha256",))
     observed = aware_time(row["observed_at"])
     if (row["schema"] != DAY or row["plan_sha256"] != plan_pin
             or row["session_date"] != day.isoformat() or row["underlying"] != plan["underlying"]
@@ -119,13 +119,16 @@ def _claim(root, day, pin, plan, plan_pin, close, as_of, seen):
         if trades == 0 or row["no_trade_reason"] is not None:
             raise ValueError("invalid traded-day declaration")
     elif row["outcome"] == "NO_TRADE":
-        if (row["no_trade_reason"] not in NO_TRADE or trades or gross or fees):
+        if (row["no_trade_reason"] not in NO_TRADE or trades or gross or fees
+                or "replay_evidence_sha256" in row):
             raise ValueError("invalid no-trade declaration")
     else:
         raise ValueError("unknown session outcome")
     if closing != opening + gross - fees:
         raise ValueError("session cash arithmetic mismatch")
     return {"session_date": day.isoformat(), "outcome": row["outcome"],
+            **({"replay_evidence_sha256": _sha(row["replay_evidence_sha256"])}
+               if "replay_evidence_sha256" in row else {}),
             "source_class": row["source_class"], "no_trade_reason": row["no_trade_reason"],
             "opening_cash_paise": opening, "closing_cash_paise": closing,
             "claimed_net_pnl_paise": gross - fees, "fees_paise": fees, "closed_trades": trades,

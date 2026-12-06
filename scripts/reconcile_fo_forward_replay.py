@@ -17,6 +17,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from scripts.inspect_fo_forward_progress import inspect_progress, _load_plan
 from scripts.verify_fo_cash_sequence import verify_sequence
 from scripts.verify_fo_replay_batch import _checked_root
+from scripts.verify_prepared_fo_replay import UNCLASSIFIED
 from nexus_titan.research.fo_regime_review import _digest
 
 SCHEMA = "titan.fo.forward-replay-reconciliation.v1"
@@ -43,6 +44,10 @@ def reconcile(progress, sequence, starting):
             or progress["source_class_authenticated"] is not False
             or any(row["source_class"] != source_class for row in claimed)):
         raise ValueError("Single unauthenticated forward source class required")
+    replay_class = sequence["source_class"]
+    expected_classes = ("FABRICATED_QA", UNCLASSIFIED) if source_class == "FABRICATED_QA" else (source_class,)
+    if replay_class not in expected_classes or sequence["source_class_authenticated"] is not False:
+        raise ValueError("Forward claim and replay source classes disagree")
     traded = [r for r in claimed if r["outcome"] == "TRADED"]
     cases = sequence["cases"]
     if (not traded or len(cases) != len(traded)
@@ -56,6 +61,9 @@ def reconcile(progress, sequence, starting):
                 or case["status"] != "POSITION_CLOSED" or day["closed_trades"] != 1
                 or case["remaining_units"] != 0 or case["remaining_cost_basis_paise"] != 0):
             raise ValueError("Closed case identity or trade count mismatch")
+        requires_pin = source_class == "OPERATOR_DECLARED_PAPER" or "replay_evidence_sha256" in day
+        if requires_pin and day.get("replay_evidence_sha256") != case["evidence_sha256"]:
+            raise ValueError("Forward day must pin the matching replay preparation")
         for a, b in (("starting_cash_paise", "opening_cash_paise"),
                      ("ending_cash_paise", "closing_cash_paise"),
                      ("closed_trade_net_pnl_paise", "claimed_net_pnl_paise"),
@@ -76,6 +84,7 @@ def reconcile(progress, sequence, starting):
     return {"schema": SCHEMA, "status": "SELECTED_REPLAY_ARITHMETIC_MATCH_ONLY",
             "underlying": progress["underlying"], "plan_sha256": progress["plan_sha256"],
             "source_class": source_class, "source_class_authenticated": False,
+            "replay_source_class": replay_class,
             "index_sha256": progress["index_sha256"], "policy_sha256": sequence["policy_sha256"],
             "progress_receipt_sha256": _digest(progress), "sequence_receipt_sha256": _digest(sequence),
             "matched_traded_sessions": len(matches), "matches": matches,

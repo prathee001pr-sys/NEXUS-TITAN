@@ -21,6 +21,7 @@ PLAN_KEYS = {"future_symbol", "option_symbol", "entry_at", "exit_at", "lots",
              "starting_cash_paise", "references", "future_settings", "option_settings",
              "contract_source_declared_verified", "depth_source_declared_verified",
              "depth_source_reference", "cost_schedule", "declared_holidays", "chain_symbol"}
+DECLARED_SOURCE_CLASSES = ("FABRICATED_QA", "OPERATOR_DECLARED_PAPER")
 
 
 def _require(ok, message):
@@ -84,7 +85,10 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     """
     _require(type(session_date) is date and type(underlying) is str
              and underlying in ("NIFTY","BANKNIFTY"), "Explicit session date and underlying required")
-    _require(type(plan) is dict and set(plan)==PLAN_KEYS,"Invalid preparation plan")
+    _require(type(plan) is dict and PLAN_KEYS <= plan.keys()
+             and not plan.keys() - (PLAN_KEYS | {"source_class"}), "Invalid preparation plan")
+    if "source_class" in plan:
+        _require(plan["source_class"] in DECLARED_SOURCE_CLASSES, "Unsupported declared preparation source class")
     refs=plan["references"]
     _require(type(refs) is dict and set(refs)==REF_KEYS and all(_ref(x) for x in refs.values()),
              "Explicit evidence references required")
@@ -200,6 +204,8 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
         "options":[{"directory":"options","manifest":"options.json"}]})
     files["preparation-evidence.json"]=_json({"schema":"titan.fo.preparation-evidence.v1",
         "status":"PREPARED_UNVERIFIED_RESEARCH_ONLY","source_audit":audit,
+        **({"source_class": plan["source_class"], "source_class_authenticated": False}
+           if "source_class" in plan else {}),
         "plan_sha256":_sha(_json(plan)),"generated_sha256":{k:_sha(v) for k,v in files.items()},
         "selected_option_rows":4,"excluded_option_rows":len(orows)-4,
         "chain_symbol":chain,"selected_source_symbol":os,"companion_source_symbol":companion,

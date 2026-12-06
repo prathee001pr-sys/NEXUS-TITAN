@@ -117,6 +117,9 @@ class SyntheticFOExecutionGateway:
             assessment.stage73_review_sha256,
         ):
             raise Stage55SyntheticBookBlocked('Combined research differs from pinned F&O contract')
+        if (assessment.assessed_entry_cents != operation.price_cents
+                or assessment.assessed_lot_size != self._book.selected_fo_lot_size(operation.symbol)):
+            raise Stage55SyntheticBookBlocked('Order price or lot differs from assessed F&O terms')
         return self.apply(operation,risk_permit=risk_permit)
 
     def performance_report(self, *, quotes=None) -> SyntheticFOPerformanceReport:

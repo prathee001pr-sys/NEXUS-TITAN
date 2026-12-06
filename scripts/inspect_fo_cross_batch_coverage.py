@@ -6,6 +6,7 @@ No external authentication, training, strategy promotion, or order authority.
 from __future__ import annotations
 
 import argparse
+from decimal import Context, localcontext
 import json
 from pathlib import Path
 import sys
@@ -18,7 +19,9 @@ from scripts.inspect_fo_historical_coverage import (
     inspect_historical_coverage,
 )
 from scripts.run_stage44_historical_fo_catalog import _safe_child
+from scripts.run_fo_local_intake import _futures
 from nexus_titan.data.fo_manifest import read_manifest, require_fields
+from nexus_titan.data.stage59_futures_history import preflight_stage59_futures_csv
 from nexus_titan.research.fo_regime_review import _digest
 
 SCHEMA = "titan.fo.cross-batch-coverage.v1"
@@ -43,7 +46,31 @@ def _identity(key):
     return {"underlying": key[0], "session_date": key[1].isoformat()}
 
 
-def run(root, *, expected_sha256):
+def _training_fingerprint(batch, declaration, case):
+    """Pin the exact price series used by Stage60 across CSV/Parquet aliases."""
+    folder = _safe_child(batch, declaration["directory"])
+    intake, pin = read_manifest(_safe_child(folder, "intake.json"))
+    if pin != case["plan_sha256"]:
+        raise ValueError("Training intake pin mismatch")
+    entry = intake["futures"]
+    raw, pin = read_manifest(_safe_child(folder, entry["manifest"]))
+    if pin != case["manifest_sha256"][0]:
+        raise ValueError("Training futures declaration pin mismatch")
+    declared, instrument, calendar = _futures(raw)
+    history = preflight_stage59_futures_csv(_safe_child(folder, entry["directory"]),
+        declaration=declared, contract=instrument, calendar=calendar)
+    if history.file_sha256 != case["futures_sha256"] or history.underlying != case["underlying"]:
+        raise ValueError("Training futures bytes or market changed")
+    # Stage60 uses completed closes on the already verified full minute grid.
+    # A re-encoded or re-dated copy supplies the same learning evidence.
+    with localcontext(Context(prec=32)):
+        closes = [format(bar.close.normalize(), "f") for bar in history.candles]
+    return _digest([case["underlying"], closes])
+
+
+def run(root, *, expected_sha256, include_training_cases=False):
+    if type(include_training_cases) is not bool:
+        raise ValueError("Explicit training evidence flag required")
     root = _root(root)
     path = _safe_child(root, "coverage-index.json")
     index, pin = read_manifest(path)
@@ -53,6 +80,8 @@ def run(root, *, expected_sha256):
     profile = index["research_profile"]
     if index["schema"] != SCHEMA or profile not in ("structural", "session-oos"):
         raise ValueError("Unsupported coverage index scope")
+    if include_training_cases and profile != "session-oos":
+        raise ValueError("Training requires the session-oos profile")
     wanted = _keys(index["expected"], MAX_SESSIONS)
     batches = index["batches"]
     if type(batches) is not list or not 1 <= len(batches) <= MAX_BATCHES:
@@ -74,9 +103,9 @@ def run(root, *, expected_sha256):
         if not keys <= wanted or keys & assigned:
             raise ValueError("Unexpected or overlapping batch sessions")
         assigned |= keys
-        prepared.append((folder, digest, keys))
+        prepared.append((folder, digest, keys, plan))
 
-    def inspect_one(folder, digest, keys):
+    def inspect_one(folder, digest, keys, _plan):
         report = inspect_historical_coverage(folder, expected_sha256=digest)
         if (report["coverage_manifest_sha256"] != digest
                 or report["expected_sessions"] != len(keys)
@@ -97,8 +126,17 @@ def run(root, *, expected_sha256):
             raise ValueError("Batch coverage receipt mismatch")
         return report
 
-    reports = [inspect_one(*item) for item in prepared]
-    observed, source_pins = {}, set()
+    validated_reports = [inspect_one(*item) for item in prepared]
+    reports = validated_reports
+    if include_training_cases:
+        reports = []
+        for (folder, _, _, plan), report in zip(prepared, validated_reports, strict=True):
+            declarations = {_key(case): case for case in plan["cases"]}
+            reports.append({**report, "cases": [
+                {**case, "normalized_training_sha256": _training_fingerprint(folder, declarations[_key(case)], case)}
+                for case in report["cases"]
+            ]})
+    observed, source_pins, training_pins = {}, set(), set()
     for report in reports:
         for case in report["cases"]:
             key = _key(case)
@@ -107,10 +145,15 @@ def run(root, *, expected_sha256):
                 raise ValueError("Cross-batch source or session reused")
             observed[key] = case
             source_pins |= digests
+            if include_training_cases:
+                training_pin = case["normalized_training_sha256"]
+                if training_pin in training_pins:
+                    raise ValueError("Normalized training price series reused within one market")
+                training_pins.add(training_pin)
 
-    # The second pass detects changes during later batches; no filesystem lock
-    # or external source authenticity is implied.
-    if any(inspect_one(*item) != report for item, report in zip(prepared, reports, strict=True)):
+    # Reopen and validate every batch again. A matching audited source digest
+    # binds the normalization to the same bytes without a second fingerprint parse.
+    if any(inspect_one(*item) != report for item, report in zip(prepared, validated_reports, strict=True)):
         raise ValueError("Batch evidence changed during audit")
     if read_manifest(path)[1] != pin:
         raise ValueError("Coverage index changed")
@@ -137,6 +180,7 @@ def run(root, *, expected_sha256):
         "by_underlying": markets,
         "case_source_inventory": [{k: row[k] for k in ("underlying","session_date","futures_sha256",
                                   "options_source_manifest_sha256")} for row in details],
+        **({"training_cases": details} if include_training_cases else {}),
         "cross_session_training_performed": False, "official_calendar_authenticated": False,
         "real_market_performance_verified": False, "production_ready": False,
         **{k: False for k in _FLAGS}, "broker_orders_transmitted": 0,

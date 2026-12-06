@@ -5,10 +5,11 @@ The selected synthetic journal is deliberately separate from the legacy account.
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 
 from nexus_titan.operations.isolated_atomic_execution_book import (
-    Stage55IsolatedSyntheticExecutionBook, Stage83LocalSyntheticLedgerSnapshot,
+    Stage55IsolatedSyntheticExecutionBook, Stage83LocalSyntheticLedgerSnapshot, SyntheticFORealizedRisk,
 )
 from nexus_titan.operations.stage96_accounting_review import reconcile_fo_snapshot
 
@@ -76,6 +77,8 @@ class SelectedFOReadModel:
                     or type(s.broker_orders_transmitted) is not int
                     or s.broker_orders_transmitted!=0
                     or type(s.kill_switch_active) is not bool
+                    or type(s.realized_risk) is not SyntheticFORealizedRisk
+                    or any(row.underlying not in ("NIFTY", "BANKNIFTY") for row in s.orders)
                     or any(type(v) is not int or not 0<=v<=10**18 for v in (
                         s.cash_cents,s.reserved_cents,s.available_cents,
                         s.gross_entry_commitment_cents,s.risk_revision))
@@ -114,12 +117,16 @@ class SelectedFOReadModel:
                 "overall":_closed_scorecard(closed),
                 "by_option_type":{kind:_closed_scorecard([o for o in closed if o.option_type==kind])
                                   for kind in ("CE","PE")},
+                "by_underlying": {market: _closed_scorecard([o for o in closed if o.underlying == market])
+                                  for market in ("NIFTY", "BANKNIFTY")},
+                "maximum_realized_drawdown_bps": s.realized_risk.maximum_drawdown_bps,
                 # A snapshot does not contain a complete marked equity path.
                 "maximum_marked_equity_drawdown_pct":None,
                 "actual_market_performance_verified":False,
             }
             result["risk"]={"kill_switch_active":s.kill_switch_active,
                             "risk_revision":s.risk_revision,
+                            "journal_realized_risk":asdict(s.realized_risk),
                             "local_journal_integrity_verified":True}
             return result
         except Exception:
