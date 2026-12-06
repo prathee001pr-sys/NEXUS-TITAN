@@ -186,3 +186,38 @@ def test_master_cycles_compete_for_same_strict_account_budget(tmp_path):
         assert cycle().status is MasterCycleStatus.VIRTUAL_ORDER_PENDING_APPROVAL
     finally:
         core.close()
+
+
+def test_master_configured_roster_blocks_missing_specialist_before_risk():
+    from nexus_titan.intelligence.pipeline import TradingIntelligencePipeline
+    orchestrator = MasterTradingOrchestrator(
+        pipeline=TradingIntelligencePipeline(expected_roles=("TREND", "MOMENTUM", "VOLATILITY")))
+    try:
+        result = orchestrator.run_cycle(
+            state=valid_state(), proposals=proposals(), risk_request=risk_request(),
+            execution_request=execution_request(), expected_edge_bps=20)
+        assert result.status is MasterCycleStatus.WAIT_FOR_CONFIRMATION
+        assert result.pipeline.risk_approved is None and result.execution is None
+        assert result.virtual_order_id is None and not result.order_submitted
+    finally:
+        orchestrator.close()
+
+
+def test_master_complete_configured_roster_still_requires_risk_and_redteam():
+    from nexus_titan.intelligence.pipeline import TradingIntelligencePipeline
+    orchestrator = MasterTradingOrchestrator(
+        pipeline=TradingIntelligencePipeline(expected_roles=("TREND", "MOMENTUM")))
+    try:
+        missing_risk = orchestrator.run_cycle(
+            state=valid_state(), proposals=proposals(), risk_request=None,
+            execution_request=execution_request(), expected_edge_bps=20)
+        assert missing_risk.status is MasterCycleStatus.RISK_CHECK_REQUIRED
+        assert missing_risk.execution is None
+        rejected = orchestrator.run_cycle(
+            state=valid_state(), proposals=proposals(), risk_request=risk_request(),
+            execution_request=ExecutionRequest("BUY", 1, 100, 10, spread_bps=50, slippage_bps=50),
+            expected_edge_bps=10)
+        assert rejected.status is MasterCycleStatus.RED_TEAM_VETO
+        assert rejected.execution is None and not rejected.order_submitted
+    finally:
+        orchestrator.close()
