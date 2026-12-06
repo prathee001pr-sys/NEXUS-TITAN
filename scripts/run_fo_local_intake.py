@@ -232,6 +232,8 @@ def run_local_intake(root, *, plan_name="intake.json", max_futures_age_seconds=3
         "futures_bars":future.count,
         "option_snapshots":catalog.snapshot_count,
         "aligned_observations":aligned.aligned_observation_count,
+        "declared_dataset_classes": sorted({fdecl.dataset_class_claim,
+                                            *(part.declaration.dataset_class_claim for part in parts)}),
         "futures_sha256":future.file_sha256,
         "options_inventory_sha256":inventory.inventory_sha256,
         "options_source_manifest_sha256":inventory.source_manifest_sha256,

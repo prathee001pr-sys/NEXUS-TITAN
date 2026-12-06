@@ -212,7 +212,7 @@ def inspect_historical_coverage(root, *, manifest_name="coverage.json", expected
         {**identity(key), **{field: report[field] for field in (
             "futures_bars", "option_snapshots", "aligned_observations",
             "futures_sha256", "options_inventory_sha256", "options_source_manifest_sha256",
-            "alignment_sha256", "plan_sha256", "manifest_sha256")}}
+            "alignment_sha256", "plan_sha256", "manifest_sha256", "declared_dataset_classes")}}
         for key, report in sorted(reports.items())
     ]
     if profile == "session-oos":

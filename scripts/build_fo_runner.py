@@ -20,7 +20,7 @@ MODULES = {
     "src/nexus_titan": ("__init__",),
     "src/nexus_titan/ai_agents": ("__init__", "agent_system"),
     "src/nexus_titan/cost": ("__init__", "charges"),
-    "src/nexus_titan/data": ("__init__", "bounded_source", "fo_pilot", "canonical", "fo_manifest", "fo_prepare_intake",
+    "src/nexus_titan/data": ("__init__", "bounded_source", "fo_pilot", "canonical", "fo_manifest", "provenance", "fo_prepare_intake",
                             "fo_session_pair_audit", "fo_vendor_row_screen", "fo_vendor_sample_screen",
                             "historical_fo_bundle", "historical_fo_catalog", "instrument_master", "ohlcv",
                             "option_chain_history", "option_chain_ingest", "quality", "sessions",

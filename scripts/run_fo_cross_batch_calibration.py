@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+from typing import get_args
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
@@ -20,9 +21,10 @@ from scripts.run_fo_session_calibration import (
 )
 from nexus_titan.research.stage60_purged_oos import REGIME_NAMES, summarize_regime_counts
 from nexus_titan.data.fo_manifest import iso_date
+from nexus_titan.data.provenance import DatasetClass
 from nexus_titan.self_improvement.engine import LearningRecord, LearningStore
 
-SCHEMA = "titan.fo.cross-batch-calibration.v1"
+SCHEMA = "titan.fo.cross-batch-calibration.v2"
 FIT_TOPIC = "fo-cross-batch-calibration-fit"
 RESULT_TOPIC = "fo-cross-batch-calibration-result"
 HOLDOUT_TOPIC = "fo-cross-batch-holdout-consumption"
@@ -50,6 +52,9 @@ def _market_cases(root, pin, market):
     cases = [row for row in report["training_cases"] if row["underlying"] == market]
     if len(cases) < MIN_DATES:
         raise ValueError("At least two inspected sessions in the selected market required")
+    classes = {claim for case in cases for claim in case["declared_dataset_classes"]}
+    if len(classes) != 1 or not classes <= set(get_args(DatasetClass)):
+        raise ValueError("Training requires one declared dataset class throughout the selected market cohort")
     return cases
 
 
@@ -71,10 +76,11 @@ def _validate_plan(plan):
     """Check stored fit economics and scope; a content hash is not authentication."""
     keys = {"schema", "fit_id", "underlying", "target", "discovery_index_sha256",
             "holdout_index_sha256", "evaluator_sha256", "discovery_sources",
-            "fit_calls", "fit_sessions", "regime_rates", "pooled_rate",
+            "declared_dataset_class", "fit_calls", "fit_sessions", "regime_rates", "pooled_rate",
             "regime_support_sessions", "strategy_promotion_authorized",
             "paper_order_authorized", "live_trading_authorized", "broker_orders_transmitted"}
     if (type(plan) is not dict or set(plan) != keys or plan["schema"] != SCHEMA
+            or plan["declared_dataset_class"] not in get_args(DatasetClass)
             or plan["underlying"] not in MARKETS
             or plan["target"] != "STAGE60_DIRECTIONAL_CALL_CORRECT"
             or any(plan[k] is not False for k in ("strategy_promotion_authorized",
@@ -180,6 +186,7 @@ def run_fit(root, *, discovery_sha256, holdout_sha256, underlying, memory):
             "target": "STAGE60_DIRECTIONAL_CALL_CORRECT",
             "discovery_index_sha256": discovery_pin, "holdout_index_sha256": holdout_pin,
             "evaluator_sha256": evaluator, "discovery_sources": sources,
+            "declared_dataset_class": cases[0]["declared_dataset_classes"][0],
             "fit_calls": total, "fit_sessions": len(cases), "regime_rates": rates,
             "pooled_rate": [correct + 1, total + 2] if total else None,
             "regime_support_sessions": dict(sorted(days.items())),
@@ -234,6 +241,8 @@ def run_evaluate(root, *, holdout_sha256, fit_id, fit_sha256, memory):
             or plan["holdout_index_sha256"] != holdout_pin):
         raise ValueError("Frozen fit, evaluator or holdout pin mismatch")
     cases = _market_cases(root, holdout_pin, plan["underlying"])
+    if cases[0]["declared_dataset_classes"][0] != plan["declared_dataset_class"]:
+        raise ValueError("Discovery and holdout declared dataset classes differ")
     sources = _sources(cases)
     discovery = plan["discovery_sources"]
     if discovery[-1]["session_date"] >= sources[0]["session_date"]:
@@ -252,6 +261,7 @@ def run_evaluate(root, *, holdout_sha256, fit_id, fit_sha256, memory):
     result = {"schema": SCHEMA, "fit_id": fit_id, "fit_sha256": fit_sha256,
               "underlying": plan["underlying"], "holdout_index_sha256": holdout_pin,
               "holdout_sources": sources, "daily": daily, "pooled": pooled, "disposition": disposition,
+              "declared_dataset_class": plan["declared_dataset_class"],
               "independent_test_verified": False, "market_data_authenticated": False,
               "options_pnl_verified": False, "strategy_promotion_authorized": False,
               "paper_order_authorized": False, "live_trading_authorized": False, "broker_orders_transmitted": 0}
