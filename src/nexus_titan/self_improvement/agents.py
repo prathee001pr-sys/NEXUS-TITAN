@@ -518,6 +518,10 @@ class EvolutionManagerAgent(SpecialistAgent):
                   "new_agent_proposal_id": proposal_id, "agent_creation": creation_record,
                   "agent_creation_status": creation_status,
                   "agent_creation_policy": "declarative sandbox prototype only; no code execution, dynamic import, or automatic registration"}
+        if context.get("specialist_health_window") is not None:
+            report["specialist_health"] = context.engine.store.specialist_health(
+                tuple(agent.agent_id for agent in DEFAULT_SPECIALIST_AGENTS),
+                window=context.get("specialist_health_window"))
         context.shared["evolution_manager_report"] = report
         return self.outcome("COMPLETED", "Coordinated specialist outputs and consolidated cycle status.",
                             artifacts=report)
@@ -615,6 +619,10 @@ class EvolutionAgentCoordinator:
                                      "duration_ms": outcome.duration_ms})
         context.shared["final_outcomes"] = outcomes
         return outcomes
+
+    def health_report(self, *, window: int = 30) -> dict[str, Any]:
+        """Read operational history without invoking agents or changing their roster."""
+        return self.engine.store.specialist_health(self.agent_ids, window=window)
 
     def status(self) -> dict[str, Any]:
         return {"agent_count": len(self.agents), "agents": [
