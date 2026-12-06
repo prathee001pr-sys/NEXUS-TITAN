@@ -68,6 +68,7 @@ class EvolutionAgentContext:
     project_root: Path | None = None
     shared: dict[str, Any] = field(default_factory=dict)
     llm_provider: Any | None = None
+    llm_reviewer: Any | None = None
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.payload.get(key, default)
@@ -114,6 +115,16 @@ class DeepResearchAgent(SpecialistAgent):
         if not docs:
             return self.outcome("IDLE", "No source material supplied for cross-source research.")
         normalized = [d if isinstance(d, ResearchDocument) else ResearchDocument(**d) for d in docs]
+        if context.get("multi_model_review") is not None:
+            if (context.get("multi_model_review") is not True
+                    or context.llm_provider is None or context.llm_reviewer is None):
+                return self.outcome("PROVIDER_ERROR", "Explicit two-model research configuration required.")
+            review = LLMResearchService(context.engine, context.llm_provider).cross_review(
+                normalized, context.llm_reviewer)
+            context.shared["research_synthesis"] = review
+            return self.outcome(
+                "LLM_SYNTHESIS_UNVERIFIED", "Two-model research comparison stored for review.",
+                ("Exact text agreement does not verify claims or grant authority.",), review)
         if context.llm_provider is not None:
             synthesis = LLMResearchService(context.engine, context.llm_provider).synthesize(normalized)
             context.shared["research_synthesis"] = synthesis
@@ -517,6 +528,8 @@ class ValidationPromotionAgent(SpecialistAgent):
     purpose = "Enforce evidence gates and explicit named human approval for skill promotion."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        if context.get("multi_model_review") is not None:
+            return self.outcome("BLOCKED", "Multi-model research cycles cannot promote skills.")
         draft = context.get("promote_skill")
         if not isinstance(draft, Mapping):
             return self.outcome("BLOCKED", "No promotion request supplied; nothing was promoted.")
@@ -553,11 +566,15 @@ DEFAULT_SPECIALIST_AGENTS: tuple[SpecialistAgent, ...] = (
 class EvolutionAgentCoordinator:
     """Runs the 12 allow-listed EVOLVE specialists with per-agent audit records."""
 
-    def __init__(self, engine: TitanEvolveEngine, llm_provider: Any | None = None, *, llm_enabled: bool = True) -> None:
-        if type(llm_enabled) is not bool or (not llm_enabled and llm_provider is not None):
+    def __init__(self, engine: TitanEvolveEngine, llm_provider: Any | None = None, *,
+                 llm_enabled: bool = True, llm_reviewer: Any | None = None) -> None:
+        if (type(llm_enabled) is not bool
+                or (not llm_enabled and (llm_provider is not None or llm_reviewer is not None))
+                or (llm_reviewer is not None and (llm_provider is None or llm_provider is llm_reviewer))):
             raise ValueError("Explicit compatible LLM mode required.")
         self.engine = engine
         self.llm_provider = (llm_provider if llm_provider is not None else OpenAICompatibleProvider.from_environment()) if llm_enabled else None
+        self.llm_reviewer = llm_reviewer
         self.agents: tuple[SpecialistAgent, ...] = DEFAULT_SPECIALIST_AGENTS
 
     @property
@@ -570,7 +587,8 @@ class EvolutionAgentCoordinator:
         root = Path(project_root).resolve() if project_root else None
         isolated = bool(fo_research_operations(cycle_payload))
         context = EvolutionAgentContext(self.engine, {} if isolated else cycle_payload, root,
-                                        llm_provider=None if isolated else self.llm_provider)
+                                        llm_provider=None if isolated else self.llm_provider,
+                                        llm_reviewer=None if isolated else self.llm_reviewer)
         context.shared["default_specialist_roster"] = (
             tuple((type(a), a.agent_id) for a in self.agents)
             == tuple((type(a), a.agent_id) for a in DEFAULT_SPECIALIST_AGENTS))
@@ -603,5 +621,6 @@ class EvolutionAgentCoordinator:
             {"agent_id": a.agent_id, "purpose": a.purpose, "enabled": True} for a in self.agents
         ], "execution_mode": "llm_assisted" if self.llm_provider is not None else "deterministic_local_specialists",
            "llm_provider_configured": self.llm_provider is not None,
+           "llm_reviewer_configured": self.llm_reviewer is not None,
            "live_orders_allowed": False, "generated_code_execution_allowed": False,
            "autonomous_production_deployment_allowed": False}
