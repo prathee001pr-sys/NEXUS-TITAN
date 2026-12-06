@@ -277,3 +277,18 @@ def test_error_review_preserves_negative_and_thin_results(tmp_path, later_status
     result = store.evaluate_specialist_error_review(task)
     assert result["disposition"] == expected and result["added"]
     assert not result["automatic_agent_mutation_authorized"]
+
+
+def test_completed_error_review_cannot_return_to_waiting_after_history_deletion(tmp_path):
+    store = LearningStore(tmp_path / "memory.sqlite")
+    for _ in range(5):
+        event(store, "A", "ERROR")
+    task = store.checkpoint_specialist_review(("A",), window=5)["tasks"][0]["learning_id"]
+    for _ in range(5):
+        event(store, "A", "COMPLETED")
+    completed = store.evaluate_specialist_error_review(task)
+    with store._connect() as db:
+        db.execute("DELETE FROM audit_log WHERE audit_id=?",
+                   (completed["later"]["newest_audit_id"],))
+    with pytest.raises(ValueError, match="window is incomplete"):
+        store.evaluate_specialist_error_review(task)
