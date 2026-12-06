@@ -140,3 +140,44 @@ def test_cross_batch_training_rejects_redated_discovery_reuse(cohorts):
     with pytest.raises(ValueError, match="discovery source reuse"):
         calibration.run_evaluate(later, holdout_sha256=later_pin, fit_id=fit["fit_id"],
                                  fit_sha256=fit["fit_sha256"], memory=memory)
+
+
+@pytest.mark.parametrize("fault", ["authority", "calls", "pooled", "probability", "support",
+                                    "duplicate-date", "duplicate-source", "target", "bool-count"])
+def test_invalid_frozen_fit_rejected_even_with_recomputed_content_hash(cohorts, fault, monkeypatch):
+    from copy import deepcopy
+    source, plan, discovery, later, discovery_pin = cohorts
+    later_pin = index(later, source, plan, (
+        ("2026-11-04","0.10",True), ("2026-11-05","0.15",True),
+    ))
+    memory = source/"learning.sqlite"
+    fit = calibration.run_fit(discovery, discovery_sha256=discovery_pin,
+                              holdout_sha256=later_pin, underlying="NIFTY", memory=memory)
+    changed = deepcopy(fit["plan"])
+    regime = next(iter(changed["regime_rates"]))
+    if fault == "authority":
+        changed["paper_order_authorized"] = True
+    elif fault == "calls":
+        changed["fit_calls"] += 1
+    elif fault == "pooled":
+        changed["pooled_rate"][0] += 1
+    elif fault == "probability":
+        changed["regime_rates"][regime][0] = changed["regime_rates"][regime][1]
+    elif fault == "support":
+        changed["regime_support_sessions"][regime] = 1
+    elif fault == "duplicate-date":
+        changed["discovery_sources"][1]["session_date"] = changed["discovery_sources"][0]["session_date"]
+    elif fault == "duplicate-source":
+        changed["discovery_sources"][1]["futures_sha256"] = changed["discovery_sources"][0]["futures_sha256"]
+    elif fault == "target":
+        changed["target"] = "OPTION_PROFIT"
+    else:
+        changed["fit_sessions"] = True
+    pin = calibration._digest(changed)
+    with LearningStore(memory)._connect() as db:
+        db.execute("UPDATE learnings SET content=?, source=? WHERE learning_id=?",
+                   (calibration._json(changed), pin, fit["fit_id"]))
+    monkeypatch.setattr(calibration,"_market_cases",lambda *a,**k:pytest.fail("invalid plan must block before holdout"))
+    with pytest.raises(ValueError):
+        calibration.run_evaluate(later, holdout_sha256=later_pin, fit_id=fit["fit_id"],
+                                 fit_sha256=pin,memory=memory)

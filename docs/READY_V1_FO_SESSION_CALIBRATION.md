@@ -54,3 +54,10 @@ normalized futures closes within each market, including re-encoded and
 re-dated copies. Store both phase receipts privately. The holdout digest
 establishes local file identity. Independent custody and timestamps require
 external evidence.
+
+Stored cross-batch fits are also checked for exact schema, bounded sample counts,
+regime support, chronology, unique source pins, pooled probability consistency and
+no-authority flags before holdout evaluation. A locally recomputed content hash
+alone does not authenticate a fit. The evaluator source pin changes with this
+revision; earlier frozen fits remain archival and cannot be evaluated with a
+changed evaluator.

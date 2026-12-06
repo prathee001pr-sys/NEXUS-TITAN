@@ -18,7 +18,8 @@ from scripts.inspect_fo_historical_coverage import _hash
 from scripts.run_fo_session_calibration import (
     MIN_CALLS, MIN_DATES, _diagnostics, _digest, _evaluator_sha256, _json, _score,
 )
-from nexus_titan.research.stage60_purged_oos import summarize_regime_counts
+from nexus_titan.research.stage60_purged_oos import REGIME_NAMES, summarize_regime_counts
+from nexus_titan.data.fo_manifest import iso_date
 from nexus_titan.self_improvement.engine import LearningRecord, LearningStore
 
 SCHEMA = "titan.fo.cross-batch-calibration.v1"
@@ -64,6 +65,69 @@ def _fit_id(market, sources, evaluator):
     return _digest([SCHEMA, "fit", market, sorted(row["normalized_training_sha256"] for row in sources), evaluator])
 
 
+def _validate_plan(plan):
+    """Check stored fit economics and scope; a content hash is not authentication."""
+    keys = {"schema", "fit_id", "underlying", "target", "discovery_index_sha256",
+            "holdout_index_sha256", "evaluator_sha256", "discovery_sources",
+            "fit_calls", "fit_sessions", "regime_rates", "pooled_rate",
+            "regime_support_sessions", "strategy_promotion_authorized",
+            "paper_order_authorized", "live_trading_authorized", "broker_orders_transmitted"}
+    if (type(plan) is not dict or set(plan) != keys or plan["schema"] != SCHEMA
+            or plan["underlying"] not in MARKETS
+            or plan["target"] != "STAGE60_DIRECTIONAL_CALL_CORRECT"
+            or any(plan[k] is not False for k in ("strategy_promotion_authorized",
+                "paper_order_authorized", "live_trading_authorized"))
+            or type(plan["broker_orders_transmitted"]) is not int
+            or plan["broker_orders_transmitted"] != 0):
+        raise ValueError("Invalid frozen fit scope")
+    for field in ("fit_id", "discovery_index_sha256", "holdout_index_sha256", "evaluator_sha256"):
+        _hash(plan[field])
+    if plan["discovery_index_sha256"] == plan["holdout_index_sha256"]:
+        raise ValueError("Frozen fit indexes must differ")
+    sources = plan["discovery_sources"]
+    sessions = plan["fit_sessions"]
+    if (type(sessions) is not int or not MIN_DATES <= sessions <= 192
+            or type(sources) is not list or len(sources) != sessions):
+        raise ValueError("Invalid frozen fit session count")
+    dates, pins = [], set()
+    source_fields = ("normalized_training_sha256", "futures_sha256", "options_source_manifest_sha256")
+    for row in sources:
+        if type(row) is not dict or set(row) != {"session_date", *source_fields}:
+            raise ValueError("Invalid frozen source inventory")
+        dates.append(iso_date(row["session_date"]))
+        for field in source_fields:
+            pin = _hash(row[field])
+            if pin in pins:
+                raise ValueError("Duplicate frozen fit source")
+            pins.add(pin)
+    if dates != sorted(set(dates)):
+        raise ValueError("Frozen fit session chronology invalid")
+    rates, support = plan["regime_rates"], plan["regime_support_sessions"]
+    if (type(rates) is not dict or type(support) is not dict
+            or not set(support) <= set(REGIME_NAMES) or not set(rates) <= set(support)
+            or any(type(v) is not int or not 1 <= v <= sessions for v in support.values())):
+        raise ValueError("Invalid frozen fit regime support")
+    total = correct = 0
+    for regime, rate in rates.items():
+        if (type(rate) is not list or len(rate) != 2
+                or any(type(v) is not int for v in rate)):
+            raise ValueError("Invalid frozen fit probability")
+        hits, calls = rate[0] - 1, rate[1] - 2
+        if (support[regime] < MIN_DATES or not MIN_CALLS <= calls <= 232*support[regime]
+                or not 0 <= hits <= calls or calls < support[regime]):
+            raise ValueError("Invalid frozen fit sample counts")
+        total += calls
+        correct += hits
+    pooled = [correct+1, total+2] if total else None
+    if (type(plan["fit_calls"]) is not int or plan["fit_calls"] != total
+            or total > 232*sessions or plan["pooled_rate"] != pooled
+            or (pooled is not None and (type(plan["pooled_rate"]) is not list
+                or any(type(v) is not int for v in plan["pooled_rate"])))):
+        raise ValueError("Frozen fit pooled counts inconsistent")
+    if plan["fit_id"] != _fit_id(plan["underlying"], sources, plan["evaluator_sha256"]):
+        raise ValueError("Frozen fit identity mismatch")
+
+
 def _save(store, identity, topic, body):
     return bool(store.add_learnings_once([LearningRecord(
         identity, topic, _json(body), _digest(body), datetime.now(timezone.utc).isoformat(),
@@ -98,6 +162,7 @@ def run_fit(root, *, discovery_sha256, holdout_sha256, underlying, memory):
             "regime_support_sessions": dict(sorted(days.items())),
             "strategy_promotion_authorized": False, "paper_order_authorized": False,
             "live_trading_authorized": False, "broker_orders_transmitted": 0}
+    _validate_plan(plan)
     added = _save(LearningStore(memory), fit_id, FIT_TOPIC, plan)
     return {"status": "FROZEN_CROSS_BATCH_CALIBRATION", "fit_id": fit_id,
             "fit_sha256": _digest(plan), "plan": plan, "added": added}
@@ -111,6 +176,7 @@ def run_evaluate(root, *, holdout_sha256, fit_id, fit_sha256, memory):
             or record.confidence != 0.0 or record.tags != ("research-only", FIT_TOPIC)):
         raise ValueError("Frozen cross-batch fit missing or pin mismatch")
     plan = json.loads(record.content)
+    _validate_plan(plan)
     if (plan["schema"] != SCHEMA or _digest(plan) != fit_sha256
             or plan["fit_id"] != fit_id
             or plan["evaluator_sha256"] != _evaluator()
