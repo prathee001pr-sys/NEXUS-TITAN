@@ -31,6 +31,13 @@ class MarketState:
     quality: StateQuality
 
 
+def has_usable_market_quality(state: MarketState) -> bool:
+    return (type(state) is MarketState and type(state.quality) is StateQuality
+            and state.quality.valid is True and state.quality.stale is False
+            and type(state.quality.missing_blocks) is tuple and not state.quality.missing_blocks
+            and type(state.quality.warnings) is tuple and not state.quality.warnings)
+
+
 def _aware_utc(value: datetime, name: str) -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be a timezone-aware datetime")

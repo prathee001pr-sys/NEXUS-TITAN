@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -48,8 +49,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="NEXUS TITAN EVOLVE supervised agent cycle")
     parser.add_argument("--csv", type=Path, help="Local OHLCV data for self-analysis or an F&O research plan")
     parser.add_argument("--fo-research-plan", type=Path,
-                        help="Offline JSON settings for research_campaign, parameter_evolution, freeze_holdout or frozen_holdout")
+                        help="Offline JSON settings for research_campaign, parameter_evolution, freeze_holdout, frozen_holdout or decision_alternatives")
     parser.add_argument("--db", default=str(ROOT / "data" / "titan_evolve_runtime.db"))
+    parser.add_argument("--decision-source-id", help="Read one archived counterfactual source and its review")
     parser.add_argument("--capital", type=float, help="Self-analysis capital (default 50000)")
     parser.add_argument("--strategy", choices=sorted(AVAILABLE_STRATEGIES),
                         help="Self-analysis strategy (default ema)")
@@ -57,6 +59,19 @@ def main() -> int:
                         help="Force deterministic local specialists even when LLM secrets are configured.")
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args()
+    if args.decision_source_id is not None:
+        if any(v is not None for v in (args.csv, args.capital, args.strategy, args.fo_research_plan, args.json_out)):
+            parser.error("--decision-source-id accepts only a local database")
+        try:
+            store = LearningStore(args.db, read_only=True)
+            coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
+            report = coordinator.run_improvement_review({"operation": "decision_lineage",
+                                                        "source_id": args.decision_source_id})
+            print(json.dumps(report, sort_keys=True, allow_nan=False))
+            return 0
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            print("Archived decision review unavailable or inconsistent.", file=sys.stderr)
+            return 2
     if args.fo_research_plan and (args.csv is None or args.capital is not None or args.strategy is not None):
         parser.error("--fo-research-plan requires --csv; supply research settings in the plan")
 

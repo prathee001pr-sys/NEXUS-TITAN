@@ -27,7 +27,7 @@ MODULES = {
                             "stage59_futures_history", "stage71_fo_asof_alignment",
                             "stage201_fo_catalog_inventory", "stage202_fo_contract_master_review"),
     "src/nexus_titan/derivatives": ("__init__", "chain_and_settlement", "chain_integrity", "options_engine"),
-    "src/nexus_titan/research": ("__init__", "fo_quote_replay", "indicators", "fo_agent_study", "fo_regime_review", "fo_pilot", "backtest", "stage60_purged_oos", "stage61_evidence_scorecard"),
+    "src/nexus_titan/research": ("__init__", "fo_quote_replay", "indicators", "fo_agent_study", "fo_regime_review", "fo_pilot", "backtest", "v6_strategies", "stage60_purged_oos", "stage61_evidence_scorecard"),
     "src/nexus_titan/self_improvement": ("engine",),
     "src/nexus_titan/risk": ("__init__", "authoritative_risk", "portfolio_risk"),
     "src/nexus_titan/simulation": ("__init__", "options_order_reconciliation", "options_research_execution",

@@ -13,10 +13,13 @@ import platform
 import statistics
 import time
 
+from dataclasses import asdict
+
 from nexus_titan.research.v6_strategies import AVAILABLE_STRATEGIES
+from nexus_titan.research.v6_validation import rolling_walk_forward_validation
 
 
-def benchmark_strategy(key: str, bars: int = 300, repeats: int = 3) -> dict:
+def benchmark_strategy(key: str, bars: int = 300, repeats: int = 3, *, walk_forward=False) -> dict:
     if (key not in AVAILABLE_STRATEGIES or type(bars) is not int or not 100 <= bars <= 2000
             or type(repeats) is not int or not 1 <= repeats <= 7):
         raise ValueError("Invalid bounded benchmark scope")
@@ -26,6 +29,33 @@ def benchmark_strategy(key: str, bars: int = 300, repeats: int = 3) -> dict:
         candles.append({"open": price, "close": price, "high": price + 1,
                         "low": price - 1, "volume": 1000})
     factory = AVAILABLE_STRATEGIES[key]
+    if walk_forward:
+        strategy = factory()
+        timings = {"prefix": [], "prepared": []}
+        reference = None
+        for repeat in range(repeats):
+            order = ("prefix", "prepared") if repeat % 2 == 0 else ("prepared", "prefix")
+            for mode in order:
+                signal = strategy.get_signal if mode == "prepared" else lambda i, visible: strategy.get_signal(i, visible)
+                start = time.perf_counter_ns()
+                results, report = rolling_walk_forward_validation(
+                    candles, lambda _train: signal, num_folds=3, starting_capital=100000,
+                    instrument_type="FUTURES", sizing_mode="capital_risk", instrument_lot_size=5,
+                    fee_per_side=20, slippage_per_side=.75, stop_loss_pct=1.5,
+                    target_pct=2, use_indian_statutory_costs=True)
+                timings[mode].append((time.perf_counter_ns()-start)/1e6)
+                receipt = json.dumps([[asdict(r) for r in results], asdict(report)],
+                                     sort_keys=True, allow_nan=False).encode()
+                digest = hashlib.sha256(receipt).hexdigest()
+                if reference is None:
+                    reference = digest
+                if digest != reference:
+                    raise RuntimeError("Walk-forward execution parity failed")
+        baseline, optimized = (statistics.median(timings[k]) for k in ("prefix", "prepared"))
+        return {"strategy": key, "bars": bars, "repeats": repeats, "folds": 3,
+                "fold_accounting_sha256": reference, "prefix_median_ms": baseline,
+                "prepared_median_ms": optimized, "measured_speed_ratio": baseline/optimized,
+                "scope": "synthetic walk-forward replay with costs and risk sizing"}
 
     def measure(reuse):
         constructions = 0
@@ -70,11 +100,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bars", type=int, default=300)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--walk-forward", action="store_true", help="Compare complete reference and prepared folds")
     args = parser.parse_args()
     report = {"schema": "titan.omega.strategy-reuse-benchmark.v1",
               "python": platform.python_version(), "platform": platform.system(),
               "machine": platform.machine(), "clock": "perf_counter_ns",
-              "results": [benchmark_strategy(key, args.bars, args.repeats)
+              "results": [benchmark_strategy(key, args.bars, args.repeats, walk_forward=args.walk_forward)
                           for key in AVAILABLE_STRATEGIES],
               "live_trading_authorized": False}
     print(json.dumps(report, indent=2, allow_nan=False))
