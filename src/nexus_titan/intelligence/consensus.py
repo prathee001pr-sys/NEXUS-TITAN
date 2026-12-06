@@ -57,7 +57,7 @@ class ConsensusEngine:
         if expected_roles is not None:
             if (type(expected_roles) is not tuple or not 2 <= len(expected_roles) <= 256
                     or any(type(role) is not str or not role.strip()
-                           or len(role) > 128 or "\\x00" in role for role in expected_roles)):
+                           or len(role) > 128 or "\x00" in role for role in expected_roles)):
                 return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                        ("Invalid expected specialist roster.",))
             roster = {role.strip().casefold() for role in expected_roles}
