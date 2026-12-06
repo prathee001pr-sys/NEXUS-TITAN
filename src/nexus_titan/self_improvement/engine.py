@@ -153,6 +153,7 @@ class LearningStore:
                     canonical_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_learnings_topic ON learnings(topic);
+                CREATE INDEX IF NOT EXISTS idx_learnings_recency ON learnings(learned_at DESC, learning_id DESC);
                 CREATE INDEX IF NOT EXISTS idx_evolve_audit_lookup ON audit_log(event, entity_type, entity_id, audit_id);
                 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
                 CREATE INDEX IF NOT EXISTS idx_strategy_regime ON strategy_regime_evidence(strategy_key, regime);
@@ -394,7 +395,7 @@ class LearningStore:
                 return []
             fit, validation, audit = nodes
             cohorts = [node["cohort_sha256"] for node in nodes]
-            dispositions = {"REJECT", "FURTHER_PRIVATE_RESEARCH_ONLY", "INSUFFICIENT_EVIDENCE"}
+            dispositions = ("REJECT", "FURTHER_PRIVATE_RESEARCH_ONLY", "INSUFFICIENT_EVIDENCE")
             result = []
             for kind in ("learning-review", "day-robustness"):
                 review_schema = "titan.fo.market-analyst-" + kind + ".v1"
@@ -442,7 +443,7 @@ class LearningStore:
                                 or meta.get("schema") != "titan.fo.market-analyst-meta-learning.v1"
                                 or meta.get("validation_cohort_sha256") != cohorts[1]
                                 or meta.get("audit_cohort_sha256") != cohorts[2]
-                                or meta.get("disposition") not in dispositions | {"BASELINE_RETAINED"}
+                                or meta.get("disposition") not in (*dispositions, "BASELINE_RETAINED")
                                 or meta.get("selected_method") not in (None, "neutral", "pooled", "rule", "fitted")):
                             raise ValueError("Market Analyst linked meta-learning mismatch")
                         summary["meta_learning_disposition"] = meta["disposition"]
@@ -504,16 +505,17 @@ class LearningStore:
         if len(term) > 1000 or limit > 1000:
             raise ValueError("Memory search query and result limit are bounded to 1000.")
         matches = []
-        # Stream ordered rows instead of only searching the newest 100 entries.
+        # Preserve Unicode casefold, cross-field matching and chronological order.
+        # Avoid allocating a LearningRecord for each non-matching row.
         # Local research memory is untrusted evidence, not a permission source.
         with self._connect() as db:
             rows = db.execute("SELECT * FROM learnings ORDER BY learned_at DESC, learning_id DESC")
             for row in rows:
-                record = LearningRecord(row["learning_id"], row["topic"], row["content"],
-                                        row["source"], row["learned_at"], row["confidence"],
-                                        row["evidence"], tuple(json.loads(row["tags_json"])))
-                if term in " ".join((record.topic, record.content, record.source, *record.tags)).casefold():
-                    matches.append(record)
+                tags = tuple(json.loads(row["tags_json"]))
+                if term in " ".join((row["topic"], row["content"], row["source"], *tags)).casefold():
+                    matches.append(LearningRecord(
+                        row["learning_id"], row["topic"], row["content"], row["source"],
+                        row["learned_at"], row["confidence"], row["evidence"], tags))
                     if len(matches) >= limit:
                         break
         return matches
