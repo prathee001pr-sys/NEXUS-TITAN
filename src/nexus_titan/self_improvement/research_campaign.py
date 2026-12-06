@@ -98,6 +98,32 @@ def _review(baseline, candidate, minimum):
     }
 
 
+def _robust_shortlist(trials):
+    """Rank eligible research candidates by their weakest paired fold first.
+
+    Also expose a bounded evidence map of fold gains and drawdown differences.
+    This is selection on reused data, not independent validation.
+    """
+    diagnostics = {}
+    for key, body in sorted(trials.items()):
+        base, candidate = body["baseline"], body["candidate"]
+        gains = [round(c - b, 8) for b, c in zip(
+            base["fold_returns_pct"], candidate["fold_returns_pct"])]
+        diagnostics[key] = {
+            "paired_fold_gain_pct_points": gains,
+            "worst_fold_gain_pct_points": min(gains),
+            "drawdown_change_pct_points": round(
+                candidate["worst_fold_drawdown_pct"] - base["worst_fold_drawdown_pct"], 8),
+            "return_gain_pct_points": body["review"]["return_gain_pct_points"],
+            "eligible": body["review"]["status"] == "FURTHER_RESEARCH_ONLY",
+        }
+    ranked = sorted((key for key, row in diagnostics.items() if row["eligible"]),
+                    key=lambda key: (-diagnostics[key]["worst_fold_gain_pct_points"],
+                                     diagnostics[key]["drawdown_change_pct_points"],
+                                     -diagnostics[key]["return_gain_pct_points"], key))
+    return ranked, diagnostics
+
+
 def _trial(store, identity, scope, key):
     item = store.get_learning(identity)
     if item is None:
@@ -160,6 +186,12 @@ def run_research_campaign(store: LearningStore, candles, *, data_sha256: str,
         if cached is not None:
             trials[key] = cached
     reused = len(trials)
+    frozen_baseline = None
+    for body in trials.values():
+        observed = _evidence(body["baseline"], baseline_key, instrument_type)
+        if frozen_baseline is not None and observed != frozen_baseline:
+            raise ValueError("Inconsistent campaign baseline evidence")
+        frozen_baseline = observed
     new = 0
     runner = StrategyExperimentRunner(min_oos_trades=min_oos_trades)
     for key in keys:
@@ -167,6 +199,9 @@ def run_research_campaign(store: LearningStore, candles, *, data_sha256: str,
             continue
         comparison = runner.compare(data, baseline_key, key, **options)
         baseline = _evidence(asdict(comparison.baseline), baseline_key, instrument_type)
+        if frozen_baseline is not None and baseline != frozen_baseline:
+            raise ValueError("Inconsistent campaign baseline evidence")
+        frozen_baseline = baseline
         candidate = _evidence(asdict(comparison.candidate), key, instrument_type)
         body = {"schema": SCHEMA, "scope": scope, "candidate_key": key,
                 "baseline": asdict(baseline), "candidate": asdict(candidate),
@@ -179,15 +214,15 @@ def run_research_campaign(store: LearningStore, candles, *, data_sha256: str,
         store.add_learnings_once([record])
         trials[key] = _trial(store, identity, scope, key)
         new += 1
-    ranked = sorted((key for key, result in trials.items()
-                     if result["review"]["status"] == "FURTHER_RESEARCH_ONLY"),
-                    key=lambda key: (-trials[key]["review"]["return_gain_pct_points"], key))
+    ranked, diagnostics = _robust_shortlist(trials)
     return {"schema": SCHEMA, "campaign_id": campaign_id, "scope": scope,
             "status": "COMPLETE" if len(trials) == len(keys) else "PARTIAL",
             "new_trials": new, "reused_trials": reused,
             "remaining_candidates": [k for k in keys if k not in trials],
             "results": [trials[k] for k in keys if k in trials],
             "research_shortlist": ranked,
+            "shortlist_rule": "WORST_PAIRED_FOLD_THEN_DRAWDOWN_THEN_RETURN",
+            "candidate_diagnostics": diagnostics,
             "independent_test_verified": False, "strategy_promotion_authorized": False,
             "paper_order_authorized": False, "live_trading_authorized": False,
             "broker_orders_transmitted": 0}

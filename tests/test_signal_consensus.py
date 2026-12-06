@@ -52,3 +52,29 @@ def test_no_proposals_means_no_trade():
 def test_incomplete_proposal_is_not_accepted():
     bad = SignalProposal("T02", "BUY", "", "", "")
     assert ConsensusEngine().evaluate(state(), [bad]).decision is Decision.WAIT_FOR_CONFIRMATION
+
+
+def test_expected_roster_requires_every_specialist():
+    engine = ConsensusEngine()
+    proposals = [proposal("T02", "BUY"), proposal("T05", "BUY")]
+    assert engine.evaluate(state(), proposals, expected_roles=("T02", "T05", "T08")).decision is Decision.WAIT_FOR_CONFIRMATION
+    assert engine.evaluate(state(), proposals, expected_roles=("t02", " T05 ")).decision is Decision.TRADE_CANDIDATE
+    assert engine.evaluate(state(), [], expected_roles=("T02", "T05")).action is None
+    assert engine.evaluate(state(), proposals, expected_roles=("T02", "T08")).action is None
+
+
+def test_expected_roster_does_not_relax_conflict_or_hold():
+    engine = ConsensusEngine()
+    for action in ("SELL", "HOLD"):
+        result = engine.evaluate(state(), [proposal("T02", "BUY"), proposal("T05", action)],
+                                 expected_roles=("T02", "T05"))
+        assert result.decision is Decision.WAIT_FOR_CONFIRMATION and result.action is None
+
+
+def test_invalid_roster_fails_closed():
+    engine = ConsensusEngine()
+    proposals = [proposal("T02", "BUY"), proposal("T05", "BUY")]
+    for roster in ((), ("T02",), ("T02", "t02"), ("T02", "T05"+chr(0)),
+                   ["T02", "T05"], ("T02", None)):
+        result = engine.evaluate(state(), proposals, expected_roles=roster)
+        assert result.decision is Decision.WAIT_FOR_CONFIRMATION and result.action is None
