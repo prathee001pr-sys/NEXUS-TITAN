@@ -32,10 +32,31 @@ class MarketState:
 
 
 def has_usable_market_quality(state: MarketState) -> bool:
-    return (type(state) is MarketState and type(state.quality) is StateQuality
+    if not (type(state) is MarketState and type(state.quality) is StateQuality
             and state.quality.valid is True and state.quality.stale is False
             and type(state.quality.missing_blocks) is tuple and not state.quality.missing_blocks
-            and type(state.quality.warnings) is tuple and not state.quality.warnings)
+            and type(state.quality.warnings) is tuple and not state.quality.warnings):
+        return False
+    # Quality labels alone cannot validate a modified or directly constructed snapshot.
+    # Recheck structural evidence; historical replay and the stricter mutation-boundary
+    # freshness policy intentionally remain separate.
+    try:
+        if any(type(v) is not str or not v.strip() for v in
+               (state.exchange, state.symbol, state.interval)):
+            return False
+        if any(not isinstance(block, Mapping) or not block for block in
+               (state.price_volume, state.regime, state.options_flow, state.context, state.provenance)):
+            return False
+        source = state.provenance.get("source_id")
+        if type(source) is not str or not source.strip():
+            return False
+        op, hi, lo, cl = (state.price_volume.get(k) for k in ("open", "high", "low", "close"))
+        volume = state.price_volume.get("volume")
+        return (all(_finite_number(v) and v > 0 for v in (op, hi, lo, cl))
+                and lo <= min(op, cl) <= max(op, cl) <= hi
+                and _finite_number(volume) and volume >= 0)
+    except Exception:
+        return False
 
 
 def _aware_utc(value: datetime, name: str) -> datetime:
@@ -101,7 +122,7 @@ class MarketStateBuilder:
             warnings.append("Missing evidence blocks are not imputed.")
         if stale:
             warnings.append(f"Snapshot age {age:.3f}s exceeds {self.max_age_seconds}s limit.")
-        if not blocks["provenance"].get("source_id"):
+        if type(blocks["provenance"].get("source_id")) is not str or not blocks["provenance"]["source_id"].strip():
             warnings.append("Provenance source_id is missing.")
         if not blocks["price_volume"]:
             pass

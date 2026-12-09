@@ -25,10 +25,13 @@ from .experimentation import StrategyExperimentRunner
 from .frozen_holdout import evaluate_frozen_holdout, freeze_holdout_candidate
 from .parameter_evolution import run_parameter_evolution
 from .research_campaign import run_research_campaign
+from .strategy_discovery import run_strategy_discovery
 from .research_sources import ResearchDocument, ResearchIngestionService
 from .llm_provider import OpenAICompatibleProvider
 from .llm_research import LLMResearchService
 from .agent_creation import AgentCreationEngine
+from nexus_titan.intelligence.specialist_performance import evaluate_specialist_performance
+from nexus_titan.intelligence.adaptive_specialists import evaluate_adaptive_specialists
 
 
 _FO_RESEARCH_OPERATIONS = {
@@ -38,6 +41,8 @@ _FO_RESEARCH_OPERATIONS = {
                           "Results are selection evidence, not independent validation."),
     "parameter_evolution": (run_parameter_evolution, "Bounded parameter evolution checkpointed.",
                             "Adaptive selection on reused data is not independent validation."),
+    "strategy_discovery": (run_strategy_discovery, "Multi-family strategy discovery checkpointed.",
+                           "Family-local candidates require separate frozen holdout review."),
     "freeze_holdout": (freeze_holdout_candidate, "Candidate freeze reviewed.",
                        "A completed discovery campaign with an eligible candidate is required to freeze a plan."),
     "frozen_holdout": (evaluate_frozen_holdout, "Frozen candidate holdout review completed.",
@@ -195,6 +200,20 @@ class SelfAnalysisAgent(SpecialistAgent):
     purpose = "Identify measurable performance weaknesses, classify market regime, and record post-mortem evidence."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        adaptive = context.get("adaptive_specialist_review")
+        if adaptive is not None:
+            if set(context.payload) != {"adaptive_specialist_review"}:
+                raise ValueError("Adaptive specialist review must be isolated.")
+            report = evaluate_adaptive_specialists(adaptive)
+            return self.outcome("RESEARCH_ONLY", "Historical adaptive specialist policy evaluated.",
+                                tuple(report["limitations"]), report)
+        review = context.get("specialist_performance_review")
+        if review is not None:
+            if context.get("performance_metrics") is not None:
+                raise ValueError("Specialist performance review must be isolated from strategy metrics.")
+            report = evaluate_specialist_performance(review)
+            return self.outcome("RESEARCH_ONLY", "Matched specialist performance evaluated.",
+                                tuple(report["limitations"]), report)
         metrics = context.get("performance_metrics")
         if not isinstance(metrics, Mapping):
             return self.outcome("IDLE", "No performance metrics supplied for self-analysis.")
@@ -204,6 +223,13 @@ class SelfAnalysisAgent(SpecialistAgent):
         expectancy = metrics.get("expectancy")
         alpha = metrics.get("alpha_pct")
         trades = metrics.get("total_trades", 0)
+        if type(trades) is not int or not 0 <= trades <= 10_000_000:
+            raise ValueError("Self-analysis requires a bounded integer trade count.")
+        for value in (pf, dd, expectancy, alpha):
+            if value is not None and (type(value) not in (int, float) or not -1e12 <= value <= 1e12):
+                raise ValueError("Self-analysis requires bounded finite numeric metrics.")
+        if (pf is not None and pf < 0) or (dd is not None and dd < 0):
+            raise ValueError("Self-analysis requires non-negative profit factor and drawdown.")
         if pf is not None and float(pf) < 1.0:
             issues.append("Profit factor below 1.0: strategy loses more than it earns before further validation.")
         if dd is not None and float(dd) > 5.0:
@@ -226,7 +252,7 @@ class SelfAnalysisAgent(SpecialistAgent):
             leaderboard = context.get("strategy_leaderboard")
             if isinstance(leaderboard, list) and regime.name != "UNKNOWN":
                 regime_observations_recorded = registry.record_cycle(
-                    regime.name, candles, [row for row in leaderboard if isinstance(row, Mapping)],
+                    regime.name, candles, leaderboard,
                 )
                 regime_recommendation = asdict(registry.recommend(regime.name, min_observations=30))
         post_mortem_learning_ids = []
@@ -597,6 +623,10 @@ class EvolutionAgentCoordinator:
     def run_cycle(self, payload: Mapping[str, Any] | None = None,
                   project_root: str | Path | None = None) -> list[AgentOutcome]:
         cycle_payload = dict(payload or {})
+        if "adaptive_specialist_review" in cycle_payload and (
+                set(cycle_payload) != {"adaptive_specialist_review"}
+                or cycle_payload["adaptive_specialist_review"] is None):
+            raise ValueError("Adaptive specialist review must be isolated.")
         root = Path(project_root).resolve() if project_root else None
         isolated = bool(fo_research_operations(cycle_payload))
         context = EvolutionAgentContext(self.engine, {} if isolated else cycle_payload, root,

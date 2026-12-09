@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from .engine import LearningRecord, LearningStore
+from .decision_memory import _decision_review_record_lineage
 from .research_campaign import _normalize, _digest, _json, _number, _evaluator_fingerprint
 from nexus_titan.research.backtest import run_backtest
 
@@ -115,31 +116,48 @@ def decision_source_lineage(store: LearningStore, source_id: str) -> dict:
         raise ValueError("A counterfactual source reference is required")
 
     def read(db, identity, topic):
-        row = db.execute("SELECT topic, content, source, confidence FROM learnings WHERE learning_id=?",
-                         (identity,)).fetchone()
+        row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (identity,)).fetchone()
         if row is None or row["topic"] != topic or row["confidence"] != 0 or len(row["content"]) > 64000:
             raise ValueError("Counterfactual research record unavailable")
         body = json.loads(row["content"])
-        if type(body) is not dict or _digest(body) != row["source"]:
+        if type(body) is not dict or _json(body) != row["content"] or _digest(body) != row["source"]:
             raise ValueError("Counterfactual research record changed")
-        return body
+        tags = json.loads(row["tags_json"])
+        if type(tags) is not list or any(type(tag) is not str for tag in tags):
+            raise ValueError("Counterfactual research record tags invalid")
+        record = LearningRecord(identity, topic, row["content"], row["source"], row["learned_at"],
+                                row["confidence"], row["evidence"], tuple(tags))
+        return body, record
 
-    with store._connect() as db:
-        db.execute("BEGIN")
-        attachment = read(db, source_id, "fo-decision-source")
-        if source_id != "fo-decision-source:" + _digest(attachment):
-            raise ValueError("Counterfactual source identity mismatch")
-        identity = attachment["review_id"]
-        review = read(db, identity, "fo-decision-alternatives")
-        if (attachment["review_sha256"] != _digest(review)
-                or identity != "fo-decision-review:" + _digest(review["scope"])
-                or attachment["window_sha256"] != review["scope"]["window_sha256"]
-                or review["disposition"] != "RETROSPECTIVE_DIAGNOSTIC_ONLY"
-                or any(review.get(key) is not False for key in (
-                    "independent_test_verified", "strategy_promotion_authorized",
-                    "paper_order_authorized", "live_trading_authorized"))
-                or type(review.get("broker_orders_transmitted")) is not int
-                or review["broker_orders_transmitted"] != 0):
-            raise ValueError("Counterfactual review lineage mismatch")
+    def sha(value):
+        return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    try:
+        with store._connect() as db:
+            db.execute("BEGIN")
+            attachment, source_record = read(db, source_id, "fo-decision-source")
+            fields = {"review_id", "review_sha256", "data_sha256", "decision_index",
+                      "declared_dataset_class", "window_sha256"}
+            if (set(attachment) != fields
+                    or source_record.tags != ("research-only", "source-reference")
+                    or source_id != "fo-decision-source:" + _digest(attachment)
+                    or not all(sha(attachment[k]) for k in ("review_sha256", "data_sha256", "window_sha256"))
+                    or type(attachment["decision_index"]) is not int
+                    or not 0 <= attachment["decision_index"] < 1999
+                    or attachment["declared_dataset_class"] not in (
+                        "SYNTHETIC_SMOKE_FIXTURE", "UNVERIFIED_RESEARCH_SAMPLE", "LICENSED_EXCHANGE_HISTORY")
+                    or type(attachment["review_id"]) is not str
+                    or not re.fullmatch(r"fo-decision-review:[0-9a-f]{64}", attachment["review_id"])):
+                raise ValueError("Counterfactual source identity or metadata mismatch")
+            identity = attachment["review_id"]
+            review, review_record = read(db, identity, "fo-decision-alternatives")
+            graph = _decision_review_record_lineage(review_record, identity)
+            if (graph["receipt_schema"] != "titan.evolve.fo-decision-alternatives.v2"
+                    or attachment["review_sha256"] != review_record.source
+                    or attachment["window_sha256"] != review["scope"]["window_sha256"]
+                    or attachment["decision_index"] + review["scope"]["horizon_bars"] >= 2000):
+                raise ValueError("Counterfactual review lineage mismatch")
+    except (KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+        raise ValueError("Counterfactual research record malformed") from exc
     return {"source_id": source_id, "source": attachment, "record_id": identity, "review": review,
             "independent_evidence_count": 0, "human_review_required": True}

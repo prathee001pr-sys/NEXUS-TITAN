@@ -49,7 +49,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="NEXUS TITAN EVOLVE supervised agent cycle")
     parser.add_argument("--csv", type=Path, help="Local OHLCV data for self-analysis or an F&O research plan")
     parser.add_argument("--fo-research-plan", type=Path,
-                        help="Offline JSON settings for research_campaign, parameter_evolution, freeze_holdout, frozen_holdout or decision_alternatives")
+                        help="Offline JSON settings for research_campaign, parameter_evolution, strategy_discovery, freeze_holdout, frozen_holdout or decision_alternatives")
     parser.add_argument("--db", default=str(ROOT / "data" / "titan_evolve_runtime.db"))
     parser.add_argument("--decision-source-id", help="Read one archived counterfactual source and its review")
     parser.add_argument("--capital", type=float, help="Self-analysis capital (default 50000)")

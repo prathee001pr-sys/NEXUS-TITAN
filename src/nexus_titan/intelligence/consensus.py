@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from itertools import islice
 from typing import Iterable
+import unicodedata
 
 from .market_state import MarketState, has_usable_market_quality
 
@@ -35,6 +36,20 @@ class ConsensusResult:
     confidence_label: str = "UNCALIBRATED"
 
 
+def _safe_text(value: object, cap: int) -> bool:
+    return (type(value) is str and 0 < len(value) <= cap and bool(value.strip())
+            and all(ch in "\n\t" or not unicodedata.category(ch).startswith("C")
+                    for ch in value))
+
+
+def _identity(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def _safe_identity(value: object, cap: int) -> bool:
+    return _safe_text(value, cap) and not any(ch in "\n\t" for ch in value)
+
+
 class ConsensusEngine:
     """Requires valid state and independent role evidence; disagreement means wait."""
 
@@ -53,17 +68,16 @@ class ConsensusEngine:
         roster = None
         if expected_roles is not None:
             if (type(expected_roles) is not tuple or not 2 <= len(expected_roles) <= 256
-                    or any(type(role) is not str or not role.strip()
-                           or len(role) > 128 or "\x00" in role for role in expected_roles)):
+                    or any(not _safe_identity(role, 128) for role in expected_roles)):
                 return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                        ("Invalid expected specialist roster.",))
-            roster = {role.strip().casefold() for role in expected_roles}
+            roster = {_identity(role) for role in expected_roles}
             if len(roster) != len(expected_roles):
                 return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                        ("Duplicate identity in expected specialist roster.",))
         try:
             items = tuple(islice(proposals, 257))
-        except (OSError, RuntimeError, TypeError, ValueError):
+        except Exception:
             return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                    ("Specialist evidence did not complete; confirmation is required.",))
         if len(items) > 256:
@@ -79,19 +93,19 @@ class ConsensusEngine:
         for item in items:
             if (type(item) is not SignalProposal or type(item.action) is not str
                 or item.action not in self.VALID_ACTIONS
-                or any(type(value) is not str or not value.strip() or len(value) > cap
-                       or "\x00" in value for value, cap in (
-                           (item.specialist_id, 128), (item.reason, 8192),
-                           (item.evidence_ref, 1024), (item.invalidation, 8192)))):
+                or not _safe_identity(item.specialist_id, 128)
+                or not _safe_identity(item.evidence_ref, 1024)
+                or not _safe_text(item.reason, 8192)
+                or not _safe_text(item.invalidation, 8192)):
                 return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                        ("A proposal is incomplete or invalid; no signal inferred.",))
-            role = item.specialist_id.strip().casefold()
+            role = _identity(item.specialist_id)
             if role in seen_roles:
                 return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                        ("Duplicate specialist identity; no independent confirmation inferred.",))
             seen_roles.add(role)
             if item.action in {"BUY", "SELL"}:
-                ref=item.evidence_ref.strip().casefold()
+                ref=_identity(item.evidence_ref)
                 if ref in directional_refs:
                     return ConsensusResult(Decision.WAIT_FOR_CONFIRMATION, None, (), (),
                                            ("Repeated directional evidence reference; no independent confirmation inferred.",))

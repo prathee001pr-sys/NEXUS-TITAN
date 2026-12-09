@@ -105,15 +105,25 @@ def _load(store, scope, scope_id, spec):
     row = store.get_learning(identity)
     if row is None:
         return None
-    body = json.loads(row.content)
-    if (row.topic != TOPIC or row.source != _digest(body)
+    try:
+        body = json.loads(row.content)
+        canonical = _json(body)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("Evolution checkpoint integrity mismatch") from exc
+    if (type(body) is not dict
+            or set(body) != {"scope", "spec", "trial_id", "baseline", "candidate", "review"}
+            or canonical != row.content
+            or row.topic != TOPIC or row.source != _digest(body)
             or row.tags != ("research-only", scope["contract_id"], scope["family"])
-            or row.confidence != 0.0 or body.get("scope") != scope
-            or body.get("spec") != spec or body.get("trial_id") != identity):
+            or row.confidence != 0.0 or _json(body.get("scope")) != _json(scope)
+            or _json(body.get("spec")) != _json(spec) or body.get("trial_id") != identity):
         raise ValueError("Evolution checkpoint integrity mismatch")
-    baseline = _evidence(body["baseline"], scope["family"], scope["instrument_type"])
-    candidate = _evidence(body["candidate"], scope["family"], scope["instrument_type"])
-    if body.get("review") != _review(baseline, candidate, scope["min_oos_trades"]):
+    try:
+        baseline = _evidence(body["baseline"], scope["family"], scope["instrument_type"])
+        candidate = _evidence(body["candidate"], scope["family"], scope["instrument_type"])
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        raise ValueError("Evolution checkpoint evidence invalid") from exc
+    if _json(body.get("review")) != _json(_review(baseline, candidate, scope["min_oos_trades"])):
         raise ValueError("Evolution checkpoint review mismatch")
     return body
 

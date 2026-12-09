@@ -3,7 +3,7 @@
 Accepted is permission for human reading of synthetic research evidence ONLY.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import hashlib
 from decimal import Decimal
 import json
@@ -28,6 +28,24 @@ class EvolveSafetyNoGoReceipt:
     autonomous_execution_authorized:bool=False
     strategy_promotion_authorized:bool=False
 
+def _same_receipt(expected, supplied):
+    """Compare accepted typed fields before equality, including finite Decimal values."""
+    if type(supplied) is not type(expected):
+        return False
+    for field in fields(expected):
+        left, right = getattr(expected, field.name), getattr(supplied, field.name)
+        if type(left) is not type(right):
+            return False
+        if type(left) is Decimal and not right.is_finite():
+            return False
+        if type(left) is tuple and (left or right):
+            # Accepted receipts have no blockers. Do not compare arbitrary elements.
+            return False
+        if left != right:
+            return False
+    return True
+
+
 def evaluate_evolve_safety_no_go(*,candidate:EvolveCandidate,candidate_receipt:CandidateIntakeReceipt,
                                  review:OfflineReview,review_receipt:OfflineReviewReceipt,
                                  observations:tuple[ResearchObservation,...],holdout:EvolveHoldoutReceipt,
@@ -43,16 +61,16 @@ def evaluate_evolve_safety_no_go(*,candidate:EvolveCandidate,candidate_receipt:C
     v=audit_independent_risk_veto(policy,snapshot)
     checks={
         'Stage210 offline execution NO-GO':type(execution) is SyntheticExecutionNoGoReceipt
-          and execution.eligible_for_internal_synthetic_execution_review is True and not execution.blockers
+          and execution.eligible_for_internal_synthetic_execution_review is True and type(execution.blockers) is tuple and not execution.blockers
           and type(execution.evidence_sha256) is str and bool(_SHA.fullmatch(execution.evidence_sha256))
           and execution.real_market_liquidity_verified is False
           and execution.exchange_fee_schedule_verified is False and execution.historical_execution_verified is False
           and execution.live_trading_authorized is False and execution.autonomous_execution_authorized is False
           and execution.strategy_promotion_authorized is False,
-        'Stage211 candidate revalidated':type(candidate_receipt) is CandidateIntakeReceipt and c==candidate_receipt and c.eligible_for_offline_research is True and candidate_receipt.eligible_for_offline_research is True,
-        'Stage212 independent review revalidated':type(review_receipt) is OfflineReviewReceipt and r==review_receipt and r.eligible_for_offline_research is True and review_receipt.eligible_for_offline_research is True,
-        'Stage213 causal holdout revalidated':type(holdout) is EvolveHoldoutReceipt and h==holdout and h.eligible_for_offline_research is True and holdout.eligible_for_offline_research is True and type(holdout.train_count) is int and type(holdout.holdout_count) is int and type(holdout.holdout_net_pnl) is Decimal,
-        'Stage214 risk veto revalidated':type(veto) is IndependentVetoReceipt and v==veto and v.eligible_for_offline_risk_review is True and veto.eligible_for_offline_risk_review is True,
+        'Stage211 candidate revalidated':type(candidate_receipt) is CandidateIntakeReceipt and _same_receipt(c,candidate_receipt) and c.eligible_for_offline_research is True and candidate_receipt.eligible_for_offline_research is True,
+        'Stage212 independent review revalidated':type(review_receipt) is OfflineReviewReceipt and _same_receipt(r,review_receipt) and r.eligible_for_offline_research is True and review_receipt.eligible_for_offline_research is True,
+        'Stage213 causal holdout revalidated':type(holdout) is EvolveHoldoutReceipt and _same_receipt(h,holdout) and h.eligible_for_offline_research is True and holdout.eligible_for_offline_research is True and type(holdout.train_count) is int and type(holdout.holdout_count) is int and type(holdout.holdout_net_pnl) is Decimal,
+        'Stage214 risk veto revalidated':type(veto) is IndependentVetoReceipt and _same_receipt(v,veto) and v.eligible_for_offline_risk_review is True and veto.eligible_for_offline_risk_review is True,
         'approved risk policy fingerprint matches risk veto':type(review) is OfflineReview and review.risk_policy_sha256==fingerprint_veto_policy(policy) and bool(fingerprint_veto_policy(policy)),
         'research baseline links Stage210 receipt':type(candidate) is EvolveCandidate and type(execution) is SyntheticExecutionNoGoReceipt and candidate.baseline_sha256==execution.evidence_sha256,
         'live prohibited':live_requested is False,
