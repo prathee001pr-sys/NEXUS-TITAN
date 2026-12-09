@@ -2,31 +2,72 @@
 from __future__ import annotations
 import json
 import sqlite3
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 
 class StaleAccountSnapshotError(RuntimeError):
-    """A different handle has already committed a newer account snapshot."""
+    """A newer snapshot or changed file identity requires a fresh, reviewed handle."""
 
 
 class DurableAccountStore:
     """ACID SQLite persistence engine for virtual account state and recovery."""
 
     def __init__(self, db_path: str | Path):
-        self.db_path = Path(db_path)
+        # Bind this handle to one absolute regular file, not the caller's cwd.
+        self.db_path = Path(db_path).absolute()
+        self._file_identity: tuple[int, int] | None = None
+        self._check_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.db_path.exists():
+            self._file_identity = self._identity()
         self._init_schema()
 
+    def _check_path(self) -> None:
+        if any(path.is_symlink() for path in (self.db_path, *self.db_path.parents)):
+            raise StaleAccountSnapshotError("Account database identity cannot use symlink aliases")
+
+    def _identity(self) -> tuple[int, int]:
+        try:
+            self._check_path()
+            info = self.db_path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StaleAccountSnapshotError("Account database identity must be a single regular file")
+            return info.st_dev, info.st_ino
+        except OSError as exc:
+            raise StaleAccountSnapshotError("Account database identity unavailable; manual recovery required") from exc
+
+    def _verify_identity(self) -> None:
+        if self._identity() != self._file_identity:
+            raise StaleAccountSnapshotError("Account database identity changed; manual recovery required")
+
     @contextmanager
-    def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+    def _connect(self, *, read_only: bool = False, initialize: bool = False):
+        # Only initial schema setup may create a file. Ordinary reads/writes
+        # must never recreate a lost ledger. Identity is process-local, not
+        # an externally anchored rollback guarantee.
+        if self._file_identity is not None:
+            self._verify_identity()
+        elif not initialize:
+            raise StaleAccountSnapshotError("Account database identity not initialized")
+        else:
+            self._check_path()
+        mode = "ro" if read_only else "rwc" if initialize and self._file_identity is None else "rw"
+        conn = sqlite3.connect(self.db_path.as_uri() + "?mode=" + mode, uri=True, timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            if self._file_identity is None:
+                self._file_identity = self._identity()
+            self._verify_identity()
+            if read_only:
+                conn.execute("PRAGMA query_only=ON;")
+            else:
+                conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
+            self._verify_identity()
             conn.commit()
         except Exception:
             conn.rollback()
@@ -35,7 +76,7 @@ class DurableAccountStore:
             conn.close()
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._connect(initialize=True) as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS account_state (
                     account_id TEXT PRIMARY KEY, initial_capital REAL NOT NULL,
@@ -162,14 +203,14 @@ class DurableAccountStore:
 
     def revision(self, account_id: str) -> int | None:
         """Current durable generation; no multi-table snapshots are exported."""
-        with self._connect() as con:
+        with self._connect(read_only=True) as con:
             row = con.execute(
                 "SELECT revision FROM account_state WHERE account_id=?", (account_id,)
             ).fetchone()
             return None if row is None else int(row["revision"])
 
     def gateway_only(self, account_id: str) -> bool:
-        with self._connect() as con:
+        with self._connect(read_only=True) as con:
             row = con.execute(
                 "SELECT gateway_only_mode FROM account_state WHERE account_id=?",
                 (account_id,),
@@ -178,7 +219,7 @@ class DurableAccountStore:
 
     def strict_mode(self, account_id: str) -> bool:
         """Read persisted strict policy; this is not an external authority."""
-        with self._connect() as con:
+        with self._connect(read_only=True) as con:
             row = con.execute(
                 "SELECT strict_paper_mode FROM account_state WHERE account_id=?",
                 (account_id,),
@@ -187,7 +228,7 @@ class DurableAccountStore:
 
     def load_snapshot(self, account_id: str) -> dict[str, Any] | None:
         """Recover a complete account snapshot from SQLite."""
-        with self._connect() as conn:
+        with self._connect(read_only=True) as conn:
             # Pin one WAL snapshot before reading the parent and child tables.
             conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM account_state WHERE account_id = ?;", (account_id,)).fetchone()

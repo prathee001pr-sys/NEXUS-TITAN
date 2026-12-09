@@ -6,6 +6,7 @@ broker routing. Legacy simulation mode intentionally remains unchanged.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import pytest
 
 from nexus_titan.virtual.order_manager import (
@@ -203,7 +204,7 @@ def test_database_snapshot_refuses_strict_policy_downgrade(tmp_path):
     a.strict_paper_mode=False
     with pytest.raises(PermissionError,match="cannot be downgraded"):
         a._sync_durable_store()
-    with sqlite3.connect(a.durable_store.db_path) as con:
+    with closing(sqlite3.connect(a.durable_store.db_path)) as con, con:
         row=con.execute("SELECT strict_paper_mode FROM account_state WHERE account_id='SAFE'").fetchone()
         assert row[0]==1
 
@@ -273,7 +274,7 @@ def test_legacy_unpriced_pending_buy_blocks_new_reservations_but_can_cancel(tmp_
     import json
     a = _account(tmp_path)
     order = _buy(a)
-    with sqlite3.connect(a.durable_store.db_path) as db:
+    with closing(sqlite3.connect(a.durable_store.db_path)) as db, db:
         row = json.loads(db.execute("SELECT order_json FROM orders WHERE order_id=?", (order.order_id,)).fetchone()[0])
         row.pop("reservation_price")
         db.execute("UPDATE orders SET order_json=? WHERE order_id=?", (json.dumps(row), order.order_id))
@@ -332,11 +333,11 @@ def test_failed_order_write_releases_budget_and_retry_is_unique(tmp_path):
     account = _account(tmp_path)
     path = account.durable_store.db_path
     terms = dict(entry_price=100, stop_price=99, client_order_id="interrupted")
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TRIGGER simulated_failure BEFORE INSERT ON orders BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
     with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
         account.submit_order("ABC", "BUY", 2, **terms)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TRIGGER simulated_failure")
     restored = _account(tmp_path)
     assert restored.paper_commitments()["pending_notional"] == 0
@@ -348,7 +349,7 @@ def test_malformed_pending_quantity_fails_closed(tmp_path):
     import json
     account = _account(tmp_path)
     order = _buy(account)
-    with sqlite3.connect(account.durable_store.db_path) as db:
+    with closing(sqlite3.connect(account.durable_store.db_path)) as db, db:
         row = json.loads(db.execute("SELECT order_json FROM orders WHERE order_id=?", (order.order_id,)).fetchone()[0])
         row["filled_qty"] = 2
         db.execute("UPDATE orders SET order_json=? WHERE order_id=?", (json.dumps(row), order.order_id))
@@ -362,7 +363,7 @@ def test_malformed_pending_quantity_fails_closed(tmp_path):
                                           ("require_pretrade_risk_check", 2), ("cash_balance", float("inf"))])
 def test_invalid_durable_strict_policy_cannot_resume(tmp_path, column, value):
     account = _account(tmp_path)
-    with sqlite3.connect(account.durable_store.db_path) as db:
+    with closing(sqlite3.connect(account.durable_store.db_path)) as db, db:
         db.execute(f"UPDATE account_state SET {column}=?", (value,))
     with pytest.raises(PermissionError, match="Invalid durable strict"):
         _account(tmp_path)
@@ -393,3 +394,40 @@ def test_partial_completion_at_full_position_count_needs_no_extra_slot(tmp_path)
         a.submit_order("NEW", "BUY", 1, entry_price=100, stop_price=99)
     assert a.execute_fill(first.order_id, 100, 1).state is OrderState.FILLED
     assert a.reconcile().is_reconciled
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_production_blocks_new_buy_submission_approval_and_fill_but_not_exit(tmp_path, monkeypatch, strict):
+    monkeypatch.setenv("TITAN_ENVIRONMENT", "test")
+    a = _account(tmp_path, strict=strict)
+    first = a.submit_order("ABC", "BUY", 2, entry_price=100, stop_price=95, client_order_id="first")
+    a.approve_order(first.order_id, "OWNER")
+    a.execute_fill(first.order_id, 100, 1, idempotency_key="first-fill")
+    second = a.submit_order("DEF", "BUY", 1, entry_price=100, stop_price=95)
+    cash, order_count = a.cash_balance, len(a.orders)
+    monkeypatch.setenv("TITAN_ENVIRONMENT", "production")
+    with pytest.raises(PermissionError, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        a.submit_order("NEW", "BUY", 1, entry_price=100, stop_price=95)
+    with pytest.raises(PermissionError, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        a.approve_order(second.order_id, "OWNER")
+    with pytest.raises(PermissionError, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        a.execute_fill(first.order_id, 100, 1, idempotency_key="new-fill")
+    assert a.cash_balance == cash and len(a.orders) == order_count
+    assert a.execute_fill(first.order_id, 100, 1, idempotency_key="first-fill").filled_qty == 1
+    a.cancel_order(second.order_id)
+    a.cancel_order(first.order_id)
+    a.emergency_square_off({"ABC": 100})
+    assert not a.positions and a.reconcile().is_reconciled
+
+
+def test_production_change_during_approval_callback_is_rechecked(tmp_path, monkeypatch):
+    monkeypatch.setenv("TITAN_ENVIRONMENT", "test")
+    a = _account(tmp_path)
+    o = _buy(a)
+    def authorizer(actor, oid):
+        monkeypatch.setenv("TITAN_ENVIRONMENT", "production")
+        return True
+    a.approval_authorizer = authorizer
+    with pytest.raises(PermissionError, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        a.approve_order(o.order_id, "OWNER")
+    assert o.state is OrderState.PENDING_APPROVAL and o.approval is None

@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 import sqlite3
+from contextlib import closing
 import pytest
 
 from nexus_titan.virtual.durable_store import (
@@ -160,8 +162,8 @@ def test_recovery_reads_one_revision_when_writer_commits_mid_read(tmp_path, monk
             committed.append(writer.adjust_capital(100, "TOP_UP"))
 
     @contextmanager
-    def traced_connection():
-        with connect() as connection:
+    def traced_connection(**kwargs):
+        with connect(**kwargs) as connection:
             connection.set_trace_callback(write_during_read)
             yield connection
 
@@ -253,7 +255,7 @@ def test_restart_replaces_interrupted_protective_intent_once(tmp_path):
 
 def test_schema_has_durable_revision_not_only_in_memory(tmp_path):
     a=seed(tmp_path,strict=True)
-    with sqlite3.connect(a.durable_store.db_path) as con:
+    with closing(sqlite3.connect(a.durable_store.db_path)) as con, con:
         row=con.execute("SELECT revision FROM account_state WHERE account_id='CAS'").fetchone()
     assert row[0]==a._snapshot_revision
 
@@ -262,3 +264,67 @@ def test_live_execution_remains_disabled(tmp_path):
     a=seed(tmp_path,strict=True)
     with pytest.raises(ValueError,match="Live trading"):
         a.set_trading_mode("LIVE_DISABLED")
+
+
+def test_active_store_rejects_same_revision_database_replacement(tmp_path):
+    from contextlib import closing
+    a = seed(tmp_path, strict=True)
+    path = a.durable_store.db_path
+    replacement = tmp_path / 'replacement.db'
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(replacement)) as target:
+        source.backup(target)
+    with closing(sqlite3.connect(replacement)) as conn:
+        conn.execute("UPDATE account_state SET cash_balance=999999 WHERE account_id='CAS'")
+        conn.commit()
+    replacement.replace(path)
+    with pytest.raises(StaleAccountSnapshotError, match='identity'):
+        a.durable_store.load_snapshot('CAS')
+    with pytest.raises(StaleAccountSnapshotError, match='identity'):
+        a.adjust_capital(100, 'TOP_UP')
+
+
+def test_active_store_rejects_hardlink(tmp_path):
+    import os
+    a = seed(tmp_path, strict=True)
+    os.link(a.durable_store.db_path, tmp_path / 'alias.db')
+    with pytest.raises(StaleAccountSnapshotError):
+        a.durable_store.revision('CAS')
+    with pytest.raises(StaleAccountSnapshotError):
+        a.adjust_capital(100, 'TOP_UP')
+
+
+def test_active_store_missing_db_is_not_recreated(tmp_path):
+    a = seed(tmp_path, strict=True)
+    path = a.durable_store.db_path
+    path.unlink()
+    with pytest.raises(StaleAccountSnapshotError):
+        a.durable_store.load_snapshot('CAS')
+    assert not path.exists()
+
+
+def test_relative_store_path_survives_working_directory_change(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    a = seed(Path("ledger"), strict=True)
+    other = tmp_path / 'other'
+    other.mkdir()
+    monkeypatch.chdir(other)
+    assert a.durable_store.revision('CAS') == 1
+    a.adjust_capital(100, 'TOP_UP')
+    assert not (other / 'ledger').exists()
+    assert account(tmp_path / 'ledger').cash_balance == 50100
+
+
+def test_store_rejects_symlink_alias_at_initialization(tmp_path):
+    a = seed(tmp_path, strict=True)
+    alias = tmp_path / 'alias.db'
+    alias.symlink_to(a.durable_store.db_path)
+    with pytest.raises(StaleAccountSnapshotError):
+        DurableAccountStore(alias)
+
+
+def test_durable_inspection_connection_cannot_write(tmp_path):
+    a = seed(tmp_path, strict=True)
+    with a.durable_store._connect(read_only=True) as conn:
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            conn.execute("UPDATE account_state SET cash_balance=0 WHERE account_id='CAS'")
+    assert a.durable_store.load_snapshot('CAS')['state']['cash_balance'] == 50000
