@@ -80,3 +80,67 @@ def test_cli_blocks_unpinned_bytes(tmp_path):
     out=subprocess.run([sys.executable,str(script),"--pairs","jul2013-futures","--local-files",str(p),str(p)],capture_output=True,text=True,timeout=15)
     assert out.returncode == 2 and json.loads(out.stdout)["status"] == "BLOCKED"
     assert p.read_bytes() == b"not pinned"
+
+
+def test_frozen_holdout_never_retrains_and_excludes_calibration_totals():
+    from datetime import date
+    cutoff = date(2013, 8, 1)
+    result = r.run_regime_campaign(
+        (month_data(7, n=6), month_data(8, n=6), month_data(9, n=6)),
+        holdout_from=cutoff)
+    assert result["calibration_days"] == 6
+    assert result["evaluated_days"] == 12
+    assert result["frozen_training_dates"] == [f"2013-07-{i:02}" for i in range(1, 7)]
+    assert result["selection_frozen"]
+    assert all(x["status"] == "CALIBRATION_ONLY" for x in result["sessions"][:6])
+    for day in result["sessions"][6:]:
+        assert day["training_dates"] == result["frozen_training_dates"]
+        assert [x["selected_rule"] for x in day["series"]] == result["frozen_rules"]
+    assert result["series"][0]["selected"]["opportunities"] == 12 * 11
+    assert not result["independent_holdout_verified"]
+    assert not result["strategy_promotion_authorized"]
+    assert not result["paper_order_authorized"]
+    assert not result["live_trading_authorized"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_frozen_holdout_mutation_cannot_change_selection():
+    from datetime import date
+    cutoff = date(2013, 8, 1)
+    a, b = month_data(7, n=6), month_data(8, n=6)
+    altered = [(f"201308{i+1:02}", tuple(2000+i*19-j for j in range(375)))
+               for i in range(6)]
+    other = [(f"201308{i+1:02}", tuple(3000+i*31+j for j in range(375)))
+             for i in range(6)]
+    x = r.run_regime_campaign((a, b), holdout_from=cutoff)
+    y = r.run_regime_campaign((a, (cutoff, pair(altered, other))), holdout_from=cutoff)
+    assert x["evaluated_days"] == y["evaluated_days"] == 6
+    assert x["frozen_rules"] == y["frozen_rules"]
+    for u, v in zip(x["sessions"][6:], y["sessions"][6:]):
+        assert [z["training"] for z in u["series"]] == [z["training"] for z in v["series"]]
+
+
+def test_frozen_holdout_insufficient_training_does_not_learn_from_evaluation():
+    from datetime import date
+    x = r.run_regime_campaign((month_data(7, n=4), month_data(8, n=6)),
+                              holdout_from=date(2013, 8, 1))
+    assert x["evaluated_days"] == 0
+    assert x["frozen_rules"] == []
+    assert x["status"] == "INSUFFICIENT_FROZEN_HOLDOUT"
+    assert all(s["status"] == "INSUFFICIENT_FROZEN_CALIBRATION" for s in x["sessions"][4:])
+
+
+@pytest.mark.parametrize("cutoff", ["2013-08-01", MONTH, None])
+def test_frozen_holdout_rejects_invalid_boundary(cutoff):
+    from datetime import date
+    if cutoff is None:
+        cutoff = date(2013, 9, 1)
+    with pytest.raises(RemoteHistoryBlocked):
+        r.run_regime_campaign((month_data(7), month_data(8)), holdout_from=cutoff)
+
+
+def test_frozen_holdout_rejects_month_gap():
+    from datetime import date
+    with pytest.raises(RemoteHistoryBlocked):
+        r.run_regime_campaign((month_data(7), month_data(9)),
+                              holdout_from=date(2013, 9, 1))
