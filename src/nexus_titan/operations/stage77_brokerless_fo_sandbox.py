@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from nexus_titan.operations.isolated_atomic_execution_book import (
     Stage55IsolatedSyntheticExecutionBook, Stage55SyntheticBookBlocked,
-    Stage55SyntheticReceipt,
+    Stage55SyntheticReceipt, Stage83LocalSyntheticLedgerSnapshot,
 )
 from nexus_titan.operations.stage76_fo_portfolio_risk_fence import (
     Stage76FOResearchPolicy, Stage76FOPortfolioRiskReview,
@@ -62,7 +62,8 @@ class Stage77BrokerlessFOSyntheticGateway:
 
     Opening requires an *empty* Stage55 book; on process restart the existing
     nonempty journal must be handled by a separately reviewed recovery flow.
-    Unknown pending orders are not silently adopted or filled.
+    Unknown pending orders are not silently adopted or filled. The explicit
+    cancel_recovered_synthetic_hold helper permits reviewed hold release only.
     """
 
     def __init__(
@@ -187,6 +188,9 @@ class Stage77BrokerlessFOSyntheticGateway:
         telemetry: Stage76UntrustedRiskTelemetry,
     ) -> Stage77GatewayResearchReceipt:
         """Reserve only a simulated BUY at the declared research debit; no fills."""
+        # Pin the ledger before the review. Never substitute a newer head
+        # after another cooperative request changes capital during review.
+        current = self._book_status()
         review = self._review(telemetry)
         packet = self._selected(research_packet_sha256)
         if (not isinstance(request_id, str) or _ID.fullmatch(request_id) is None
@@ -204,7 +208,31 @@ class Stage77BrokerlessFOSyntheticGateway:
                 or quantity * limit_price_cents + fee_buffer_cents
                    != packet.long_option_entry_debit_cents):
             raise Stage77SyntheticGatewayBlocked("Declared long-option quantity/fee debit mismatch")
-        current = self._book_status()
+        # A Stage75 packet is a finite research debit, not a reusable order
+        # allowance. Include already paid premium and fees as well as holds.
+        # Bind the calculation to the same head used by the book's atomic CAS.
+        # This protects this cooperative gateway, not raw legacy book callers.
+        try:
+            snapshot = self._book.snapshot_local_synthetic_portfolio()
+        except Stage55SyntheticBookBlocked as exc:
+            raise Stage77SyntheticGatewayBlocked("Research allocation snapshot unavailable") from exc
+        if (snapshot.local_integrity_verified is not True
+                or snapshot.account_id != self._book.account_id
+                or snapshot.journal_revision != current.revision
+                or snapshot.journal_tip != current.journal_tip):
+            raise Stage77SyntheticGatewayBlocked("Stale research allocation snapshot")
+        limits = {p.option_symbol: p.long_option_entry_debit_cents for p in self._packets}
+        if len(limits) != len(self._packets):
+            raise Stage77SyntheticGatewayBlocked("Ambiguous research allocation by symbol")
+        committed = dict.fromkeys(limits, 0)
+        for order in snapshot.orders:
+            if order.symbol not in committed:
+                raise Stage77SyntheticGatewayBlocked("Unknown order in research allocation")
+            committed[order.symbol] += (order.paid_notional_cents + order.entry_fees_cents
+                                        + order.open_hold_cents)
+        committed[symbol] += packet.long_option_entry_debit_cents
+        if any(amount > limits[key] for key, amount in committed.items()):
+            raise Stage77SyntheticGatewayBlocked("Committed research allocation exceeded")
         try:
             booked = self._book.reserve_synthetic_buy(
                 request_id=request_id, symbol=symbol, quantity=quantity,
@@ -229,6 +257,7 @@ class Stage77BrokerlessFOSyntheticGateway:
         telemetry: Stage76UntrustedRiskTelemetry,
     ) -> Stage77GatewayResearchReceipt:
         """No broker or quote: recheck local risk before hypothetical fill."""
+        current = self._book_status()
         review = self._review(telemetry)
         state = self._active.get(request_id)
         if state is None or state[-1] != review.account_id:
@@ -238,7 +267,6 @@ class Stage77BrokerlessFOSyntheticGateway:
                 or type(price_cents) is not int or not 1 <= price_cents <= state[3]
                 or type(fee_cents) is not int or not 0 <= fee_cents <= 10**10):
             raise Stage77SyntheticGatewayBlocked("Invalid synthetic fill declaration")
-        current = self._book_status()
         try:
             receipt = self._book.record_simulated_fill(
                 order_id=request_id, fill_id=fill_id, quantity=quantity,
@@ -287,3 +315,40 @@ class Stage77BrokerlessFOSyntheticGateway:
             available_cents_after=receipt.available_cents,
             journal_sha256=receipt.journal_tip,
         )
+
+
+def cancel_recovered_synthetic_hold(
+    *, book: Stage55IsolatedSyntheticExecutionBook,
+    reviewed_snapshot: Stage83LocalSyntheticLedgerSnapshot,
+    request_id: str, cancel_id: str, operator_confirmed: bool,
+) -> Stage55SyntheticReceipt:
+    """Explicit cancellation-only recovery of one legacy synthetic hold.
+
+    The operator must review the exact original-scope snapshot. No pending
+    intent is adopted by Stage77, no fill is authorized, and this is not
+    authenticated owner approval. A changed journal is rejected atomically.
+    """
+    if (type(book) is not Stage55IsolatedSyntheticExecutionBook
+            or book.selected_fo_boundary_sha256 is not None
+            or type(reviewed_snapshot) is not Stage83LocalSyntheticLedgerSnapshot
+            or operator_confirmed is not True
+            or type(request_id) is not str or _ID.fullmatch(request_id) is None
+            or type(cancel_id) is not str or _ID.fullmatch(cancel_id) is None):
+        raise Stage77SyntheticGatewayBlocked("Explicit reviewed legacy cancellation required")
+    try:
+        current = book.snapshot_local_synthetic_portfolio()
+        if current != reviewed_snapshot or current.local_integrity_verified is not True:
+            raise Stage77SyntheticGatewayBlocked("Reviewed recovery snapshot changed")
+        matches = [o for o in current.orders if o.order_id == request_id]
+        if (len(matches) != 1 or matches[0].state not in
+                ("PENDING_SYNTHETIC", "PARTIAL_SYNTHETIC")
+                or matches[0].unfilled_quantity <= 0 or matches[0].open_hold_cents <= 0):
+            raise Stage77SyntheticGatewayBlocked("No reviewed pending hold to cancel")
+        return book.cancel_unfilled(
+            order_id=request_id, cancel_id=cancel_id,
+            evidence_source="LOCAL_SYNTHETIC_TEST_ONLY",
+            expected_revision=current.journal_revision,
+            expected_journal_tip=current.journal_tip,
+        )
+    except Stage55SyntheticBookBlocked as exc:
+        raise Stage77SyntheticGatewayBlocked("Recovery cancellation rejected by ledger") from exc

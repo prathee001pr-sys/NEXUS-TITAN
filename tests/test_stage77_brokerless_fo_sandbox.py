@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 from dataclasses import replace
@@ -257,7 +258,7 @@ def test_cross_account_or_capital_mismatch_is_never_adopted(tmp_path):
 def test_corrupted_local_sqlite_head_blocks_all_mutations(tmp_path):
     gateway, book = build(tmp_path)
     reserve(gateway)
-    with sqlite3.connect(tmp_path/"stage77_synthetic.sqlite") as conn:
+    with closing(sqlite3.connect(tmp_path/"stage77_synthetic.sqlite")) as conn, conn:
         conn.execute("UPDATE execution_head SET cash_cents=cash_cents-1")
     with pytest.raises(Stage77SyntheticGatewayBlocked, match="journal"):
         gateway.cancel_synthetic_remaining(
@@ -287,3 +288,174 @@ def test_no_real_execution_claims_and_no_input_cli(tmp_path):
     assert info["mode"] == "STAGE77_NO_INPUT_SYNTHETIC_GATEWAY"
     assert info["broker_orders_transmitted"] == 0
     assert not info["globally_mandatory_risk_enforcement"]
+
+
+@pytest.mark.parametrize('prior', ['pending', 'partial_cancel', 'filled'])
+def test_repeated_packet_cannot_reallocate_committed_debit(tmp_path, prior):
+    gateway, book = build(tmp_path)
+    reserve(gateway)
+    if prior != 'pending':
+        gateway.record_synthetic_fill(
+            request_id='fo-order-1', fill_id='fill-one',
+            quantity=10 if prior == 'partial_cancel' else 25,
+            price_cents=3900, fee_cents=50, telemetry=telemetry(),
+        )
+        if prior == 'partial_cancel':
+            gateway.cancel_synthetic_remaining(request_id='fo-order-1', cancel_id='cancel-rest')
+    before = book.snapshot_local_synthetic_portfolio()
+    with pytest.raises(Stage77SyntheticGatewayBlocked, match='research allocation'):
+        reserve(gateway, request_id='second-order')
+    assert book.snapshot_local_synthetic_portfolio() == before
+
+
+def test_fully_cancelled_unspent_allocation_can_be_reused(tmp_path):
+    gateway, book = build(tmp_path)
+    reserve(gateway)
+    gateway.cancel_synthetic_remaining(request_id='fo-order-1', cancel_id='cancel-all')
+    receipt = reserve(gateway, request_id='second-order')
+    assert receipt.reserved_cents_after == DEBIT
+    assert book.snapshot_local_synthetic_portfolio().gross_entry_commitment_cents == DEBIT
+
+
+def test_research_allocation_snapshot_race_fails_closed(tmp_path, monkeypatch):
+    gateway, book = build(tmp_path)
+    snapshot = book.snapshot_local_synthetic_portfolio
+
+    def raced_snapshot():
+        book.reserve_synthetic_buy(request_id='direct-legacy', symbol='NIFTYOPT',
+                                    quantity=1, limit_price_cents=3992, fee_buffer_cents=0)
+        return snapshot()
+
+    monkeypatch.setattr(book, 'snapshot_local_synthetic_portfolio', raced_snapshot)
+    with pytest.raises(Stage77SyntheticGatewayBlocked, match='Stale research allocation snapshot'):
+        reserve(gateway)
+    assert book.inspect().revision == 1
+    assert snapshot().orders[0].order_id == 'direct-legacy'
+
+
+@pytest.mark.parametrize('same_symbol', [False, True])
+def test_multiple_research_allocations_require_distinct_symbols(tmp_path, same_symbol):
+    _, book = build(tmp_path)
+    second = replace(packet(), selected_strike=24100.0,
+                     option_symbol='NIFTYOPT' if same_symbol else 'NIFTYOPT2',
+                     research_packet_sha256='b'*64)
+    gateway = Stage77BrokerlessFOSyntheticGateway(
+        book=book, research_packets=(packet(), second), policy=Stage76FOResearchPolicy())
+    if same_symbol:
+        with pytest.raises(Stage77SyntheticGatewayBlocked, match='Ambiguous research allocation'):
+            reserve(gateway)
+        assert book.inspect().revision == 0
+    else:
+        reserve(gateway)
+        reserve(gateway, research_packet_sha256=second.research_packet_sha256,
+                symbol=second.option_symbol, request_id='second-order')
+        assert book.snapshot_local_synthetic_portfolio().gross_entry_commitment_cents == 2*DEBIT
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_reviewed_restart_cancellation_releases_only_unused_hold(tmp_path, partial):
+    from nexus_titan.operations.stage77_brokerless_fo_sandbox import cancel_recovered_synthetic_hold
+    gateway, book = build(tmp_path)
+    reserve(gateway)
+    if partial:
+        gateway.record_synthetic_fill(request_id='fo-order-1', fill_id='part', quantity=10,
+                                      price_cents=3900, fee_cents=50, telemetry=telemetry())
+    reopened = Stage55IsolatedSyntheticExecutionBook(
+        db_path=tmp_path/'stage77_synthetic.sqlite', account_id='sandbox-fo',
+        starting_cents=CAP, policy=book.policy)
+    reopened.set_local_synthetic_kill_switch(active=True, operation_id='stop')
+    before = reopened.snapshot_local_synthetic_portfolio()
+    result = cancel_recovered_synthetic_hold(book=reopened, reviewed_snapshot=before,
+        request_id='fo-order-1', cancel_id='recover-cancel', operator_confirmed=True)
+    after = reopened.snapshot_local_synthetic_portfolio()
+    assert result.order_state == 'CANCELLED_SYNTHETIC'
+    assert after.reserved_cents == 0 and after.cash_cents == before.cash_cents
+    assert after.paid_notional_cents == before.paid_notional_cents
+    assert after.paid_fees_cents == before.paid_fees_cents
+    assert after.orders[0].filled_quantity == before.orders[0].filled_quantity
+    assert after.kill_switch_active and not result.trading_authority
+    assert after.journal_revision == before.journal_revision + 1
+    with pytest.raises(Stage77SyntheticGatewayBlocked, match='manual recovery'):
+        build(tmp_path, book=reopened)
+
+
+@pytest.mark.parametrize('defect', ['unconfirmed', 'stale', 'wrong-id', 'other-book', 'race'])
+def test_recovery_cancellation_refuses_wrong_or_changed_review(tmp_path, monkeypatch, defect):
+    from nexus_titan.operations.stage77_brokerless_fo_sandbox import cancel_recovered_synthetic_hold
+    gateway, book = build(tmp_path)
+    reserve(gateway)
+    before = book.snapshot_local_synthetic_portfolio()
+    kwargs = dict(book=book, reviewed_snapshot=before, request_id='fo-order-1',
+                  cancel_id='recover-cancel', operator_confirmed=True)
+    if defect == 'unconfirmed':
+        kwargs['operator_confirmed'] = False
+    elif defect == 'stale':
+        gateway.record_synthetic_fill(request_id='fo-order-1', fill_id='part', quantity=5,
+                                      price_cents=3900, fee_cents=10, telemetry=telemetry())
+    elif defect == 'wrong-id':
+        kwargs['request_id'] = 'unknown'
+    elif defect == 'other-book':
+        other_gateway, kwargs['book'] = build(tmp_path/'other')
+        reserve(other_gateway)  # identical economics, different ledger scope
+    elif defect == 'race':
+        original = book.cancel_unfilled
+        def raced(**args):
+            book.record_simulated_fill(order_id='fo-order-1', fill_id='race-fill', quantity=5,
+                                       price_cents=3900, fee_cents=10,
+                                       evidence_source='LOCAL_SYNTHETIC_TEST_ONLY')
+            return original(**args)
+        monkeypatch.setattr(book, 'cancel_unfilled', raced)
+    with pytest.raises(Stage77SyntheticGatewayBlocked):
+        cancel_recovered_synthetic_hold(**kwargs)
+    after = book.snapshot_local_synthetic_portfolio()
+    assert after.orders[0].state in ('PENDING_SYNTHETIC', 'PARTIAL_SYNTHETIC')
+    assert after.journal_revision == before.journal_revision + int(defect in ('race', 'stale'))
+
+
+def test_recovery_cancel_rejects_damaged_journal(tmp_path):
+    from nexus_titan.operations.stage77_brokerless_fo_sandbox import cancel_recovered_synthetic_hold
+    gateway, book = build(tmp_path)
+    reserve(gateway)
+    before = book.snapshot_local_synthetic_portfolio()
+    with closing(sqlite3.connect(tmp_path/'stage77_synthetic.sqlite')) as conn, conn:
+        conn.execute("UPDATE execution_head SET cash_cents=cash_cents-1")
+    with pytest.raises(Stage77SyntheticGatewayBlocked, match='rejected by ledger'):
+        cancel_recovered_synthetic_hold(book=book, reviewed_snapshot=before,
+            request_id='fo-order-1', cancel_id='recover-cancel', operator_confirmed=True)
+    assert not book.inspect().local_integrity_verified
+
+
+@pytest.mark.parametrize('operation', ['reserve', 'fill'])
+def test_gateway_risk_review_cannot_rebind_to_newer_ledger_head(tmp_path, monkeypatch, operation):
+    _, book = build(tmp_path)
+    second = replace(packet(), selected_strike=24100.0, option_symbol='NIFTYOPT2',
+                     research_packet_sha256='b'*64)
+    gateway = Stage77BrokerlessFOSyntheticGateway(
+        book=book, research_packets=(packet(), second), policy=Stage76FOResearchPolicy())
+    if operation == 'fill':
+        reserve(gateway)
+    original = gateway._review
+    def interleaved_review(pulse):
+        review = original(pulse)
+        monkeypatch.setattr(gateway, '_review', original)
+        reserve(gateway, research_packet_sha256=second.research_packet_sha256,
+                symbol=second.option_symbol, request_id='other-order')
+        return review
+    monkeypatch.setattr(gateway, '_review', interleaved_review)
+    with pytest.raises(Stage77SyntheticGatewayBlocked):
+        if operation == 'reserve':
+            reserve(gateway)
+        else:
+            gateway.record_synthetic_fill(request_id='fo-order-1', fill_id='fill1',
+                quantity=10, price_cents=3900, fee_cents=50, telemetry=telemetry())
+    assert book.inspect().revision == (1 if operation == 'reserve' else 2)
+    orders = book.snapshot_local_synthetic_portfolio().orders
+    assert all(o.filled_quantity == 0 for o in orders)
+    assert book.inspect().local_integrity_verified
+    if operation == 'reserve':
+        receipt = reserve(gateway)
+    else:
+        receipt = gateway.record_synthetic_fill(request_id='fo-order-1', fill_id='fill1',
+            quantity=10, price_cents=3900, fee_cents=50, telemetry=telemetry())
+    assert receipt.paper_order_authorized is False
+    assert receipt.event_revision == (2 if operation == 'reserve' else 3)
