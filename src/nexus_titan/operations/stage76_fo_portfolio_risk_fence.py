@@ -250,7 +250,10 @@ def inspect_stage76_fo_portfolio_risk(
                 or type(packet.research_budget_screen_passed) is not bool):
             raise Stage76RiskBlocked("Stage75 local flags not boolean")
         local_stage75_pass &= (packet.local_chain_structurally_consistent
-                               and packet.research_budget_screen_passed)
+                               and packet.research_budget_screen_passed
+                               and all(flags[name] == "LOCAL_RESEARCH_PASS" for name in (
+                                   "point_in_time_research_chain", "out_of_sample_model_review",
+                                   "long_option_scenario_accounting")))
         digests.append(digest)
         rows.append((packet.underlying, debit, loss))
     assert cap is not None  # nonempty source was checked; no network or I/O

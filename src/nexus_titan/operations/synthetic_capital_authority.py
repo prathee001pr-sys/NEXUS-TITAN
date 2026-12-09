@@ -132,8 +132,11 @@ def _safe_db_path(db_path: Path, forbidden: tuple[Path, ...]) -> Path:
                 raise TypeError("Excluded ledger paths must be Path objects")
             if real == item.resolve():
                 raise Stage53BudgetBlocked("Budget DB cannot alias another ledger")
-        if db_path.exists() and not db_path.is_file():
-            raise Stage53BudgetBlocked("Budget DB is not a regular file")
+        if db_path.exists():
+            if not db_path.is_file():
+                raise Stage53BudgetBlocked("Budget DB is not a regular file")
+            if db_path.stat().st_nlink != 1:
+                raise Stage53BudgetBlocked("Hardlink alias of budget DB is unsupported")
         return real
     except Stage53BudgetBlocked:
         raise
@@ -161,8 +164,12 @@ class Stage53SyntheticCapitalAuthority:
         if not isinstance(excluded_ledger_paths, tuple):
             raise TypeError("Excluded ledger paths must be explicit tuple")
         self.policy = policy
-        self._path = db_path
         real = _safe_db_path(db_path, excluded_ledger_paths)
+        self._path = real
+        self._excluded_paths = tuple(path.absolute() for path in excluded_ledger_paths)
+        self._file_identity: tuple[int, int] | None = None
+        if real.exists():
+            self._file_identity = self._identity()
         self._scope_hash = _scope_sha(
             account=self.account_id, capital=self.initial_cents,
             policy=policy, path=real,
@@ -212,18 +219,49 @@ class Stage53SyntheticCapitalAuthority:
                 elif tuple(row) != (self.account_id, self.initial_cents, self._scope_hash):
                     raise Stage53BudgetBlocked("Budget account, capital, policy or DB identity changed")
                 self._checked(conn)
+                self._verify_file_identity()
                 conn.commit()
         except Stage53BudgetBlocked:
             raise
         except (sqlite3.Error, OSError, OverflowError) as exc:
             raise Stage53BudgetBlocked("Synthetic budget DB initialization failed") from exc
 
+    def _identity(self) -> tuple[int, int]:
+        path = _safe_db_path(self._path, self._excluded_paths)
+        if path != self._path or not path.is_file():
+            raise Stage53BudgetBlocked("Budget database missing or path changed")
+        stat = path.stat()
+        if stat.st_nlink != 1:
+            raise Stage53BudgetBlocked("Hardlink alias of budget DB is unsupported")
+        return stat.st_dev, stat.st_ino
+
+    def _verify_file_identity(self) -> None:
+        if self._identity() != self._file_identity:
+            raise Stage53BudgetBlocked("Budget database identity changed; manual recovery required")
+
     @contextmanager
-    def _conn(self):
-        connection = sqlite3.connect(self._path, timeout=5.0, isolation_level=None)
+    def _conn(self, *, read_only: bool = False):
+        # In-process replacement detection, not external rollback protection.
+        # Once initialized, never let SQLite silently create a new budget DB.
+        if self._file_identity is not None:
+            self._verify_file_identity()
+            mode = "ro" if read_only else "rw"
+            connection = sqlite3.connect(self._path.as_uri() + "?mode=" + mode,
+                                         uri=True, timeout=5.0, isolation_level=None)
+        else:
+            if read_only:
+                raise Stage53BudgetBlocked("Budget database identity not initialized")
+            _safe_db_path(self._path, self._excluded_paths)
+            connection = sqlite3.connect(self._path, timeout=5.0, isolation_level=None)
         try:
+            if self._file_identity is None:
+                self._file_identity = self._identity()
+            self._verify_file_identity()
             connection.execute("PRAGMA busy_timeout=5000")
-            connection.execute("PRAGMA journal_mode=WAL")
+            if read_only:
+                connection.execute("PRAGMA query_only=ON")
+            else:
+                connection.execute("PRAGMA journal_mode=WAL")
             yield connection
         finally:
             connection.close()
@@ -258,6 +296,7 @@ class Stage53SyntheticCapitalAuthority:
             if (seq != i or hold != (seq, rid, amount) or
                     _ID_RE.fullmatch(rid) is None or
                     type(amount) is not int or amount <= 0 or
+                    amount * 10000 > self.initial_cents * self.policy.max_single_hold_bps or
                     recorded_total != total + amount or
                     prev != previous or
                     _event_hash(i, rid, amount, recorded_total, prev) != event_sha):
@@ -275,10 +314,13 @@ class Stage53SyntheticCapitalAuthority:
         held = free = revision = count = None
         tip = None
         try:
-            with self._conn() as conn:
+            with self._conn(read_only=True) as conn:
+                conn.execute("BEGIN")
                 held, revision, tip, free = self._checked(conn)
+                self._verify_file_identity()
                 count = revision
         except (sqlite3.Error, OSError, Stage53BudgetBlocked, ValueError, TypeError):
+            held = free = revision = count = tip = None
             blockers.append("Budget SQLite scope, integrity or history cannot be verified")
         return Stage53BudgetStatus(
             account_id=self.account_id, initial_cents=self.initial_cents,
@@ -337,6 +379,7 @@ class Stage53SyntheticCapitalAuthority:
                 final_held, final_seq, final_tip, remaining = self._checked(conn)
                 if (final_held, final_seq, final_tip) != (total, seq, new_tip):
                     raise Stage53BudgetBlocked("Budget audit after write did not match")
+                self._verify_file_identity()
                 conn.commit()
         except Stage53BudgetBlocked:
             raise
