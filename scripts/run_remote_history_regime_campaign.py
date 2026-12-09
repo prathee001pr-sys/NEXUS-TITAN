@@ -12,6 +12,8 @@ from nexus_titan.research.remote_history_regime_campaign import run_regime_campa
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pairs", nargs="+", required=True, choices=[k for k in PAIRS if k.endswith("-futures")])
+    p.add_argument("--holdout-from", choices=[k for k in PAIRS if k.endswith("-futures")],
+                   help="Freeze strategy selection before this declared evaluation month")
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--allow-network", action="store_true")
     mode.add_argument("--local-files", nargs="+", type=Path)
@@ -21,6 +23,8 @@ def main(argv=None):
     if (not 1 <= len(dates) <= 5 or dates != sorted(set(dates)) or
             (a.local_files is not None and len(a.local_files) != 2*len(dates))):
         p.error("Use one to five distinct chronological pairs and exactly two files per local pair")
+    if a.holdout_from is not None and a.holdout_from not in a.pairs[1:]:
+        p.error("--holdout-from must name a later declared pair")
     months = []
     try:
         for i, (month, left, right) in enumerate(declared):
@@ -34,7 +38,7 @@ def main(argv=None):
                         raw = stream.read(spec.byte_count+1)
                 partitions.append((spec, raw))
             months.append((month, tuple(partitions)))
-        report = run_regime_campaign(tuple(months))
+        report = run_regime_campaign(tuple(months), holdout_from=PAIRS[a.holdout_from][0] if a.holdout_from else None)
     except (RemoteHistoryBlocked, OSError):
         print(json.dumps(dict(status="BLOCKED", paper_order_authorized=False,
                               live_trading_authorized=False, broker_orders_transmitted=0)))
