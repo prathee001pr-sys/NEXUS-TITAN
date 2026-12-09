@@ -143,3 +143,40 @@ def test_cannot_remove_in_memory_policy_without_journal_integrity_failure(tmp_pa
     b._atomic_review_policy=None
     with pytest.raises(CryptoPaperBlocked):
         b.snapshot()
+
+
+@pytest.mark.parametrize('defect', ['order', 'exposure', 'loss', 'fee'])
+def test_replay_rejects_history_inconsistent_with_pinned_independent_caps(tmp_path, defect):
+    """A self-consistent synthetic journal is not sufficient evidence of policy compliance."""
+    import sqlite3
+    from contextlib import closing
+    from nexus_titan.operations.stage97_crypto_paper import _hash, _json, _notional
+
+    policy = replace(POLICY, **{
+        'order': {}, 'exposure': {'max_total_exposure_cents': 70_000},
+        'loss': {'max_lifetime_realized_loss_cents': 1_000},
+        'fee': {'max_fee_bps': 5},
+    }[defect])
+    path = tmp_path / 'inconsistent-archive.sqlite'
+    b = book(path, policy=policy)
+    if defect in ('exposure', 'loss'):
+        trade(b, 'BUY', 8_000, 'initial')
+    if defect == 'loss':
+        trade(b, 'SELL', 8_000, 'loss-exit', price=4_750_000, epoch=101)
+    before = b.snapshot()
+    intent = CryptoPaperIntent('archive-fixture', 'BUY',
+                              {'order': 10_000, 'exposure': 8_000, 'loss': 1_000, 'fee': 8_000}[defect],
+                              5_000_000, 102)
+    notional = _notional(intent)
+    event = {'kind': 'TRADE', 'operation_id': intent.operation_id,
+             'intent': asdict(intent), 'notional_cents': notional,
+             'fee_cents': (notional * LIMITS.fee_bps + 9999) // 10000}
+    seq = before.journal_revision + 1
+    tip = _hash(['CRYPTO_PAPER_EVENT_V1', seq, intent.operation_id, event, before.journal_tip])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('INSERT INTO crypto_events VALUES (?,?,?,?,?)',
+                   (seq, intent.operation_id, _json(event), before.journal_tip, tip))
+    with pytest.raises(CryptoPaperBlocked, match='Malformed or tampered crypto journal'):
+        b.snapshot()
+    with pytest.raises(CryptoPaperBlocked, match='Malformed or tampered crypto journal'):
+        book(path, policy=policy)

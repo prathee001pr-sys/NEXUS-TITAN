@@ -169,3 +169,82 @@ def test_new_trade_after_restarted_process_requires_fresh_head_permit(tmp_path):
         restarted.apply(stale,wrong,now_epoch=102,human_approved=True)
     state2,_=trade(restarted,'BUY',10000,'new',epoch=101)
     assert state2.journal_revision==2
+
+
+@pytest.mark.parametrize('environment', ['production', 'invalid'])
+def test_deployment_denies_fresh_buy_but_preserves_signed_retry_and_exit(tmp_path, monkeypatch, environment):
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'test')
+    b = book(tmp_path)
+    old = b.snapshot()
+    i = CryptoPaperIntent('committed', 'BUY', 10000, 5000000, 100)
+    p = seal_crypto_paper_permit(KEY, account_id=b.account_id, revision=old.journal_revision,
+                                 tip=old.journal_tip, intent=i, expires_epoch=110)
+    committed, _ = b.apply(i, p, now_epoch=101, human_approved=True)
+    monkeypatch.setenv('TITAN_ENVIRONMENT', environment)
+    with pytest.raises(CryptoPaperBlocked, match='GLOBAL_PAPER_CUTOVER_NOT_VERIFIED'):
+        trade(b, 'BUY', 1000, 'new', epoch=102)
+    assert b.snapshot() == committed
+    with pytest.raises(CryptoPaperBlocked):
+        b.apply(i, replace(p, signature_hex='0'*64), now_epoch=150, human_approved=True)
+    assert b.apply(i, p, now_epoch=150, human_approved=True) == (committed, True)
+    b.stop('stop')
+    closed, _ = trade(b, 'SELL', 10000, 'close', epoch=151)
+    assert closed.position_microcoin == 0 and closed.kill_active
+    assert book(tmp_path).snapshot() == closed
+
+
+def test_deployment_denies_autonomous_entry_even_under_risky_policy(tmp_path, monkeypatch):
+    b = book(tmp_path, mode='RISKY', autonomy_enabled=True)
+    before = b.snapshot()
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'production')
+    with pytest.raises(CryptoPaperBlocked, match='GLOBAL_PAPER_CUTOVER_NOT_VERIFIED'):
+        trade(b, 'BUY', 10000, 'auto', approval=False, autonomous=True)
+    assert b.snapshot() == before
+
+
+def test_active_crypto_book_rejects_older_database_replacement(tmp_path):
+    from contextlib import closing
+    b = book(tmp_path)
+    old = tmp_path / 'old.sqlite'
+    with closing(sqlite3.connect(b.path)) as source, closing(sqlite3.connect(old)) as target:
+        source.backup(target)
+    trade(b, 'BUY', 10000, 'spent')
+    assert b.snapshot().cash_cents < config().initial_cash_cents
+    os.replace(old, b.path)
+    with pytest.raises(CryptoPaperBlocked, match='identity'):
+        b.snapshot()
+    with pytest.raises(CryptoPaperBlocked, match='identity'):
+        b.stop('stop')
+
+
+def test_active_crypto_book_rejects_hardlink_alias(tmp_path):
+    b = book(tmp_path)
+    alias = tmp_path / 'alias.sqlite'
+    os.link(b.path, alias)
+    with pytest.raises(CryptoPaperBlocked, match='Hardlink'):
+        b.snapshot()
+    with pytest.raises(CryptoPaperBlocked, match='Hardlink'):
+        CryptoPaperBook(path=alias, account_id=b.account_id, limits=b.limits, verification_key=KEY)
+    alias.unlink()
+    assert b.snapshot().journal_revision == 0
+
+
+def test_deleted_active_crypto_book_never_recreates_ledger(tmp_path):
+    b = book(tmp_path)
+    b.path.unlink()
+    with pytest.raises(CryptoPaperBlocked):
+        b.snapshot()
+    assert not b.path.exists()
+
+
+def test_crypto_snapshot_uses_readonly_connection(tmp_path, monkeypatch):
+    b = book(tmp_path)
+    original = b._replay
+    def checked(db):
+        assert db.in_transaction
+        assert db.execute('PRAGMA query_only').fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            db.execute('DELETE FROM crypto_events')
+        return original(db)
+    monkeypatch.setattr(b, '_replay', checked)
+    assert b.snapshot().journal_revision == 0

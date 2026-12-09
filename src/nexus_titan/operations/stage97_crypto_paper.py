@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import sqlite3
 
+from nexus_titan.core.config import deployment_paper_entries_blocked, GLOBAL_PAPER_CUTOVER_NOT_VERIFIED
+
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}\Z', re.ASCII)
 _SCOPE = re.compile(r'[a-f0-9]{64}\Z', re.ASCII)
 _BASE_QUANTA = 1_000_000  # 1 unit = one micro-coin; prices are quote cents / coin.
@@ -161,12 +163,14 @@ class CryptoPaperBook:
                     or atomic_review_policy.max_quote_age_seconds > limits.max_quote_age_seconds):
                 raise CryptoPaperBlocked('Atomic review policy cannot relax local book limits')
         self._atomic_review_policy = atomic_review_policy
-        self.path=Path(path).resolve()
+        self.path=Path(path).absolute()
+        self._file_identity=None
         self.account_id=account_id
         self.limits=limits
         self._key=verification_key
         if not self.path.parent.exists():raise CryptoPaperBlocked('Ledger parent directory must already exist')
-        with self._connect() as db:
+        with self._connect(create=True) as db:
+            db.execute("BEGIN IMMEDIATE")
             existing={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
             if existing and existing!={'crypto_meta','crypto_events'}:
                 raise CryptoPaperBlocked('Non-crypto or unexpected schema in proposed ledger')
@@ -179,14 +183,55 @@ class CryptoPaperBook:
             elif row!=[(account_id,setting)]:
                 raise CryptoPaperBlocked('Account scope, risk policy or ledger mismatch')
             self._replay(db)
+            self._verify_file_identity()
+            db.execute("COMMIT")
+
+    def _identity(self):
+        try:
+            if (any(p.is_symlink() for p in (self.path, *self.path.parents))
+                    or not self.path.is_file()):
+                raise CryptoPaperBlocked('Crypto DB identity unavailable: changed or missing path')
+            stat = self.path.stat()
+            if stat.st_nlink != 1:
+                raise CryptoPaperBlocked('Hardlink alias of crypto DB is unsupported')
+            return stat.st_dev, stat.st_ino
+        except OSError as exc:
+            raise CryptoPaperBlocked('Crypto DB identity unavailable') from exc
+
+    def _verify_file_identity(self):
+        if self._identity() != self._file_identity:
+            raise CryptoPaperBlocked('Crypto DB identity changed; manual recovery required')
 
     @contextmanager
-    def _connect(self):
-        conn=sqlite3.connect(str(self.path),timeout=15,isolation_level=None)
+    def _connect(self, *, create=False, read_only=False):
+        if self._file_identity is not None:
+            self._verify_file_identity()
+            mode = 'ro' if read_only else 'rw'
+        elif create and not read_only:
+            if (any(p.is_symlink() for p in (self.path, *self.path.parents))
+                    or not self.path.parent.is_dir()):
+                raise CryptoPaperBlocked('Crypto DB path changed or missing')
+            if self.path.exists():
+                self._file_identity = self._identity()
+                mode = 'rw'
+            else:
+                mode = 'rwc'
+        else:
+            raise CryptoPaperBlocked('Crypto DB identity not initialized')
+        conn=sqlite3.connect(self.path.as_uri()+'?mode='+mode, uri=True,
+                             timeout=15,isolation_level=None)
         try:
+            if self._file_identity is None:
+                self._file_identity = self._identity()
+            self._verify_file_identity()
             conn.execute('PRAGMA busy_timeout=15000')
-            conn.execute('PRAGMA journal_mode=WAL')
+            if read_only:
+                conn.execute('PRAGMA query_only=ON')
+                conn.execute('BEGIN')
+            else:
+                conn.execute('PRAGMA journal_mode=WAL')
             yield conn
+            self._verify_file_identity()
         finally:
             conn.close()
 
@@ -216,7 +261,7 @@ class CryptoPaperBook:
                         or _hash(['CRYPTO_PAPER_EVENT_V1',seq,oid,p,prior])!=tip
                         or payload!=_json(p)):
                     raise CryptoPaperBlocked('Journal sequence, integrity or idempotency tampered')
-                s=self._transition(s,p,validate_limits=False)
+                s=self._transition(s,p)
                 s=CryptoPaperState(**{**asdict(s),'journal_revision':seq,'journal_tip':tip})
                 seen.add(oid)
             except (KeyError,TypeError,ValueError,OverflowError,AttributeError) as e:
@@ -226,7 +271,7 @@ class CryptoPaperBook:
             raise CryptoPaperBlocked('Crypto journal conservation or negative balance failed')
         return s
 
-    def _transition(self,s,p,*,validate_limits=True):
+    def _transition(self,s,p):
         if p['kind']=='KILL':
             if s.kill_active: raise CryptoPaperBlocked('Kill already active')
             return CryptoPaperState(**{**asdict(s),'kill_active':True})
@@ -242,6 +287,16 @@ class CryptoPaperBook:
         if intent.observed_epoch<s.last_observed_epoch:
             raise CryptoPaperBlocked('Out-of-sequence quote timestamp')
         if intent.side=='BUY':
+            # The pinned economic limits must hold for every historical entry
+            # as well as for fresh mutations. Replay cannot attest quote age,
+            # signatures or approval: those are checked at the write boundary.
+            policy = self._atomic_review_policy
+            if policy is not None and (
+                    notional > policy.max_order_cents or
+                    s.remaining_cost_basis_cents + notional + fee > policy.max_total_exposure_cents or
+                    s.realized_net_pnl_cents <= -policy.max_lifetime_realized_loss_cents or
+                    self.limits.fee_bps > policy.max_fee_bps):
+                raise CryptoPaperBlocked('Atomic independent capital or risk veto')
             if s.kill_active or s.realized_net_pnl_cents<=-self.limits.max_session_loss_cents:
                 raise CryptoPaperBlocked('Kill/loss veto prevents new entry')
             if (notional>self.limits.max_order_cents or
@@ -269,7 +324,7 @@ class CryptoPaperBook:
                                    'last_observed_epoch':intent.observed_epoch})
 
     def snapshot(self):
-        with self._connect() as db:
+        with self._connect(read_only=True) as db:
             return self._replay(db)
 
     def _assert_atomic_trade_authority(self, operation_id, payload, permit, *,
@@ -332,19 +387,14 @@ class CryptoPaperBook:
         if (not isinstance(permit.signature_hex, str) or
                 not hmac.compare_digest(permit.signature_hex,expected)):
             raise CryptoPaperBlocked('Invalid atomic signed TEST permit signature')
-        # This extra cap is checked INSIDE BEGIN IMMEDIATE on every new TRADE,
-        # including calls into the underscore-prefixed _apply entrypoint.
-        # SELL can remain a signed protective exit after KILL.
+        if prior is None and intent.side == "BUY" and deployment_paper_entries_blocked():
+            raise CryptoPaperBlocked(GLOBAL_PAPER_CUTOVER_NOT_VERIFIED)
+        # Freshness is only attestable at commit time; economic caps are
+        # enforced by the shared transition on both commit and replay.
         p=self._atomic_review_policy
         if p is not None and prior is None:
             if now_epoch-intent.observed_epoch > p.max_quote_age_seconds:
                 raise CryptoPaperBlocked('Atomic independent quote-age veto')
-            if intent.side == 'BUY':
-                if (amount > p.max_order_cents or
-                        before.remaining_cost_basis_cents+amount+fee > p.max_total_exposure_cents or
-                        before.realized_net_pnl_cents <= -p.max_lifetime_realized_loss_cents or
-                        self.limits.fee_bps > p.max_fee_bps):
-                    raise CryptoPaperBlocked('Atomic independent capital or risk veto')
 
     def _apply(self,operation_id,payload,*,permit=None,now_epoch=None,
                human_approved=False,autonomous=False):
@@ -370,6 +420,7 @@ class CryptoPaperBook:
                 if prior:
                     if prior[1]!=_json(payload):
                         raise CryptoPaperBlocked('Conflicting reused operation id')
+                    self._verify_file_identity()
                     db.execute('COMMIT')
                     return before,True
                 after=self._transition(before,payload)
@@ -380,6 +431,7 @@ class CryptoPaperBook:
                 verified=self._replay(db)
                 if verified.journal_revision!=seq or verified.journal_tip!=tip:
                     raise CryptoPaperBlocked('Journal replay failed after append')
+                self._verify_file_identity()
                 db.execute('COMMIT')
                 return verified,False
             except Exception:
@@ -399,9 +451,8 @@ class CryptoPaperBook:
                 (intent.side=='BUY' and not autonomous and human_approved is not True)):
             raise CryptoPaperBlocked('Paper access requires explicit approved local policy')
         # Independently signed SELL remains allowed as a protective exit after kill.
-        with self._connect() as db:
+        with self._connect(read_only=True) as db:
             state=self._replay(db)
-        with self._connect() as db:
             prior=db.execute('SELECT seq,payload,prior_tip FROM crypto_events WHERE operation_id=?',
                              (intent.operation_id,)).fetchone()
         if prior is not None:
