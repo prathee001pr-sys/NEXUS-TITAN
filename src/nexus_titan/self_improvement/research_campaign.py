@@ -72,7 +72,8 @@ def _evaluator_fingerprint():
     root = Path(__file__).resolve().parent.parent
     paths = ("self_improvement/research_campaign.py", "self_improvement/experimentation.py",
              "research/v6_strategies.py", "research/v6_validation.py",
-             "research/backtest.py", "research/indicators.py", "cost/charges.py")
+             "research/backtest.py", "research/indicators.py", "cost/charges.py",
+             "risk/portfolio_risk.py", "risk/authoritative_risk.py")
     return _digest({p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in paths})
 
 

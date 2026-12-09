@@ -133,8 +133,26 @@ def evaluate_frozen_holdout(store, holdout_candles, *, plan_id, plan_sha256):
     identity = _digest([SCHEMA, "result", plan_id])
     existing = _read(store, identity, RESULT)
     if existing is not None:
-        if existing.get("plan_sha256") != plan_sha256:
-            raise ValueError("Holdout result plan mismatch")
+        if (existing.get("plan_sha256") != plan_sha256
+                or existing.get("trial_id") != plan["trial_id"]
+                or existing.get("holdout_data_sha256") != plan["holdout_data_sha256"]
+                or any(existing.get(flag) is not False for flag in (
+                    "candidate_reselected", "independent_test_verified",
+                    "strategy_promotion_authorized", "paper_order_authorized",
+                    "live_trading_authorized"))
+                or type(existing.get("broker_orders_transmitted")) is not int
+                or existing["broker_orders_transmitted"] != 0):
+            raise ValueError("Holdout result plan or authority mismatch")
+        family, instrument = scope["family"], scope["instrument_type"]
+        baseline = _evidence(existing.get("baseline"), family, instrument)
+        candidate = _evidence(existing.get("candidate"), family, instrument)
+        expected_review = evo._review(baseline, candidate, scope["min_oos_trades"])
+        expected_disposition = ("FURTHER_INDEPENDENT_REVIEW_ONLY"
+                                if expected_review["disposition"] == "FURTHER_RESEARCH_ONLY"
+                                else "REJECTED_OR_INSUFFICIENT")
+        if (existing.get("review") != expected_review
+                or existing.get("disposition") != expected_disposition):
+            raise ValueError("Holdout result review mismatch")
         return {**existing, "result_id": identity, "result_sha256": _digest(existing), "added": False}
     family, instrument = scope["family"], scope["instrument_type"]
     defaults, params = scope["default_parameters"], plan["spec"]["parameters"]

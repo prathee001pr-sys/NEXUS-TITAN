@@ -157,3 +157,15 @@ def test_offline_campaign_cli_checkpoints_and_resumes_real_evaluator(tmp_path):
     rejected = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert rejected.returncode == 2
     assert "Duplicate key" in rejected.stderr
+
+
+@pytest.mark.parametrize("relative", ["risk/portfolio_risk.py", "risk/authoritative_risk.py"])
+def test_risk_dependency_change_invalidates_evaluator_pin(monkeypatch, relative):
+    root = Path(campaign.__file__).resolve().parent.parent
+    original_read = Path.read_bytes
+    before = campaign._evaluator_fingerprint()
+    def changed_read(path):
+        value = original_read(path)
+        return value + b"\n# hypothetical changed risk implementation" if path == root / relative else value
+    monkeypatch.setattr(Path, "read_bytes", changed_read)
+    assert campaign._evaluator_fingerprint() != before
