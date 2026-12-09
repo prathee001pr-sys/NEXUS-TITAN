@@ -2,6 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from nexus_titan.self_improvement import (
     AgentCreationEngine, EvolutionAgentCoordinator, LearningStore,
     MarketRegimeDetector, ResearchDocument, ResearchIngestionService,
@@ -77,3 +79,15 @@ class EvolveServicesTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("bad", [True, "100", float("nan"), float("inf"), 0, -1, 10**1000])
+def test_regime_invalid_close_rejected(bad):
+    detector = MarketRegimeDetector(lookback=5)
+    with pytest.raises(ValueError):
+        detector.classify([{"close":100.0}]*5 + [{"close":bad}])
+
+def test_regime_extreme_return_rejected():
+    detector = MarketRegimeDetector(lookback=5)
+    with pytest.raises(ValueError):
+        detector.classify([{"close":1e-300}] + [{"close":1e15}]*5)

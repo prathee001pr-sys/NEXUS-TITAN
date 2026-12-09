@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from decimal import Context, Decimal, DecimalException, ROUND_HALF_UP, localcontext
+from fractions import Fraction
 from typing import Literal
 
 
@@ -148,11 +149,9 @@ class PortfolioRiskManager:
         if is_buy:
             if clean_stop <= 0 or clean_stop >= clean_entry:
                 return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "Stop price must be positive and below entry price.")
-            risk_per_share = clean_entry - clean_stop
         else:
             if clean_stop <= clean_entry:
                 return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, "SHORT stop price must be strictly above entry price.")
-            risk_per_share = clean_stop - clean_entry
 
         if realized_daily_loss_pct >= self.config.daily_loss_limit_pct:
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, f"Daily loss limit ({self.config.daily_loss_limit_pct}%) breached. Trading locked.")
@@ -163,18 +162,22 @@ class PortfolioRiskManager:
         if current_open_positions >= self.config.max_concurrent_positions:
             return PreTradeRiskResult(False, 0, 0.0, 0.0, 0.0, f"Max concurrent positions ({self.config.max_concurrent_positions}) reached.")
 
-        risk_budget = capital * (self.config.max_risk_per_trade_pct / 100.0)
-        max_allowed_exposure = capital * (self.config.max_portfolio_exposure_pct / 100.0)
-        remaining_exposure = max(0.0, max_allowed_exposure - current_exposure)
-        by_risk = risk_budget / risk_per_share
-        by_exposure = remaining_exposure / clean_entry
-        if not (_finite(by_risk) and _finite(by_exposure)):
-            return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop, "Risk arithmetic exceeds supported range.")
-        raw_quantity = math.floor(by_risk)
-        exposure_cap_qty = math.floor(by_exposure)
+        # Size against the exact decimal values of the validated inputs. A
+        # binary-float subtraction/division can round a near-boundary budget
+        # upward to a whole lot which exceeds that budget. Fractions also
+        # avoid depending on the caller's mutable Decimal context.
+        exact_capital = Fraction(str(capital))
+        exact_entry = Fraction(str(clean_entry))
+        exact_stop = Fraction(str(clean_stop))
+        exact_distance = abs(exact_entry - exact_stop)
+        risk_budget = exact_capital * Fraction(str(self.config.max_risk_per_trade_pct)) / 100
+        max_allowed_exposure = exact_capital * Fraction(str(self.config.max_portfolio_exposure_pct)) / 100
+        remaining_exposure = max(0, max_allowed_exposure - Fraction(str(current_exposure)))
+        raw_quantity = risk_budget // exact_distance
+        exposure_cap_qty = remaining_exposure // exact_entry
         target_qty = min(raw_quantity, exposure_cap_qty)
         lot_rounded_qty = (target_qty // spec.lot_size) * spec.lot_size
-        max_allowed_qty = min(spec.max_lots_per_trade * spec.lot_size, getattr(spec, "freeze_quantity", 100000))
+        max_allowed_qty = min(spec.max_lots_per_trade * spec.lot_size, spec.freeze_quantity)
         # A freeze quantity is a unit ceiling, not necessarily a lot multiple.
         final_qty = (min(lot_rounded_qty, max_allowed_qty) // spec.lot_size) * spec.lot_size
 
@@ -182,7 +185,7 @@ class PortfolioRiskManager:
             return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop,
                 f"Capital or risk budget too small for minimum 1 lot ({spec.lot_size} units).")
         try:
-            total_risk = round(final_qty * risk_per_share, 2)
+            total_risk = float(round(final_qty * exact_distance, 2))
         except OverflowError:
             return PreTradeRiskResult(False, 0, 0.0, clean_entry, clean_stop, "Risk arithmetic exceeds supported range.")
         if not _finite(total_risk):

@@ -70,3 +70,37 @@ def test_existing_limits_still_deny(changes):
 def test_wrong_configuration_and_false_spec_deny():
     assert not evaluate(config=None).approved
     assert not evaluate(spec=False).approved
+
+
+@pytest.mark.parametrize("side,entry,stop", [("BUY", 10.1, 9.9), ("SELL", 10.0, 10.2)])
+@pytest.mark.parametrize("capital,expected", [(999.9999999999999, 45), (1000.0, 50)])
+def test_exact_risk_boundary_never_rounds_up_a_lot(side, entry, stop, capital, expected):
+    from fractions import Fraction
+    spec = replace(SPEC, lot_size=5, max_lots_per_trade=100, freeze_quantity=500)
+    config = replace(PortfolioRiskConfig(), max_portfolio_exposure_pct=100)
+    result = evaluate(spec=spec, config=config, capital=capital, entry_price=entry,
+                      stop_price=stop, side=side)
+    assert result.approved and result.quantity == expected
+    assert result.quantity * abs(Fraction(str(entry)) - Fraction(str(stop))) <= Fraction(str(capital)) / 100
+
+
+@pytest.mark.parametrize("exposure,expected", [(0.1, 45), (5e-324, 45), (0.0, 50)])
+def test_exact_exposure_boundary(exposure, expected):
+    from fractions import Fraction
+    spec = replace(SPEC, lot_size=5, max_lots_per_trade=100, freeze_quantity=500)
+    config = replace(PortfolioRiskConfig(), max_risk_per_trade_pct=100,
+                     max_portfolio_exposure_pct=50)
+    result = evaluate(spec=spec, config=config, capital=1000, current_exposure=exposure,
+                      entry_price=10, stop_price=9)
+    assert result.approved and result.quantity == expected
+    assert result.quantity * 10 + Fraction(str(exposure)) <= 500
+
+
+def test_exact_sizing_does_not_depend_on_decimal_context():
+    from decimal import localcontext
+    spec = replace(SPEC, lot_size=5, max_lots_per_trade=100, freeze_quantity=500)
+    with localcontext() as ctx:
+        ctx.prec = 2
+        result = evaluate(spec=spec, capital=999.9999999999999, entry_price=10.1,
+                          stop_price=9.9, config=replace(PortfolioRiskConfig(), max_portfolio_exposure_pct=100))
+    assert result.approved and result.quantity == 45
