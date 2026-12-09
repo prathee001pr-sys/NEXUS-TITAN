@@ -28,17 +28,29 @@ def _unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("Duplicate key in F&O research plan")
+            raise ValueError("Duplicate key in offline plan")
         result[key] = value
     return result
 
 
-def _read_fo_plan(path: Path) -> dict:
+def _reject_constant(value):
+    raise ValueError("Non-finite JSON constant in offline plan")
+
+
+def _read_plan(path: Path) -> dict:
     with path.open("rb") as stream:
         content = stream.read(65_537)
     if len(content) > 65_536:
-        raise ValueError("F&O research plan exceeds 64 KiB")
-    plan = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object)
+        raise ValueError("Offline plan exceeds 64 KiB")
+    plan = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object,
+                      parse_constant=_reject_constant)
+    if type(plan) is not dict:
+        raise ValueError("Offline plan must be a JSON object")
+    return plan
+
+
+def _read_fo_plan(path: Path) -> dict:
+    plan = _read_plan(path)
     if (type(plan) is not dict or len(plan) != 1 or not fo_research_operations(plan)
             or not isinstance(next(iter(plan.values())), dict)):
         raise ValueError("Expected one F&O operation with an object of settings")
@@ -50,6 +62,7 @@ def main() -> int:
     parser.add_argument("--csv", type=Path, help="Local OHLCV data for self-analysis or an F&O research plan")
     parser.add_argument("--fo-research-plan", type=Path,
                         help="Offline JSON settings for research_campaign, parameter_evolution, strategy_discovery, freeze_holdout, frozen_holdout or decision_alternatives")
+    parser.add_argument("--review-plan", type=Path, help="Isolated local review JSON; no model calls or agent cycle")
     parser.add_argument("--db", default=str(ROOT / "data" / "titan_evolve_runtime.db"))
     parser.add_argument("--decision-source-id", help="Read one archived counterfactual source and its review")
     parser.add_argument("--capital", type=float, help="Self-analysis capital (default 50000)")
@@ -60,7 +73,7 @@ def main() -> int:
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args()
     if args.decision_source_id is not None:
-        if any(v is not None for v in (args.csv, args.capital, args.strategy, args.fo_research_plan, args.json_out)):
+        if any(v is not None for v in (args.csv, args.capital, args.strategy, args.fo_research_plan, args.review_plan, args.json_out)):
             parser.error("--decision-source-id accepts only a local database")
         try:
             store = LearningStore(args.db, read_only=True)
@@ -75,7 +88,39 @@ def main() -> int:
     if args.fo_research_plan and (args.csv is None or args.capital is not None or args.strategy is not None):
         parser.error("--fo-research-plan requires --csv; supply research settings in the plan")
 
+    if args.review_plan and (args.fo_research_plan or args.csv or args.capital is not None or args.strategy is not None):
+        parser.error("--review-plan cannot be combined with research or cycle inputs")
     try:
+        if args.json_out:
+            output = Path(args.json_out).resolve()
+            db_path = Path(args.db).resolve()
+            protected = [db_path, *(Path(str(db_path) + suffix) for suffix in ("-wal", "-shm", "-journal"))]
+            protected.extend(p.resolve() for p in (args.csv, args.fo_research_plan, args.review_plan) if p is not None)
+            if output in protected or (output.exists() and any(p.exists() and output.samefile(p) for p in protected)):
+                raise ValueError("Report output must not overwrite or alias a database or input file")
+        if args.review_plan:
+            request = _read_plan(args.review_plan)
+            operation = EvolutionAgentCoordinator.validate_improvement_review(request)
+            # A review is not database provisioning. Preflight an existing archive
+            # without creating tables or changing its journal mode on rejection.
+            store = LearningStore(args.db, read_only=True)
+            if operation in ("checkpoint", "evaluate"):
+                with store._connect() as db:
+                    db.execute("SELECT audit_id, details_json FROM audit_log LIMIT 0")
+                    db.execute("SELECT learning_id, topic, content FROM learnings LIMIT 0")
+                if operation == "evaluate":
+                    record = store.get_learning(request["learning_id"])
+                    if record is None or record.topic != "evolve-specialist-review-task":
+                        raise ValueError("Archived specialist review task missing")
+                store = LearningStore(store.db_path)
+            coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
+            report = coordinator.run_improvement_review(request)
+            rendered = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+            if args.json_out:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(rendered + "\n", encoding="utf-8")
+            print(rendered)
+            return 0
         payload = {"memory_query": "backtest", "research_documents": []}
         if args.fo_research_plan:
             payload = _read_fo_plan(args.fo_research_plan)
@@ -133,7 +178,6 @@ def main() -> int:
         rendered = json.dumps(report, indent=2, ensure_ascii=False, default=str)
         print(rendered)
         if args.json_out:
-            output = Path(args.json_out)
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(rendered + "\n", encoding="utf-8")
         if args.fo_research_plan and not any(
@@ -141,7 +185,7 @@ def main() -> int:
         ):
             return 2
         return 0 if all(item.status != "ERROR" for item in outcomes) else 2
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         details = f": {exc}" if not args.fo_research_plan or isinstance(exc, ValueError) else ""
         print(f"EVOLVE cycle rejected or failed: {type(exc).__name__}{details}", file=sys.stderr)
         return 2
