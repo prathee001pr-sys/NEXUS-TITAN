@@ -112,3 +112,13 @@ def test_replay_after_write_does_not_accept_mutated_signed_payload(tmp_path):
         book._apply(intent.operation_id, payload, permit=permit,
                     now_epoch=150, human_approved=True)
     assert book.snapshot().journal_revision == 1
+
+
+@pytest.mark.parametrize('environment', ['production', 'invalid'])
+def test_atomic_private_entrypoint_respects_deployment_boundary(tmp_path, monkeypatch, environment):
+    book, intent, payload, permit = _case(tmp_path)
+    before = book.snapshot()
+    monkeypatch.setenv('TITAN_ENVIRONMENT', environment)
+    with pytest.raises(CryptoPaperBlocked, match='GLOBAL_PAPER_CUTOVER_NOT_VERIFIED'):
+        book._apply(intent.operation_id, payload, permit=permit, now_epoch=101, human_approved=True)
+    assert book.snapshot() == before

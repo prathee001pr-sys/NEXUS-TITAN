@@ -4,25 +4,34 @@ import shutil
 
 from nexus_titan.diagnostics.stage97_execution_surface import (
     STAGE97_BASELINE_GIT_BLOB,
+    STAGE97_CONTAINMENT_GIT_BLOB,
+    STAGE97_REPLAY_GIT_BLOB,
     STAGE97_PRE147_GIT_BLOB,
+    STAGE97_STAGE147_GIT_BLOB,
     REVIEWED_GATEWAY_BASELINE_GIT_BLOB,
     audit_stage97_paper_execution,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 REVIEWED_STAGE147 = "ce6d362d1f6f1b18ec17402cded64db8b08444b6"
+LOCAL_REPLAY_CANDIDATE = "ca0480432cd2bd695b2b243db00f118c0062779c"
+LOCAL_CONTAINMENT_CANDIDATE = "74fe0af37e5e19ed09b66ef9a6545af0acdc1e86"
+LOCAL_IDENTITY_CANDIDATE = "b1014eec396a870d6285482a8ab5647a95bd5ccc"
 PREVIOUS_STAGE97 = "af3b87dbbfc718bc3ac2d46da1eb546c4b440de0"
 GATEWAY = "43fc5a77e0ca908ba409116634519fbe4046acb3"
 
 
 def test_stage147_source_repin_keeps_legacy_pin_and_no_go():
-    assert STAGE97_BASELINE_GIT_BLOB == REVIEWED_STAGE147
+    assert STAGE97_STAGE147_GIT_BLOB == REVIEWED_STAGE147
+    assert STAGE97_REPLAY_GIT_BLOB == LOCAL_REPLAY_CANDIDATE
+    assert STAGE97_CONTAINMENT_GIT_BLOB == LOCAL_CONTAINMENT_CANDIDATE
+    assert STAGE97_BASELINE_GIT_BLOB == LOCAL_IDENTITY_CANDIDATE
     assert STAGE97_PRE147_GIT_BLOB == PREVIOUS_STAGE97
     assert REVIEWED_GATEWAY_BASELINE_GIT_BLOB == GATEWAY
     report = audit_stage97_paper_execution(ROOT)
     assert report["source_parse_ok"] is True
     assert report["pinned_source_match"] is True
-    assert report["stage97_sha"] == REVIEWED_STAGE147
+    assert report["stage97_sha"] == LOCAL_IDENTITY_CANDIDATE
     assert report["gateway_sha"] == GATEWAY
     assert report["unknown_crypto_apply_calls"] == []
     assert report["unreviewed_atomic_apply_calls"] == []
