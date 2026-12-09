@@ -12,8 +12,8 @@ false regardless of how clean the local observations appear.
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
-from dataclasses import asdict, dataclass
+from contextlib import ExitStack, closing
+from dataclasses import asdict, dataclass, replace
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
@@ -92,14 +92,26 @@ def _cent_exact(value: object) -> int:
         raise Stage54ReconciliationBlocked("Cannot represent paper cash as exact cents") from exc
 
 
+def _file_identity(path: Path) -> tuple[int, int]:
+    if not path.is_file() or any(p.is_symlink() for p in (path, *path.parents)):
+        raise Stage54ReconciliationBlocked("Audit database missing or symlinked")
+    stat = path.stat()
+    if stat.st_nlink != 1:
+        raise Stage54ReconciliationBlocked("Audit database has hardlink aliases")
+    return stat.st_dev, stat.st_ino
+
+
 def _read_only_sqlite(path: Path) -> sqlite3.Connection:
     """Read-only SQLite handle: never creates a missing DB or a new scope."""
-    if not path.is_file() or any(p.is_symlink() for p in (path, *path.parents)):
-        raise Stage54ReconciliationBlocked("Coordinator database missing or symlinked")
+    _file_identity(path)
     url = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
     connection = sqlite3.connect(url, uri=True, timeout=3.0)
-    connection.execute("PRAGMA query_only=ON")
-    return connection
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        return connection
+    except Exception:
+        connection.close()
+        raise
 
 
 class Stage54ReadOnlyMultiLedgerAudit:
@@ -139,8 +151,73 @@ class Stage54ReadOnlyMultiLedgerAudit:
         self._fence = paper_fence
         self._budget = synthetic_budget
         self._paths = tuple(resolved)
+        self._identities = tuple(_file_identity(path) if path.exists() else None
+                                 for path in self._paths)
+
+    def _virtual_revision_issue(self, expected: int | None) -> str | None:
+        # Compare with the durable generation, not merely another read of the
+        # same in-memory account object. Never create a missing database.
+        try:
+            with closing(_read_only_sqlite(self._paths[3])) as conn:
+                row = conn.execute("SELECT revision FROM account_state WHERE account_id=?",
+                    (self._fence._account_id,)).fetchone()
+            if row is None or type(row[0]) is not int or row[0] < 0:
+                return "VIRTUAL_DURABLE_REVISION_UNVERIFIED"
+            if type(expected) is not int or row[0] != expected:
+                return "VIRTUAL_DURABLE_REVISION_MISMATCH"
+            return None
+        except (sqlite3.Error, OSError, ValueError, Stage54ReconciliationBlocked):
+            return "VIRTUAL_DURABLE_REVISION_UNVERIFIED"
 
     def inspect(self) -> Stage54RecoveryAssessment:
+        """Detect cooperative durable changes during a non-atomic local inspection.
+
+        Keep the same read-only observers open for both data_version samples.
+        This is not a shared transaction or an adversarial rollback anchor.
+        """
+        names = ("COORDINATOR", "BUDGET", "RESEARCH", "VIRTUAL", "APPROVAL")
+        invalid = {}
+        observers = {}
+        with ExitStack() as stack:
+            for name, path, identity in zip(names, self._paths, self._identities):
+                try:
+                    if _file_identity(path) != identity:
+                        raise Stage54ReconciliationBlocked("Audit database identity changed")
+                    conn = stack.enter_context(closing(_read_only_sqlite(path)))
+                    version = conn.execute("PRAGMA data_version").fetchone()[0]
+                    observers[name] = (conn, version, path, identity)
+                except (OSError, sqlite3.Error, ValueError, Stage54ReconciliationBlocked):
+                    invalid[name] = f"{name}_DB_IDENTITY_UNVERIFIED"
+            report = self._inspect_books()
+            for name, (conn, version, path, identity) in observers.items():
+                try:
+                    if _file_identity(path) != identity:
+                        raise Stage54ReconciliationBlocked("Audit database identity changed")
+                    if conn.execute("PRAGMA data_version").fetchone()[0] != version:
+                        invalid[name] = f"{name}_DB_CHANGED_DURING_AUDIT"
+                except (OSError, sqlite3.Error, ValueError, Stage54ReconciliationBlocked):
+                    invalid[name] = f"{name}_DB_IDENTITY_UNVERIFIED"
+        if not invalid:
+            return report
+        return replace(
+            report,
+            virtual_internal_reconciled=report.virtual_internal_reconciled and "VIRTUAL" not in invalid,
+            research_local_integrity_verified=report.research_local_integrity_verified and "RESEARCH" not in invalid,
+            stage49_coordinator_scope_verified=report.stage49_coordinator_scope_verified and "COORDINATOR" not in invalid,
+            budget_local_integrity_verified=report.budget_local_integrity_verified and "BUDGET" not in invalid,
+            separate_book_cash_equal=False,
+            recovery_classification=(report.recovery_classification if report.manual_recovery_required
+                                     else "INCONSISTENCY_MANUAL_REVIEW"),
+            manual_recovery_required=True,
+            diagnostic_codes=tuple(dict.fromkeys((*report.diagnostic_codes, *invalid.values()))),
+            manual_review_instructions=(
+                "Do not replay orders, release holds or use these observations for trading admission.",
+                "Preserve the databases; review changed or unavailable ledger identities and repeat inspection.",
+                *(report.manual_review_instructions if report.manual_recovery_required else ()),
+            ),
+        )
+
+    def _inspect_books(self) -> Stage54RecoveryAssessment:
         """Read evidence, return manual-review classification; never act."""
         deployment = self._fence._deployment
         virtual = deployment.virtual_account
@@ -166,6 +243,10 @@ class Stage54ReadOnlyMultiLedgerAudit:
                 issues.append("VIRTUAL_ACCOUNT_ID_MISMATCH")
             report = virtual.reconcile()
             v_ok = report.is_reconciled is True
+            durable_issue = self._virtual_revision_issue(rev)
+            if durable_issue:
+                issues.append(durable_issue)
+                v_ok = False
             if not v_ok:
                 issues.append("VIRTUAL_INTERNAL_RECONCILIATION_FAILED")
             if virtual.kill_switched:
@@ -176,8 +257,14 @@ class Stage54ReadOnlyMultiLedgerAudit:
 
         try:
             ledger = deployment.research_ledger
-            r_ok = ledger.guarded_paper_mode is True and ledger.verify_integrity() is True
-            research = ledger.status()
+            if ledger.db_path.resolve() != self._paths[2]:
+                raise Stage54ReconciliationBlocked("Research ledger path changed")
+            with closing(_read_only_sqlite(self._paths[2])) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                research = ledger._status_from_connection(conn)
+                r_ok = ledger._guarded_mode(conn) is True
+                conn.rollback()
             r_cash = _cent_exact(research.cash_balance)
             if research.account_id != deployment.config.account_id:
                 issues.append("RESEARCH_ACCOUNT_ID_MISMATCH")
@@ -201,7 +288,9 @@ class Stage54ReadOnlyMultiLedgerAudit:
             issues.append("RESEARCH_CASH_CHANGED_FROM_INITIAL")
 
         try:
-            with closing(_read_only_sqlite(self._fence._db_path)) as conn:
+            if self._fence._db_path.resolve() != self._paths[0]:
+                raise Stage54ReconciliationBlocked("Coordinator ledger path changed")
+            with closing(_read_only_sqlite(self._paths[0])) as conn:
                 conn.execute("BEGIN")
                 self._fence._verify_scope(conn)
                 row = conn.execute(
@@ -272,6 +361,11 @@ class Stage54ReadOnlyMultiLedgerAudit:
                 issues.append("VIRTUAL_ORDERS_OUTSIDE_STAGE49_MARKER")
             if type(rev) is int and virtual._snapshot_revision != rev:
                 issues.append("VIRTUAL_REVISION_MOVED_DURING_AUDIT")
+                v_ok = False
+            durable_issue = self._virtual_revision_issue(rev)
+            if durable_issue:
+                issues.append(durable_issue)
+                v_ok = False
         except Exception:
             issues.append("VIRTUAL_ORDER_INVENTORY_UNAVAILABLE")
 

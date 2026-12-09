@@ -5,7 +5,7 @@ strategy promotion or external data verification is claimed here.
 """
 from __future__ import annotations
 from dataclasses import dataclass
-from datetime import datetime, timedelta, time
+from datetime import date, datetime, timedelta, time
 from hashlib import sha256
 import json
 import re
@@ -82,9 +82,24 @@ def review_stage106_holdout(
             or c.verdict != "SYNTHETIC_CATALOG_STRUCTURE_ONLY_NO_GO"
             or type(c.catalog_sha256) is not str or not _HEX.fullmatch(c.catalog_sha256)
             or type(c.source_window_hashes) is not tuple
-            or type(c.session_count) is not int or c.session_count != len(c.source_window_hashes)
-            or type(c.minute_bar_count) is not int or c.minute_bar_count < c.session_count):
+            or type(c.session_count) is not int or not 1 <= c.session_count <= 20
+            or c.session_count != len(c.source_window_hashes)
+            or any(type(h) is not str or not _HEX.fullmatch(h) for h in c.source_window_hashes)
+            or len(set(c.source_window_hashes)) != c.session_count
+            or type(c.minute_bar_count) is not int
+            or not c.session_count <= c.minute_bar_count <= 375 * c.session_count):
             raise Stage106Blocked("Training/holdout catalogs not eligible for synthetic research")
+        try:
+            if type(c.first_date) is not str or type(c.last_date) is not str:
+                raise ValueError("Invalid catalog date type")
+            first, last = date.fromisoformat(c.first_date), date.fromisoformat(c.last_date)
+            if (first.isoformat() != c.first_date or last.isoformat() != c.last_date
+                or first.weekday() > 4 or last.weekday() > 4 or first > last
+                or (first == last) != (c.session_count == 1)
+                or (last - first).days + 1 < c.session_count):
+                raise ValueError("Inconsistent catalog date range")
+        except ValueError as exc:
+            raise Stage106Blocked("Invalid bounded catalog dates") from exc
     if (training.symbol != holdout.symbol or training.symbol != assurance.underlying
         or training.symbol != execution.underlying
         or training.last_date >= holdout.first_date
@@ -112,7 +127,10 @@ def review_stage106_holdout(
         raise Stage106Blocked("Execution research not linked to the correct synthetic holdout")
     first_bar = _minute(execution.source_first_asof_ist)
     last_bar = _minute(execution.source_last_asof_ist)
-    if first_bar > last_bar or first_bar.date().isoformat() != holdout.last_date:
+    if (first_bar > last_bar or first_bar.date() != last_bar.date()
+        or first_bar.date().isoformat() != holdout.last_date
+        or execution.window_sha256 != holdout.source_window_hashes[-1]
+        or (last_bar - first_bar) // timedelta(minutes=1) + 1 > holdout.minute_bar_count):
         raise Stage106Blocked("Holdout source-window clock inconsistent")
     previous_outcome: datetime | None = None
     matches = 0

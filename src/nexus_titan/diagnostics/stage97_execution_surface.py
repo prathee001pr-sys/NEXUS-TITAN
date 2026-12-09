@@ -19,7 +19,14 @@ from typing import Any
 # diagnostics to run; it is not a production risk approval or provenance proof.
 # Prior Stage97 identity is retained so source changes remain auditable.
 STAGE97_PRE147_GIT_BLOB = "af3b87dbbfc718bc3ac2d46da1eb546c4b440de0"
-STAGE97_BASELINE_GIT_BLOB = "ce6d362d1f6f1b18ec17402cded64db8b08444b6"
+STAGE97_STAGE147_GIT_BLOB = "ce6d362d1f6f1b18ec17402cded64db8b08444b6"
+# Locally reviewed replay-hardening candidate; the historical Stage147 pin is
+# retained above. Neither pin authenticates runtime risk or grants approval.
+STAGE97_REPLAY_GIT_BLOB = "ca0480432cd2bd695b2b243db00f118c0062779c"
+# Local containment candidate only; no independent runtime approval.
+STAGE97_CONTAINMENT_GIT_BLOB = "74fe0af37e5e19ed09b66ef9a6545af0acdc1e86"
+# Local ledger-identity candidate only; static inventory remains NO-GO.
+STAGE97_BASELINE_GIT_BLOB = "b1014eec396a870d6285482a8ab5647a95bd5ccc"
 REVIEWED_GATEWAY_BASELINE_GIT_BLOB = "43fc5a77e0ca908ba409116634519fbe4046acb3"
 
 

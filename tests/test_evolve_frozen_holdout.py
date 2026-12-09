@@ -179,3 +179,26 @@ def test_frozen_holdout_runs_real_backtest_on_later_synthetic_candles(tmp_path, 
     assert not result["candidate_reselected"]
     assert not result["independent_test_verified"]
     assert not result["live_trading_authorized"]
+
+
+@pytest.mark.parametrize("field, value", [("paper_order_authorized", True),
+    ("candidate_reselected", True), ("independent_test_verified", True),
+    ("broker_orders_transmitted", False), ("trial_id", "wrong"),
+    ("disposition", "APPROVED"), ("review", {}), ("holdout_data_sha256", "wrong")])
+def test_replayed_receipt_requires_consistent_semantics(tmp_path, monkeypatch, field, value):
+    import json
+    fixture_eval(monkeypatch)
+    store = LearningStore(tmp_path / "evolve.sqlite")
+    later = rows(5)
+    plan = freeze(store, later)
+    args = {k: plan[k] for k in ("plan_id", "plan_sha256")}
+    report = holdout.evaluate_frozen_holdout(store, later, **args)
+    identity = report["result_id"]
+    saved = store.get_learning(identity)
+    body = json.loads(saved.content)
+    body[field] = value
+    with store._connect() as db:
+        db.execute("UPDATE learnings SET content=?,source=? WHERE learning_id=?",
+                   (holdout._json(body), holdout._digest(body), identity))
+    with pytest.raises(ValueError, match="Holdout result"):
+        holdout.evaluate_frozen_holdout(store, later, **args)

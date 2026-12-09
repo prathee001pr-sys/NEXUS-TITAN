@@ -98,3 +98,56 @@ def test_real_stage95_indian_account_and_crypto_restart_same_report(tmp_path):
     assert review.indian['currency']=='INR' and review.crypto['currency']=='USDT'
     assert review.crypto['position_microcoin']==5000
     assert not review.live_trading_enabled
+
+
+@pytest.mark.parametrize('changes', [
+    {'journal_sha256': 'z' * 64},
+    {'journal_revision': True},
+    {'journal_revision': -1},
+    {'account_id': ''},
+    {'broker_orders_transmitted': False},
+    {'initial_cents': 0, 'cash_cents': 100},
+    {'cash_cents': 100100.0},
+    {'remaining_cost_basis_cents': -1, 'cash_cents': 100101},
+    {'realized_gross_pnl_cents': 99},
+    {'total_paid_execution_fees_cents': 19},
+    {'position_count': True},
+    {'closed_position_count': -1},
+    {'position_count': 1},
+    {'remaining_cost_basis_cents': 1000, 'cash_cents': 99100},
+    {'unrealized_net_pnl_cents': 10, 'net_pnl_cents': 110, 'synthetic_equity_cents': 100110},
+    {'unrealized_net_pnl_cents': None, 'net_pnl_cents': None, 'synthetic_equity_cents': None},
+    {'net_pnl_cents': 101},
+    {'synthetic_equity_cents': 100101},
+    {'profit_factor': 9.0},
+    {'expectancy_cents': float('nan')},
+    {'max_drawdown_percent': 1.0},
+])
+def test_invalid_indian_review_fields_never_project(tmp_path, changes):
+    i,b=setup(tmp_path)
+    with pytest.raises(DualMarketBlocked):
+        read_only_dual_market_review(replace(i, **changes), b)
+
+
+def test_open_unmarked_account_preserves_unknown_equity(tmp_path):
+    i,b=setup(tmp_path)
+    opened=replace(i, cash_cents=99100, remaining_cost_basis_cents=1000,
+                   position_count=1, unrealized_net_pnl_cents=None,
+                   synthetic_equity_cents=None, net_pnl_cents=None)
+    report=read_only_dual_market_review(opened,b)
+    assert report.indian['synthetic_equity_cents'] is None
+    assert report.indian['net_pnl_cents'] is None
+    assert report.combined_cash_cents is None
+
+
+def test_open_synthetic_mark_requires_all_fields(tmp_path):
+    i,b=setup(tmp_path)
+    opened=replace(i, cash_cents=99100, remaining_cost_basis_cents=1000,
+                   position_count=1, unrealized_net_pnl_cents=-25,
+                   synthetic_equity_cents=100075, net_pnl_cents=75)
+    assert read_only_dual_market_review(opened,b).indian['net_pnl_cents']==75
+    for bad in (replace(opened, synthetic_equity_cents=None),
+                replace(opened, net_pnl_cents=None),
+                replace(opened, unrealized_net_pnl_cents=None)):
+        with pytest.raises(DualMarketBlocked):
+            read_only_dual_market_review(bad,b)

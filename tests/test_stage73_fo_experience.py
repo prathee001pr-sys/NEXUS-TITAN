@@ -382,3 +382,47 @@ def test_unresolved_first_pair_occupies_its_window_before_any_label_selection():
     row, = report.walk_forward_blends
     assert (row.selected_pairs, row.overlapping_pairs_excluded, row.scored_pairs) == (3, 1, 0)
     assert report.unresolved_count == 1 and row.blend_brier is None
+
+
+@pytest.mark.parametrize("bad", [10**400, -(10**400)])
+def test_extreme_integer_probability_is_rejected_as_research_error(bad):
+    with pytest.raises(Stage73Blocked, match="Probability"):
+        add(Stage73FOExperienceMemory(), 0, "A", bad)
+
+
+@pytest.mark.parametrize("field,bad", [("key", None), ("kind", 1),
+                                       ("canonical_payload", object()), ("entry_sha256", [])])
+def test_malformed_journal_metadata_fails_closed(field, bad):
+    m = Stage73FOExperienceMemory()
+    add(m, 0, "A", .5)
+    m._journal[0] = replace(m._journal[0], **{field: bad})
+    assert not m.verify_local_integrity()
+    with pytest.raises(Stage73Blocked, match="integrity"):
+        m.compare(champion="A", challenger="B")
+
+
+@pytest.mark.parametrize("regimes", [("TREND", "TREND"), ("TREND", "RANGE")])
+def test_overlapping_paired_windows_cannot_trigger_research_referral(regimes):
+    m = Stage73FOExperienceMemory()
+    for i, minute in enumerate((0, 2)):
+        r = replace(stage72(i), observation_time=START + timedelta(minutes=minute))
+        add(m, i, "A", .5, report=r, regime=regimes[i])
+        add(m, i, "B", .9, report=r, regime=regimes[i])
+        resolve(m, i, when=r.observation_time + timedelta(minutes=6))
+    result = m.compare(champion="A", challenger="B", min_paired_samples=2)
+    assert result.paired_count == 2 and result.lower_challenger_brier_observed
+    assert not result.research_review_suggested
+    assert "OVERLAPPING_PAIRED_FORECAST_WINDOWS" in result.blockers
+    assert not result.model_weights_updated
+
+
+def test_touching_paired_windows_do_not_count_as_overlapping():
+    m = Stage73FOExperienceMemory()
+    for i, minute in enumerate((0, 5)):
+        r = replace(stage72(i), observation_time=START + timedelta(minutes=minute))
+        add(m, i, "A", .5, report=r)
+        add(m, i, "B", .9, report=r)
+        resolve(m, i, when=r.observation_time + timedelta(minutes=5))
+    result = m.compare(champion="A", challenger="B", min_paired_samples=2)
+    assert result.research_review_suggested
+    assert "OVERLAPPING_PAIRED_FORECAST_WINDOWS" not in result.blockers

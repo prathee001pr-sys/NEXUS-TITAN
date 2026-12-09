@@ -8,6 +8,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -321,7 +322,7 @@ def test_injected_exception_after_event_write_rolls_back_entire_tx(tmp_path, mon
         _open(book)
     assert book.inspect() == before
     assert _book(tmp_path).inspect() == before
-    with sqlite3.connect(tmp_path / "synthetic_execution.sqlite3") as conn:
+    with closing(sqlite3.connect(tmp_path / "synthetic_execution.sqlite3")) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM execution_events").fetchone()[0] == 0
 
 
@@ -351,7 +352,7 @@ def test_injected_exception_before_head_commit_rolls_back(tmp_path, monkeypatch)
 def test_detects_sqlite_head_or_journal_tampering_and_refuses_new_holds(tmp_path, sql):
     book = _book(tmp_path)
     _open(book)
-    with sqlite3.connect(tmp_path / "synthetic_execution.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "synthetic_execution.sqlite3")) as db, db:
         db.execute(sql)
     status = book.inspect()
     assert not status.local_integrity_verified
@@ -366,7 +367,7 @@ def test_detects_sqlite_head_or_journal_tampering_and_refuses_new_holds(tmp_path
 def test_head_removed_with_events_is_not_reinitialized(tmp_path):
     book = _book(tmp_path)
     _open(book)
-    with sqlite3.connect(tmp_path / "synthetic_execution.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "synthetic_execution.sqlite3")) as db, db:
         db.execute("DELETE FROM execution_head")
     assert not book.inspect().local_integrity_verified
     with pytest.raises(Stage55SyntheticBookBlocked, match="Missing head"):
@@ -448,3 +449,48 @@ def test_smoke_script_synthetic_and_no_live_money():
     assert data["after_cancel"]["cross_database_atomicity_verified"] is False
     assert data["after_cancel"]["live_trading_enabled"] is False
     assert data["after_cancel"]["broker_orders_transmitted"] == 0
+
+
+@pytest.mark.parametrize("environment", ["production", " Production ", "unknown", ""])
+def test_deployed_environment_blocks_new_atomic_entries_and_fills_but_allows_cancel(tmp_path, monkeypatch, environment):
+    monkeypatch.setenv("TITAN_ENVIRONMENT", "test")
+    book = _book(tmp_path)
+    _open(book)
+    _fill(book)
+    before = book.inspect()
+    monkeypatch.setenv("TITAN_ENVIRONMENT", environment)
+    with pytest.raises(Stage55SyntheticBookBlocked, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        _open(book, rid="NEW")
+    with pytest.raises(Stage55SyntheticBookBlocked, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        _fill(book, fid="NEW-FILL")
+    assert book.inspect() == before
+    receipt = _cancel(book)
+    assert receipt.open_reserved_cents == 0
+    assert receipt.cash_cents == before.cash_cents
+
+
+def test_active_book_rejects_replaced_older_database(tmp_path):
+    import shutil
+    path = tmp_path / 'synthetic_execution.sqlite3'
+    book = _book(tmp_path)
+    old = tmp_path / 'old.sqlite3'
+    shutil.copy2(path, old)
+    _open(book)
+    old.replace(path)
+    assert not book.inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked, match='identity'):
+        _open(book, 'NEW-ORDER')
+
+
+def test_active_book_rejects_hardlink_alias(tmp_path):
+    path = tmp_path / 'synthetic_execution.sqlite3'
+    book = _book(tmp_path)
+    alias = tmp_path / 'alias.sqlite3'
+    alias.hardlink_to(path)
+    assert not book.inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked, match='[Hh]ardlink'):
+        _open(book)
+    with pytest.raises(Stage55SyntheticBookBlocked, match='[Hh]ardlink'):
+        _book(tmp_path)
+    alias.unlink()
+    assert _open(book).revision == 1

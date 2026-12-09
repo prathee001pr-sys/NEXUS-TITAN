@@ -18,22 +18,13 @@ sys.path.insert(0,str(ROOT))
 sys.path.insert(0,str(ROOT/"src"))
 from nexus_titan.data.bounded_source import read_bounded_regular_file
 from nexus_titan.data.fo_manifest import read_manifest
-from nexus_titan.data.fo_prepare_intake import DECLARED_SOURCE_CLASSES
+from nexus_titan.data.fo_prepare_intake import (
+    PREPARED_FILE_BUDGETS, UNCLASSIFIED, preparation_source_class, validate_preparation_evidence,
+)
 from scripts.run_fo_local_intake import run_local_intake
 
-FILES={
-    "future/future.csv":2_000_000,
-    "options/chain_0.csv":8*1024*1024,
-    "options/chain_1.csv":8*1024*1024,
-    "future.json":128*1024,
-    "options.json":128*1024,
-    "depth.json":128*1024,
-    "replay.json":128*1024,
-    "intake.json":128*1024,
-}
+FILES = PREPARED_FILE_BUDGETS
 SHA=re.compile(r"[0-9a-f]{64}")
-UNCLASSIFIED = "UNCLASSIFIED_LOCAL_REPLAY"
-
 
 def _digest(value):
     return type(value) is str and SHA.fullmatch(value) is not None
@@ -44,14 +35,6 @@ def _safe(root,name):
     if any(p.is_symlink() for p in (path,*path.parents)):
         raise ValueError("Linked path blocked")
     return path
-
-
-def preparation_source_class(evidence):
-    source_class = evidence.get("source_class", UNCLASSIFIED)
-    if (source_class not in (*DECLARED_SOURCE_CLASSES, UNCLASSIFIED)
-            or evidence.get("source_class_authenticated", False) is not False):
-        raise ValueError("Invalid replay preparation source class")
-    return source_class
 
 
 def run_prepared_replay(root,*,expected_evidence_sha256,research_cash_paise=None):
@@ -72,19 +55,8 @@ def run_prepared_replay(root,*,expected_evidence_sha256,research_cash_paise=None
     evidence,digest=read_manifest(_safe(root,"preparation-evidence.json"))
     if not hmac.compare_digest(digest,expected_evidence_sha256):
         raise ValueError("Preparation evidence digest mismatch")
-    if (evidence.get("schema")!="titan.fo.preparation-evidence.v1"
-            or evidence.get("status")!="PREPARED_UNVERIFIED_RESEARCH_ONLY"
-            or any(evidence.get(k) is not False for k in
-                ("depth_independently_authenticated","official_contract_metadata_verified",
-                 "license_verified","real_replay_verified","paper_order_authorized",
-                 "live_trading_authorized"))
-            or type(evidence.get("broker_orders_transmitted")) is not int
-            or evidence["broker_orders_transmitted"]!=0):
-        raise ValueError("Preparation evidence scope mismatch")
+    hashes = validate_preparation_evidence(evidence)
     source_class = preparation_source_class(evidence)
-    hashes=evidence.get("generated_sha256")
-    if type(hashes) is not dict or set(hashes)!=set(FILES) or not all(_digest(v) for v in hashes.values()):
-        raise ValueError("Unexpected generated file inventory")
     with tempfile.TemporaryDirectory(prefix="titan-offline-replay-") as tmp:
         isolated=Path(tmp)
         for name,budget in FILES.items():

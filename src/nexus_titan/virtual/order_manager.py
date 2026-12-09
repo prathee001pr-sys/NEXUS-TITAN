@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable, Literal
 from uuid import uuid4
 
+from nexus_titan.core.config import deployment_paper_entries_blocked, GLOBAL_PAPER_CUTOVER_NOT_VERIFIED
 from nexus_titan.cost.charges import InstrumentType, calculate_indian_trade_costs
 from nexus_titan.risk.authoritative_risk import AuthoritativeRiskEngine
 from nexus_titan.risk.portfolio_risk import PortfolioRiskConfig
@@ -851,6 +852,8 @@ class VirtualAccount:
                 if previous.admission_sha256 is not None and previous.admission_sha256 != previous.compute_snapshot_hash():
                     raise PaperAdmissionDenied("Recorded order no longer matches its reserved terms")
                 return previous
+        if side_enum is OrderSide.BUY and deployment_paper_entries_blocked():
+            raise PermissionError(GLOBAL_PAPER_CUTOVER_NOT_VERIFIED)
         if self.strict_paper_mode and side_enum is OrderSide.SELL:
             key = symbol.strip().upper()
             position = self.positions.get(key)
@@ -962,6 +965,8 @@ class VirtualAccount:
             if order is None or order.state != OrderState.PENDING_APPROVAL:
                 raise ValueError("Order is missing or is not pending approval.")
             self._assert_buy_policy_evidence(order)
+            if order.side is OrderSide.BUY and deployment_paper_entries_blocked():
+                raise PermissionError(GLOBAL_PAPER_CUTOVER_NOT_VERIFIED)
             if order.admission_sha256 is not None and order.admission_sha256 != order.compute_snapshot_hash():
                 raise PaperAdmissionDenied("Pending order no longer matches its reserved terms")
             if self.kill_switched:
@@ -1032,6 +1037,8 @@ class VirtualAccount:
                 raise ValueError(
                     "Idempotency key exists without a matching fill record; refusing unsafe replay."
                 )
+        if order.side is OrderSide.BUY and deployment_paper_entries_blocked():
+            raise PermissionError(GLOBAL_PAPER_CUTOVER_NOT_VERIFIED)
         if order.is_emergency and order_id not in self._internal_emergency_order_ids:
             raise PermissionError("Emergency order has no current internal protective-exit provenance")
         if self.strict_paper_mode and not order.is_emergency:

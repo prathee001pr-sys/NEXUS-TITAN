@@ -220,7 +220,10 @@ class Stage73FOExperienceMemory:
         forecasts: dict[tuple[str, str], str] = {}
         outcomes: dict[str, str] = {}
         for entry in self._journal:
-            if not isinstance(entry, FOJournal) or entry.previous_sha256 != previous:
+            if (not isinstance(entry, FOJournal) or entry.previous_sha256 != previous
+                    or any(type(v) is not str for v in (
+                        entry.kind, entry.key, entry.canonical_payload,
+                        entry.previous_sha256, entry.entry_sha256))):
                 return False
             actual = _hash(json.dumps(
                 [previous, entry.kind, entry.key, entry.canonical_payload],
@@ -244,7 +247,7 @@ class Stage73FOExperienceMemory:
         try:
             return (all(_serialized(v) == forecasts[k] for k, v in self._forecasts.items())
                     and all(_serialized(v) == outcomes[k] for k, v in self._outcomes.items()))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             return False
 
     def add_forecast(
@@ -284,8 +287,8 @@ class Stage73FOExperienceMemory:
             raise Stage73Blocked("Unsupported F&O underlying")
         if type(regime) is not str or regime not in _REGIMES:
             raise Stage73Blocked("Invalid research market regime")
-        if (type(probability_up) not in (float, int) or not math.isfinite(probability_up)
-                or not 0 <= probability_up <= 1):
+        if (type(probability_up) not in (float, int) or not 0 <= probability_up <= 1
+                or not math.isfinite(probability_up)):
             raise Stage73Blocked("Probability must be finite in [0,1]")
         observed = _aware(report.observation_time, "Stage72 observation")
         predicted = _aware(predicted_at, "Prediction")
@@ -405,8 +408,22 @@ class Stage73FOExperienceMemory:
         markets = {f.underlying for forecasts in by_model.values() for f in forecasts.values()}
         blends = _walk_forward_blends(forecasts[a].keys() & forecasts[b].keys(),
                                       forecasts[a], forecasts[b], self._outcomes, min_paired_samples)
-        enough = len(shared) >= min_paired_samples and not unmatched and not unresolved and len(markets) == 1
+        # A descriptive paired score may contain overlapping label windows, but
+        # those rows must not inflate the sample floor for a research referral.
+        # Apply the check across regimes and horizons, not only within blends.
+        last_end = {}
+        overlapping = False
+        for f in sorted((by_model[a][ep] for ep in shared),
+                        key=lambda row: (row.predicted_at, row.episode_id)):
+            previous_end = last_end.get(f.underlying)
+            if previous_end is not None and f.predicted_at < previous_end:
+                overlapping = True
+            last_end[f.underlying] = max(previous_end, f.horizon_at) if previous_end else f.horizon_at
+        enough = (len(shared) >= min_paired_samples and not unmatched and not unresolved
+                  and len(markets) == 1 and not overlapping)
         blockers = []
+        if overlapping:
+            blockers.append("OVERLAPPING_PAIRED_FORECAST_WINDOWS")
         if not enough:
             blockers.append("INSUFFICIENT_OR_UNPAIRED_OUT_OF_SAMPLE_EVIDENCE")
         if len(markets) > 1:

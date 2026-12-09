@@ -263,3 +263,14 @@ def test_no_input_cli_no_authority():
     assert report["global_mandatory_fo_risk_veto_enforced"] is False
     assert report["order_submission_authorized"] is False
     assert report["broker_orders_transmitted"] == 0
+
+
+@pytest.mark.parametrize("name", ["point_in_time_research_chain", "out_of_sample_model_review",
+                                  "long_option_scenario_accounting"])
+def test_failed_prerequisite_cannot_hide_behind_summary_flags(name):
+    p = sample_packet()
+    p = replace(p, checks=tuple(replace(c, status="LOCAL_RESEARCH_BLOCKED")
+                                if c.name == name else c for c in p.checks))
+    result = review(packets=(p,))
+    assert not result.local_research_fence_passed
+    assert "STAGE75_LOCAL_RESEARCH_PREREQUISITE_FAILED" in result.blockers

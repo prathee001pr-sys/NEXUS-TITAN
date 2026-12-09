@@ -85,3 +85,10 @@ def test_invalid_fill_rejected(fill):
             [PaperOrder("O1", 10)],
             [fill],
         )
+
+
+def test_empty_reconciliation_is_not_positive_evidence():
+    result = reconcile_shadow_orders([], [])
+    assert not result.accepted
+    assert result.reasons == ("no_order_evidence",)
+    assert not result.live_authorized

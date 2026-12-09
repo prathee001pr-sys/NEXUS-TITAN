@@ -73,6 +73,7 @@ class Stage113Dataset:
     quote_origin_verified: bool = False
     live_trading_enabled: bool = False
     verdict: str = "RAW_FILE_STRUCTURAL_INTEGRITY_ONLY_NO_GO"
+    source_manifest: Stage113SourceManifest | None = None
 
 
 def _stamp(s: object) -> datetime:
@@ -186,4 +187,68 @@ def review_stage113_csv(
     digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),allow_nan=False).encode()).hexdigest()
     return Stage113Dataset(master.underlying, master.trading_date, master.master_sha256,
                            manifest.dataset_id, manifest.declared_provider, manifest.source_kind,
-                           manifest.raw_sha256, tuple(rows), len(rows), lo.isoformat(), hi.isoformat(),digest)
+                           manifest.raw_sha256, tuple(rows), len(rows), lo.isoformat(), hi.isoformat(),digest,
+                           source_manifest=manifest)
+
+
+def validate_stage113_dataset(master: Stage112Master, dataset: Stage113Dataset) -> None:
+    """Recheck the local structured receipt at downstream boundaries.
+
+    The manifest and parsed quotes are sufficient to reproduce the existing
+    content digest, not to reauthenticate the original raw file or its vendor.
+    Legacy receipts without their manifest must be rebuilt from raw input.
+    """
+    if type(master) is not Stage112Master or type(dataset) is not Stage113Dataset:
+        raise Stage113Blocked("Exact dataset and master required")
+    manifest = dataset.source_manifest
+    if (type(manifest) is not Stage113SourceManifest
+        or dataset.underlying != master.underlying
+        or dataset.trading_date != master.trading_date
+        or dataset.master_sha256 != master.master_sha256
+        or dataset.dataset_id != manifest.dataset_id
+        or dataset.provider_declared != manifest.declared_provider
+        or dataset.source_kind != manifest.source_kind
+        or dataset.raw_sha256 != manifest.raw_sha256
+        or dataset.verdict != "RAW_FILE_STRUCTURAL_INTEGRITY_ONLY_NO_GO"
+        or any(getattr(dataset, name) is not False for name in (
+            "provider_authenticated", "market_data_license_verified", "quote_origin_verified", "live_trading_enabled"))
+        or any(getattr(manifest, name) is not False for name in (
+            "independently_authenticated", "redistribution_permitted_verified", "live_trading_enabled"))
+        or type(manifest.dataset_id) is not str or not _ID.fullmatch(manifest.dataset_id)
+        or type(manifest.declared_provider) is not str or not _ID.fullmatch(manifest.declared_provider)
+        or type(manifest.file_basename) is not str or not _BASENAME.fullmatch(manifest.file_basename)
+        or type(manifest.raw_sha256) is not str or not _HASH.fullmatch(manifest.raw_sha256)
+        or type(manifest.declared_byte_count) is not int or not 30 <= manifest.declared_byte_count <= _MAX_BYTES
+        or manifest.rights_status not in ("RIGHTS_UNVERIFIED", "SYNTHETIC_TEST_ONLY")
+        or manifest.source_kind not in ("LOCAL_UNVERIFIED_FILE", "SYNTHETIC_FIXTURE_ONLY")
+        or (manifest.source_kind == "SYNTHETIC_FIXTURE_ONLY") != (manifest.rights_status == "SYNTHETIC_TEST_ONLY")
+        or type(dataset.quote_rows) is not tuple or not 1 <= len(dataset.quote_rows) <= 10_000
+        or type(dataset.row_count) is not int or dataset.row_count != len(dataset.quote_rows)
+        or type(dataset.dataset_sha256) is not str or not _HASH.fullmatch(dataset.dataset_sha256)):
+        raise Stage113Blocked("Dataset receipt metadata or authority mismatch")
+    recorded = _stamp(manifest.recorded_at_ist)
+    keys = {c.contract_id: c for c in master.contracts}
+    seen = set()
+    stamps = []
+    for q in dataset.quote_rows:
+        if type(q) is not Stage113Quote or type(q.contract_id) is not str or q.contract_id not in keys:
+            raise Stage113Blocked("Unexpected quote structure or contract")
+        stamp = _stamp(q.observed_at_ist)
+        if ((q.contract_id, q.observed_at_ist) in seen
+            or stamp.date().isoformat() != master.trading_date or stamp > recorded
+            or stamp.date().isoformat() > keys[q.contract_id].expiry_date
+            or any(type(v) is not int or not 0 <= v <= 10**12 for v in (
+                q.bid_paise, q.ask_paise, q.volume, q.open_interest))
+            or not 0 < q.bid_paise <= q.ask_paise <= 3 * q.bid_paise
+            or q.bid_paise % keys[q.contract_id].tick_size_paise
+            or q.ask_paise % keys[q.contract_id].tick_size_paise):
+            raise Stage113Blocked("Malformed or duplicate dataset quote")
+        seen.add((q.contract_id, q.observed_at_ist))
+        stamps.append(stamp)
+    if dataset.first_asof_ist != min(stamps).isoformat() or dataset.last_asof_ist != max(stamps).isoformat():
+        raise Stage113Blocked("Dataset receipt clock mismatch")
+    payload = ["STAGE113_LOCAL_CSV_V1", master.master_sha256, asdict(manifest),
+               [asdict(q) for q in sorted(dataset.quote_rows, key=lambda q: (q.observed_at_ist, q.contract_id))]]
+    digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    if digest != dataset.dataset_sha256:
+        raise Stage113Blocked("Dataset receipt digest mismatch")

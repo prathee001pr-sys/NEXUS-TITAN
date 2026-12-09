@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -74,7 +75,7 @@ def test_atomic_single_budget_hold_updates_only_its_own_ledger(tmp_path):
     assert result.held_cents == 100_000
     assert result.remaining_cents == 4_900_000
     assert result.hold_count == 1
-    with sqlite3.connect(tmp_path / "stage53_capital.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "stage53_capital.sqlite3")) as db, db:
         assert db.execute("SELECT COUNT(*) FROM budget_holds").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM budget_events").fetchone()[0] == 1
 
@@ -234,7 +235,7 @@ def test_distinct_concurrent_requests_under_cap_both_commit_safely(tmp_path):
 def test_detects_head_hold_or_event_corruption_and_never_grants_authority(tmp_path, corrupt):
     auth = _authority(tmp_path)
     auth.hold_for_synthetic_research(request_id="A", amount_cents=100_000)
-    with sqlite3.connect(tmp_path / "stage53_capital.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "stage53_capital.sqlite3")) as db, db:
         db.execute(corrupt)
     report = auth.inspect()
     assert not report.local_integrity_verified
@@ -248,7 +249,7 @@ def test_detects_head_hold_or_event_corruption_and_never_grants_authority(tmp_pa
 def test_missing_scope_with_existing_holds_fails_closed(tmp_path):
     auth = _authority(tmp_path)
     auth.hold_for_synthetic_research(request_id="A", amount_cents=500)
-    with sqlite3.connect(tmp_path / "stage53_capital.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "stage53_capital.sqlite3")) as db, db:
         db.execute("DELETE FROM budget_scope")
     assert not auth.inspect().local_integrity_verified
     with pytest.raises(Stage53BudgetBlocked):
@@ -280,7 +281,7 @@ def test_empty_db_file_remains_reusable_only_with_same_policy(tmp_path):
 
 def test_preexisting_table_forged_held_budget_requires_scope(tmp_path):
     db = tmp_path / "stage53_capital.sqlite3"
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("""CREATE TABLE budget_holds (
             request_id TEXT PRIMARY KEY, amount_cents INTEGER NOT NULL,
             seq INTEGER NOT NULL UNIQUE, created_utc TEXT NOT NULL
@@ -313,7 +314,7 @@ def test_audit_hash_chain_is_deterministic_and_distinct_per_event(tmp_path):
     assert second.audit_chain_tip != first.audit_chain_tip
     assert second.revision == 2
     assert second.total_held_cents == 200
-    with sqlite3.connect(tmp_path / "stage53_capital.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "stage53_capital.sqlite3")) as db, db:
         first_hash = db.execute(
             "SELECT event_sha FROM budget_events WHERE seq=1"
         ).fetchone()[0]
@@ -353,3 +354,78 @@ def test_cli_demo_has_no_real_orders_and_correct_budget(tmp_path):
     assert evidence["production_ready"] is False
     assert evidence["cross_database_atomicity_verified"] is False
     assert evidence["independent_risk_veto_enforced"] is False
+
+
+def test_consistent_hash_chain_cannot_bypass_single_hold_cap(tmp_path):
+    from nexus_titan.operations.synthetic_capital_authority import _event_hash
+    auth = _authority(tmp_path)
+    auth.hold_for_synthetic_research(request_id="REQ", amount_cents=1000)
+    amount = 1_000_001
+    prev = "0" * 64
+    tip = _event_hash(1, "REQ", amount, amount, prev)
+    with closing(sqlite3.connect(tmp_path / "stage53_capital.sqlite3")) as db, db:
+        db.execute("UPDATE budget_holds SET amount_cents=?", (amount,))
+        db.execute("UPDATE budget_events SET amount_cents=?,total_held_cents=?,event_sha=?", (amount, amount, tip))
+        db.execute("UPDATE budget_scope SET held_cents=?,chain_tip=?", (amount, tip))
+    assert not auth.inspect().local_integrity_verified
+    with pytest.raises(Stage53BudgetBlocked):
+        auth.hold_for_synthetic_research(request_id="SECOND", amount_cents=1)
+
+
+def test_excluded_ledger_hardlink_is_rejected_before_schema_write(tmp_path):
+    original = tmp_path / 'other.sqlite3'
+    with closing(sqlite3.connect(original)) as db, db:
+        db.execute('CREATE TABLE unrelated (value INTEGER)')
+    alias = tmp_path / 'budget.sqlite3'
+    alias.hardlink_to(original)
+    before = original.read_bytes()
+    with pytest.raises(Stage53BudgetBlocked, match='alias|Hardlink'):
+        Stage53SyntheticCapitalAuthority(db_path=alias, account_id='QA53',
+            starting_cents=5_000_000, excluded_ledger_paths=(original,))
+    assert original.read_bytes() == before
+
+
+def test_running_authority_rejects_replaced_budget_snapshot(tmp_path):
+    auth = _authority(tmp_path)
+    path = tmp_path / 'stage53_capital.sqlite3'
+    original = path.read_bytes()
+    auth.hold_for_synthetic_research(request_id='FIRST', amount_cents=500_000)
+    replacement = tmp_path / 'replacement.sqlite3'
+    replacement.write_bytes(original)
+    replacement.replace(path)
+    assert not auth.inspect().local_integrity_verified
+    with pytest.raises(Stage53BudgetBlocked):
+        auth.hold_for_synthetic_research(request_id='SECOND', amount_cents=500_000)
+    assert path.read_bytes() == original
+
+
+def test_missing_running_budget_never_recreated(tmp_path):
+    auth = _authority(tmp_path)
+    path = tmp_path / 'stage53_capital.sqlite3'
+    path.unlink()
+    assert not auth.inspect().local_integrity_verified
+    assert not path.exists()
+    with pytest.raises(Stage53BudgetBlocked):
+        auth.hold_for_synthetic_research(request_id='SECOND', amount_cents=500_000)
+    assert not path.exists()
+
+
+def test_running_authority_rejects_new_hardlink(tmp_path):
+    auth = _authority(tmp_path)
+    path = tmp_path / 'stage53_capital.sqlite3'
+    alias = tmp_path / 'alias.sqlite3'
+    alias.hardlink_to(path)
+    assert not auth.inspect().local_integrity_verified
+    with pytest.raises(Stage53BudgetBlocked):
+        auth.hold_for_synthetic_research(request_id='SECOND', amount_cents=500_000)
+
+
+def test_relative_budget_path_remains_bound_after_working_directory_change(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    auth = _authority(tmp_path, path=Path('stage53_capital.sqlite3'))
+    other = tmp_path / 'other'
+    other.mkdir()
+    monkeypatch.chdir(other)
+    assert auth.inspect().local_integrity_verified
+    assert auth.hold_for_synthetic_research(request_id='A', amount_cents=100).revision == 1
+    assert not (other / 'stage53_capital.sqlite3').exists()

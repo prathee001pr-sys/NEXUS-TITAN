@@ -92,6 +92,8 @@ def snapshot_guardian_ledger(db_path: str | Path, backup_path: str | Path) -> Ve
     tmp = Path(tmpstr)
     try:
         with closing(_open_readonly(source)) as original:
+            # Pin the integrity check, row count and online backup to one read snapshot.
+            original.execute("BEGIN")
             rows_before = _check_db(original)
             with closing(sqlite3.connect(tmp)) as target:
                 original.backup(target)

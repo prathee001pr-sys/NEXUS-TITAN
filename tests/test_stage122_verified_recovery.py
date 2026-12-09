@@ -145,3 +145,24 @@ def test_sealed_snapshot_rejects_dangling_sidecar_symlink(tmp_path):
     with pytest.raises(PermissionError,match='sidecars'):
         verify_guardian_backup(snap.path,snap.sha256)
     assert sidecar.is_symlink()
+
+
+def test_snapshot_pins_row_count_during_concurrent_commit(tmp_path, monkeypatch):
+    from nexus_titan.operations import stage122_verified_recovery as recovery
+    p = ledger(tmp_path)
+    original_check = recovery._check_db
+    changed = False
+    def check_and_commit(con):
+        nonlocal changed
+        count = original_check(con)
+        if not changed:
+            changed = True
+            with GuardianJobLedger(p) as writer:
+                writer.submit(job_id="concurrent", kind="advisor_refresh", fingerprint=H)
+        return count
+    monkeypatch.setattr(recovery, "_check_db", check_and_commit)
+    result = snapshot_guardian_ledger(p, tmp_path / "snapshot.sqlite")
+    assert changed and result.rows == 1
+    with closing(sqlite3.connect(p)) as active:
+        assert active.execute("SELECT COUNT(*) FROM guardian_research_jobs").fetchone()[0] == 2
+    assert verify_guardian_backup(result.path, result.sha256).rows == 1

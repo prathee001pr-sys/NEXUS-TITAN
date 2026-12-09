@@ -46,8 +46,8 @@ class EvolveHoldoutReceipt:
 def audit_evolve_holdout(points:tuple[ResearchObservation,...],*,candidate:CandidateIntakeReceipt,
                          review:OfflineReviewReceipt,embargo_minutes:int=1440,
                          max_holdout_loss:str='10000')->EvolveHoldoutReceipt:
-    checks={'linked Stage211 research candidate':type(candidate) is CandidateIntakeReceipt and candidate.eligible_for_offline_research is True and not candidate.blockers and type(candidate.candidate_sha256) is str and bool(_SHA.fullmatch(candidate.candidate_sha256)) and _research_only(candidate),
-            'linked Stage212 offline review':type(review) is OfflineReviewReceipt and review.eligible_for_offline_research is True and not review.blockers and type(review.review_sha256) is str and bool(_SHA.fullmatch(review.review_sha256)) and _research_only(review) and review.reviewer_identity_authenticated is False,
+    checks={'linked Stage211 research candidate':type(candidate) is CandidateIntakeReceipt and candidate.eligible_for_offline_research is True and type(candidate.blockers) is tuple and not candidate.blockers and type(candidate.candidate_sha256) is str and bool(_SHA.fullmatch(candidate.candidate_sha256)) and _research_only(candidate),
+            'linked Stage212 offline review':type(review) is OfflineReviewReceipt and review.eligible_for_offline_research is True and type(review.blockers) is tuple and not review.blockers and type(review.review_sha256) is str and bool(_SHA.fullmatch(review.review_sha256)) and _research_only(review) and review.reviewer_identity_authenticated is False,
             'bounded tuples':type(points) is tuple and 4<=len(points)<=10000,
             'valid embargo':type(embargo_minutes) is int and 1<=embargo_minutes<=43200}
     try:

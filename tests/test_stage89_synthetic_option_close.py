@@ -618,3 +618,119 @@ def test_sub_basis_point_realized_loss_vetoes_additional_exposure(tmp_path):
     with pytest.raises(Stage55SyntheticBookBlocked,match="realized drawdown"):
         gateway(env).apply(operation,risk_permit=issue(env,operation))
     assert gateway(env).snapshot() == before
+
+
+@pytest.mark.parametrize(("limits", "message"), [
+    ({"max_drawdown_bps": 1}, "realized drawdown"),
+    ({"max_consecutive_losses": 1}, "closed loss streak"),
+    ({"max_daily_loss_bps": 1}, "realized session loss"),
+])
+@pytest.mark.parametrize("action", ["OPEN", "FILL"])
+def test_replay_rejects_signed_exposure_after_journal_realized_veto(tmp_path, limits, message, action):
+    # Fault-injection fixture: simulate a historical writer that skipped the
+    # local realized-risk check while retaining a valid permit and balances.
+    env = setup(tmp_path, policy=Stage76FOResearchPolicy(**limits))
+    order = opening(env, "bank-next", "BANKNIFTY")
+    if action == "FILL":
+        gateway(env).apply(order, risk_permit=issue(env, order))
+    held = enter(env)
+    close(env, request(env, held, bid=200))
+    before = gateway(env).snapshot()
+    operation = order if action == "OPEN" else SyntheticFOOperation(
+        "FILL", "bank-next-fill", order.order_id, quantity=order.quantity,
+        price_cents=order.price_cents, fee_cents=order.fee_buffer_cents,
+    )
+    permit = issue(env, operation, daily_realized_loss_bps=0, drawdown_bps=0, consecutive_losses=0)
+    with pytest.raises(Stage55SyntheticBookBlocked, match=message):
+        gateway(env).apply(operation, risk_permit=permit)
+    assert gateway(env).snapshot() == before
+    seq = before.journal_revision + 1
+    core = (seq, operation.operation_id, operation.kind, operation.order_id,
+            operation.symbol, operation.quantity, operation.price_cents,
+            operation.fee_cents, operation.fee_buffer_cents, before.journal_tip)
+    tip = _hash_event(core)
+    debit = order.quantity * order.price_cents + order.fee_buffer_cents
+    cash = before.cash_cents - (debit if action == "FILL" else 0)
+    reserved = before.reserved_cents + (debit if action == "OPEN" else -debit)
+    with closing(sqlite3.connect(env['path'])) as db, db:
+        db.execute('INSERT INTO execution_events VALUES (?,?,?,?,?,?,?,?,?,?,?)', (*core, tip))
+        db.execute('INSERT INTO execution_fo_permits VALUES (?,?)', (seq, permit.encode()))
+        db.execute('UPDATE execution_head SET cash_cents=?,reserved_cents=?,revision=?,event_sha=? WHERE singleton=1',
+                   (cash, reserved, seq, tip))
+    assert not env['book'].inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked, match=message):
+        reopen(env)
+
+
+@pytest.mark.parametrize('stopped,revision', [(0, 0), (1, 1)])
+def test_signed_close_proves_minimum_persisted_stop_revision(tmp_path, stopped, revision):
+    env = setup(tmp_path)
+    oid = enter(env)
+    env['book'].set_local_synthetic_kill_switch(active=True, operation_id='stop-first')
+    env['book'].set_local_synthetic_kill_switch(active=True, operation_id='stop-again')
+    close(env, request(env, oid))
+    with closing(sqlite3.connect(env['path'])) as conn, conn:
+        conn.execute('UPDATE execution_local_risk SET stopped=?,risk_revision=?', (stopped, revision))
+    assert not env['book'].inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked, match='risk revision'):
+        reopen(env)
+
+
+def test_protective_closes_at_increasing_stop_revisions_survive_restart(tmp_path):
+    env = setup(tmp_path)
+    oid = enter(env)
+    env['book'].set_local_synthetic_kill_switch(active=True, operation_id='stop-first')
+    close(env, request(env, oid, quantity=25, op='close-first'))
+    env['book'].set_local_synthetic_kill_switch(active=True, operation_id='stop-again')
+    env['book'] = reopen(env)
+    close(env, request(env, oid, op='close-rest'))
+    env['book'] = reopen(env)
+    snapshot = gateway(env).snapshot()
+    assert snapshot.kill_switch_active and snapshot.risk_revision == 2
+    assert snapshot.orders[0].open_quantity == 0
+    check_conservation(snapshot)
+
+
+@pytest.mark.parametrize('limits', [dict(max_drawdown_bps=1), dict(max_daily_loss_bps=1),
+                                    dict(max_consecutive_losses=1)])
+def test_committed_open_and_fill_acknowledge_after_realized_veto(tmp_path, limits):
+    env = setup(tmp_path, policy=Stage76FOResearchPolicy(**limits))
+    op = opening(env, 'original')
+    gateway(env).apply(op, risk_permit=issue(env, op))
+    fill = SyntheticFOOperation('FILL', 'original-fill', op.order_id, quantity=op.quantity,
+                                price_cents=op.price_cents, fee_cents=op.fee_buffer_cents)
+    gateway(env).apply(fill, risk_permit=issue(env, fill))
+    close(env, request(env, op.order_id, bid=200))
+    env['book'] = reopen(env)
+    before = gateway(env).snapshot()
+    assert before.realized_net_pnl_cents < 0
+    for committed in (op, fill):
+        result = gateway(env).apply(committed)
+        assert result.replayed and result.revision == before.journal_revision
+        assert not result.trading_authority
+    new = opening(env, 'new-after-loss', 'BANKNIFTY')
+    with pytest.raises(Stage55SyntheticBookBlocked, match='realized|closed loss'):
+        gateway(env).apply(new, risk_permit=issue(env, new))
+    assert gateway(env).snapshot() == before
+
+
+@pytest.mark.parametrize('limits', [dict(max_daily_loss_bps=1),
+                                    dict(max_drawdown_bps=1),
+                                    dict(max_consecutive_losses=1)])
+def test_stage83_reconciliation_agrees_with_durable_realized_veto(tmp_path, limits):
+    env = setup(tmp_path, policy=Stage76FOResearchPolicy(**limits))
+    research = inspect_stage76_fo_portfolio_risk(packets=env['boundary'].packets,
+        policy=env['boundary'].policy, telemetry=env['telemetry'])
+    assert research.local_research_fence_passed
+    oid = enter(env)
+    assert inspect_stage83_fo_account_reconciliation(env['book'], research).local_budget_screen_passed
+    close(env, request(env, oid, bid=200))
+    env['book'] = reopen(env)
+    snapshot = gateway(env).snapshot()
+    assert env['book'].selected_fo_realized_veto_reasons(snapshot.realized_risk)
+    report = inspect_stage83_fo_account_reconciliation(env['book'], research)
+    assert report.local_single_book_reconciliation_consistent
+    assert not report.local_budget_screen_passed
+    assert not report.paper_order_authorized
+    assert 'LOCAL_JOURNAL_REALIZED_RISK_VETO' in report.blockers
+    assert gateway(env).snapshot() == snapshot

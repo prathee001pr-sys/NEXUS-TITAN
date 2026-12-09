@@ -44,7 +44,7 @@ def reconcile_shadow_orders(
     if len(orders) > 100_000 or len(fills) > 100_000:
         raise ValueError("Shadow batch exceeds bounded evidence size")
 
-    reasons = []
+    reasons = [] if orders else ["no_order_evidence"]
     order_map = {}
     filled = {}
     fill_ids = set()

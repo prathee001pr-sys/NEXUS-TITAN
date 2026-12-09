@@ -7,13 +7,14 @@ and permission policy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import StrEnum
 import math
 from itertools import islice
 from typing import Iterable
 
 from nexus_titan.core.events import Event
-from nexus_titan.core.runtime import CoreRuntime
+from nexus_titan.core.runtime import CoreRuntime, GLOBAL_PAPER_CUTOVER_NOT_VERIFIED
 from nexus_titan.intelligence.consensus import SignalProposal
 from nexus_titan.intelligence.market_state import MarketState
 from nexus_titan.intelligence.specialist_roles import SpecialistEvidence, adapt_specialist_evidence
@@ -43,6 +44,25 @@ from nexus_titan.virtual.order_manager import (
     VirtualAccount,
 )
 from nexus_titan.core.permissions import Action, Decision
+
+
+# The existing market-state builder defaults to 120 seconds. At the
+# legacy staging boundary recheck against the current local clock, not
+# just the historical event-to-ingest delay. This is not feed authentication.
+_MAX_STAGING_STATE_AGE_SECONDS = 120
+
+
+def _fresh_for_legacy_staging(state: MarketState) -> bool:
+    try:
+        event, ingest = state.event_time, state.ingest_time
+        if any(not isinstance(t, datetime) or t.tzinfo is None or t.utcoffset() is None
+               for t in (event, ingest)):
+            return False
+        now = datetime.now(timezone.utc)
+        event, ingest = event.astimezone(timezone.utc), ingest.astimezone(timezone.utc)
+        return event <= ingest <= now and (now - event).total_seconds() <= _MAX_STAGING_STATE_AGE_SECONDS
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return False
 
 
 class MasterCycleStatus(StrEnum):
@@ -254,7 +274,7 @@ class MasterTradingOrchestrator:
 
             if stage_virtual_order:
                 return self._stage_manual_virtual_order(
-                    symbol=symbol, pipeline=pipeline_result, red_team=red_team,
+                    symbol=symbol, state=state, pipeline=pipeline_result, red_team=red_team,
                     execution=execution, risk_request=risk_request,
                     account=virtual_account, instrument_type=instrument_type, target_price=target_price,
                     client_order_id=client_order_id,
@@ -287,7 +307,7 @@ class MasterTradingOrchestrator:
             raise ValueError("execution quantity must be a whole multiple of the approved lot size")
 
     def _stage_manual_virtual_order(
-        self, *, symbol: str, pipeline: PipelineResult, red_team: RedTeamReport,
+        self, *, symbol: str, state: MarketState, pipeline: PipelineResult, red_team: RedTeamReport,
         execution: ExecutionResult, risk_request: RiskRequest,
         account: VirtualAccount | None, instrument_type: str, target_price: float | None, client_order_id: str | None,
     ) -> MasterCycleResult:
@@ -297,7 +317,8 @@ class MasterTradingOrchestrator:
             return self._finish(
                 symbol, MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED, pipeline,
                 red_team, execution, None, None,
-                (f"Core paper-trade permission is {permission.value}; enable it explicitly first.",),
+                ((GLOBAL_PAPER_CUTOVER_NOT_VERIFIED if self.core.settings.environment == "production"
+                  else f"Core paper-trade permission is {permission.value}; enable it explicitly first."),),
             )
         if account.trading_mode is not TradingMode.MANUAL_APPROVAL:
             return self._finish(
@@ -313,6 +334,12 @@ class MasterTradingOrchestrator:
             )
         if instrument_type not in {"EQUITY_DELIVERY", "EQUITY_INTRADAY", "FUTURES", "OPTIONS"}:
             raise ValueError("unsupported virtual instrument_type")
+        if not _fresh_for_legacy_staging(state):
+            return self._finish(
+                symbol, MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED, pipeline,
+                red_team, execution, None, None,
+                ("Market-state freshness at legacy staging boundary is invalid.",),
+            )
         try:
             order = account.submit_order(
                 symbol=symbol,

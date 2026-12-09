@@ -501,8 +501,11 @@ class LearningStore:
             row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (learning_id,)).fetchone()
         if row is None:
             return None
+        tags = json.loads(row["tags_json"])
+        if type(tags) is not list or any(type(tag) is not str for tag in tags):
+            raise ValueError("Learning record tags invalid")
         return LearningRecord(row["learning_id"], row["topic"], row["content"], row["source"],
-                              row["learned_at"], row["confidence"], row["evidence"], tuple(json.loads(row["tags_json"])))
+                              row["learned_at"], row["confidence"], row["evidence"], tuple(tags))
 
     def market_analyst_lineage(self, learning_id: str) -> dict[str, Any]:
         """Read a bounded v2 fit/validate/audit evidence graph in one snapshot.

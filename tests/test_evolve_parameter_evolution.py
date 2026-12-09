@@ -119,3 +119,37 @@ def test_real_runner_through_existing_agent(tmp_path):
     assert not result.artifacts["paper_order_authorized"] and not result.artifacts["live_trading_authorized"]
     context.payload["promote_skill"] = {"proposal_id": "test"}
     assert ExperimentationAgent().run(context).status == "PROMOTION_BLOCKED"
+
+
+@pytest.mark.parametrize("mutation", ["extra_authority", "bool_generation", "bool_scope",
+                                     "extra_review", "bad_evidence", "bad_json", "noncanonical"])
+def test_rehashed_corrupt_checkpoint_blocks_resume(tmp_path, monkeypatch, mutation):
+    import json
+    rows = data()
+    mock_evaluator(monkeypatch)
+    store = LearningStore(tmp_path/"memory.sqlite")
+    settings = opts(rows)
+    first = evo.run_parameter_evolution(store, rows, **settings)
+    trial = first["results"][0]
+    identity = trial["trial_id"]
+    body = json.loads(store.get_learning(identity).content)
+    if mutation == "extra_authority":
+        body["paper_order_authorized"] = True
+    elif mutation == "bool_generation":
+        body["spec"]["generation"] = True
+    elif mutation == "bool_scope":
+        body["scope"]["options"]["use_indian_statutory_costs"] = 1
+    elif mutation == "extra_review":
+        body["review"]["live_trading_authorized"] = True
+    elif mutation == "bad_evidence":
+        body["candidate"].pop("fold_returns_pct")
+    content = evo._json(body)
+    if mutation == "bad_json":
+        content = "{"
+    elif mutation == "noncanonical":
+        content = json.dumps(body, indent=2)
+    with store._connect() as db:
+        db.execute("UPDATE learnings SET content=?, source=? WHERE learning_id=?",
+                   (content, evo._digest(body), identity))
+    with pytest.raises(ValueError, match="checkpoint"):
+        evo.run_parameter_evolution(store, rows, **settings)

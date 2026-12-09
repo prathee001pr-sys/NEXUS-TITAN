@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 import hashlib
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -212,7 +213,7 @@ def test_independent_accounts_share_sqlite_without_sharing_cash(tmp_path):
 def test_tampered_cash_balance_is_detected_on_restart_and_mutations(tmp_path):
     ledger=_db(tmp_path)
     _reserve(ledger)
-    with sqlite3.connect(tmp_path/"shadow.sqlite3") as c:
+    with closing(sqlite3.connect(tmp_path/"shadow.sqlite3")) as c, c:
         c.execute("UPDATE accounts SET cash_cents=cash_cents+999 WHERE account_id='A'")
     with pytest.raises(ResearchLedgerError,match="state does not match"):
         ledger.status()
@@ -222,7 +223,7 @@ def test_tampered_cash_balance_is_detected_on_restart_and_mutations(tmp_path):
 
 def test_tampered_audit_record_is_detected(tmp_path):
     ledger=_db(tmp_path)
-    with sqlite3.connect(tmp_path/"shadow.sqlite3") as c:
+    with closing(sqlite3.connect(tmp_path/"shadow.sqlite3")) as c, c:
         c.execute("UPDATE audit SET payload_json='{}' WHERE account_id='A'")
     with pytest.raises(ResearchLedgerError,match="audit chain corrupted"):
         ledger.verify_integrity()
@@ -355,3 +356,18 @@ def test_huge_finite_cash_and_premium_are_rejected_with_domain_error(tmp_path):
     ledger = _db(tmp_path)
     with pytest.raises(ResearchLedgerError):
         _reserve(ledger, premium=1e150)
+
+
+def test_production_blocks_research_reservation_and_settlement_but_allows_release(tmp_path, monkeypatch):
+    monkeypatch.setenv("TITAN_ENVIRONMENT", "test")
+    ledger = _db(tmp_path)
+    _reserve(ledger)
+    before = ledger.status()
+    monkeypatch.setenv("TITAN_ENVIRONMENT", "production")
+    with pytest.raises(ResearchLedgerError, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        _reserve(ledger, "NEW")
+    with pytest.raises(ResearchLedgerError, match="GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"):
+        _settle(ledger)
+    assert ledger.status() == before
+    ledger.cancel("ONE")
+    assert ledger.status().reserved_cash == 0 and ledger.status().cash_balance == before.cash_balance

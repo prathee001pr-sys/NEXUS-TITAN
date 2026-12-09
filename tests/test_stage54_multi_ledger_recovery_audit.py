@@ -479,3 +479,112 @@ def test_offline_stage54_smoke_is_json_and_honest(tmp_path):
     assert data["crash"]["live_trading_enabled"] is False
     assert data["crash"]["broker_orders_transmitted"] == 0
     assert data["crash"]["combined_available_capital_cents"] is None
+
+
+def test_stale_virtual_handle_cannot_report_flat_capital(tmp_path):
+    from nexus_titan.virtual.order_manager import VirtualAccount
+    session, fence, budget, audit = _setup(tmp_path)
+    config = session._deployment.config
+    other = VirtualAccount(config.account_id, starting_capital=config.starting_capital,
+                           state_dir=config.virtual_state_dir,
+                           approval_authorizer=session._deployment.virtual_account.approval_authorizer)
+    other.adjust_capital(10, 'TOP_UP', reason='Second handle committed', user_confirmed=True)
+    report = audit.inspect()
+    assert report.manual_recovery_required
+    assert not report.virtual_internal_reconciled
+    assert 'VIRTUAL_DURABLE_REVISION_MISMATCH' in report.diagnostic_codes
+    _assert_denied_release(report)
+
+
+def test_durable_revision_change_during_read_only_audit_is_flagged(tmp_path, monkeypatch):
+    from nexus_titan.virtual.order_manager import VirtualAccount
+    session, fence, budget, audit = _setup(tmp_path)
+    config = session._deployment.config
+    other = VirtualAccount(config.account_id, starting_capital=config.starting_capital,
+                           state_dir=config.virtual_state_dir,
+                           approval_authorizer=session._deployment.virtual_account.approval_authorizer)
+    original = budget.inspect
+
+    def move_revision():
+        result = original()
+        other.adjust_capital(10, 'TOP_UP', reason='Second handle raced audit', user_confirmed=True)
+        return result
+
+    monkeypatch.setattr(budget, 'inspect', move_revision)
+    report = audit.inspect()
+    assert report.manual_recovery_required
+    assert not report.virtual_internal_reconciled
+    assert 'VIRTUAL_DURABLE_REVISION_MISMATCH' in report.diagnostic_codes
+    _assert_denied_release(report)
+
+
+def test_removed_virtual_database_is_not_recreated_by_audit(tmp_path):
+    session, fence, budget, audit = _setup(tmp_path)
+    path = session._deployment.virtual_account.durable_store.db_path
+    path.unlink()
+    report = audit.inspect()
+    assert report.manual_recovery_required
+    assert not report.virtual_internal_reconciled
+    assert not path.exists()
+    assert 'VIRTUAL_DURABLE_REVISION_UNVERIFIED' in report.diagnostic_codes
+    _assert_denied_release(report)
+
+
+@pytest.mark.parametrize('book', ['research', 'coordinator', 'budget', 'approval'])
+def test_durable_changes_in_other_books_require_manual_review(tmp_path, monkeypatch, book):
+    session, fence, budget, audit = _setup(tmp_path)
+    original = budget.inspect
+    paths = {'research': tmp_path / 'research.sqlite3',
+             'coordinator': tmp_path / 'coordinator.sqlite3',
+             'approval': tmp_path / 'replay.sqlite3'}
+
+    def race():
+        result = original()
+        if book == 'budget':
+            budget.hold_for_synthetic_research(request_id='QA-RACE-HOLD', amount_cents=100)
+        else:
+            with closing(sqlite3.connect(paths[book])) as db, db:
+                db.execute('CREATE TABLE qa_concurrent_commit (id INTEGER)')
+        return result
+
+    monkeypatch.setattr(budget, 'inspect', race)
+    report = audit.inspect()
+    assert report.manual_recovery_required
+    assert report.recovery_classification == 'INCONSISTENCY_MANUAL_REVIEW'
+    assert f'{book.upper()}_DB_CHANGED_DURING_AUDIT' in report.diagnostic_codes
+    _assert_denied_release(report)
+
+
+def test_removed_research_db_not_recreated_by_audit(tmp_path):
+    session, fence, budget, audit = _setup(tmp_path)
+    path = session._deployment.research_ledger.db_path
+    path.unlink()
+    report = audit.inspect()
+    assert not path.exists()
+    assert report.manual_recovery_required
+    assert not report.research_local_integrity_verified
+    _assert_denied_release(report)
+
+
+def test_coordinator_hardlink_created_after_audit_init_blocks_clean_report(tmp_path):
+    import os
+    session, fence, budget, audit = _setup(tmp_path)
+    os.link(fence._db_path, tmp_path / 'coordinator-alias.sqlite3')
+    report = audit.inspect()
+    assert report.manual_recovery_required
+    assert not report.stage49_coordinator_scope_verified
+    assert 'COORDINATOR_DB_IDENTITY_UNVERIFIED' in report.diagnostic_codes
+    _assert_denied_release(report)
+
+
+def test_replaced_coordinator_with_same_contents_requires_review(tmp_path):
+    session, fence, budget, audit = _setup(tmp_path)
+    replacement = tmp_path / 'replacement.sqlite3'
+    with closing(sqlite3.connect(fence._db_path)) as source, closing(sqlite3.connect(replacement)) as dest:
+        source.backup(dest)
+    replacement.replace(fence._db_path)
+    report = audit.inspect()
+    assert report.manual_recovery_required
+    assert not report.stage49_coordinator_scope_verified
+    assert 'COORDINATOR_DB_IDENTITY_UNVERIFIED' in report.diagnostic_codes
+    _assert_denied_release(report)

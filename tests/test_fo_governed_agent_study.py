@@ -453,3 +453,50 @@ def test_omega_linked_review_integrity_fails_closed(tmp_path, change):
                          (json.dumps(body), _digest(body), identity))
     with pytest.raises(ValueError, match="linked"):
         store.market_analyst_lineage(audit["record_id"])
+
+
+def test_omega_meta_minimax_winner_with_weak_validation_day_is_not_credited():
+    from nexus_titan.research.fo_agent_study import _meta_learning_review
+    # Fitted minimizes the worst-day loss, but pooled wins on day zero.
+    first = ((.25, .05, .24, .10), 60)
+    second = ((.25, .24, .24, .10), 60)
+    good = ((.25, .22, .21, .10), 60)
+    result = _meta_learning_review(_omega_phases([first, second], [good, good]))
+    assert result["selected_method"] == "fitted"
+    assert result["disposition"] == "REJECT"
+    assert not result["selected_method_strictly_better_each_validation_day"]
+    assert result["validation_minimum_daily_gain_vs_alternatives"]["0"] < 0
+
+
+@pytest.mark.parametrize("validation_count,audit_count", [(1, 1), (1, 2), (2, 1)])
+def test_omega_meta_requires_two_days_for_positive_fitted_review(validation_count, audit_count):
+    from nexus_titan.research.fo_agent_study import _meta_learning_review
+    good = ((.25, .22, .21, .10), 60)
+    result = _meta_learning_review(_omega_phases([good]*validation_count, [good]*audit_count))
+    assert result["selected_method"] == "fitted"
+    assert result["disposition"] == "INSUFFICIENT_EVIDENCE"
+    assert not result["minimum_day_coverage_met"]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.01, 1.01, True, "0.1", None])
+@pytest.mark.parametrize("phase", ["validate", "audit"])
+def test_omega_meta_invalid_brier_never_counts_as_evidence(value, phase):
+    from nexus_titan.research.fo_agent_study import _meta_learning_review
+    good = ((.25, .22, .21, .10), 60)
+    phases = _omega_phases([good, good], [good, good])
+    phases[phase]["days"]["0"]["brier"]["fitted"] = value
+    result = _meta_learning_review(phases)
+    assert result["disposition"] == "INSUFFICIENT_EVIDENCE"
+    assert not result["independent_test_verified"]
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("matched,total", [(61,60),(True,60),(60,False),(30.0,60),(60,-1),(29,60)])
+def test_omega_meta_invalid_or_insufficient_counts_never_count(matched, total):
+    from nexus_titan.research.fo_agent_study import _meta_learning_review
+    good = ((.25, .22, .21, .10), 60)
+    phases = _omega_phases([good, good], [good, good])
+    phases["audit"]["days"]["0"].update(matched_calls=matched, total_directional_calls=total)
+    result = _meta_learning_review(phases)
+    assert result["disposition"] == "INSUFFICIENT_EVIDENCE"
+    assert not result["paper_order_authorized"]

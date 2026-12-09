@@ -307,3 +307,36 @@ def test_quoted_partial_fill_must_respect_pinned_lot(tmp_path):
     assert pipeline.gateway.snapshot() == before
     fill_order(env, pipeline, op, qty=25)
     assert pipeline.gateway.snapshot().orders[0].filled_quantity == 25
+
+
+def test_close_after_clock_rollback_cannot_mutate_signed_ledger(tmp_path):
+    env, pipeline = setup(tmp_path)
+    op, _ = open_order(env, pipeline)
+    fill_order(env, pipeline, op)
+    fill_order(env, pipeline, op, fill_id='fill-2')
+    env['clock'][0] += 5
+    close_order(env, pipeline, op.order_id)
+    before = pipeline.gateway.snapshot()
+    env['clock'][0] -= 1
+    with pytest.raises(Stage55SyntheticBookBlocked, match='chronology'):
+        close_order(env, pipeline, op.order_id, operation_id='backdated-close')
+    assert pipeline.gateway.snapshot() == before
+    env['clock'][0] += 1
+    close_order(env, pipeline, op.order_id, operation_id='close-final')
+    assert pipeline.gateway.snapshot().orders[0].open_quantity == 0
+
+
+def test_production_blocks_signed_pipeline_entries_but_preserves_protective_exit(tmp_path, monkeypatch):
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'test')
+    env, pipeline = setup(tmp_path)
+    op, _ = open_order(env, pipeline)
+    fill_order(env, pipeline, op)
+    before = pipeline.gateway.snapshot()
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'production')
+    with pytest.raises(Stage55SyntheticBookBlocked, match='GLOBAL_PAPER_CUTOVER_NOT_VERIFIED'):
+        fill_order(env, pipeline, op, fill_id='blocked')
+    assert pipeline.gateway.snapshot() == before
+    pipeline.cancel(SyntheticFOOperation('CANCEL', 'cancel-rest', op.order_id))
+    close_order(env, pipeline, op.order_id)
+    after = pipeline.gateway.snapshot()
+    assert after.orders[0].open_quantity == 0 and after.reserved_cents == 0

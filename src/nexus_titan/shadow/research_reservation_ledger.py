@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from nexus_titan.cost.charges import IndianCostConfig
 from nexus_titan.core.permissions import Action, Decision, decide
+from nexus_titan.core.config import deployment_paper_entries_blocked, GLOBAL_PAPER_CUTOVER_NOT_VERIFIED
 from nexus_titan.risk.portfolio_risk import PortfolioRiskConfig
 from nexus_titan.data.instrument_master import PointInTimeContractSpec
 from nexus_titan.simulation.options_order_reconciliation import (
@@ -479,6 +480,8 @@ class DurableResearchShadowLedger:
             raise ResearchLedgerError("Reservation exceeds research account bounds")
         with self._transaction() as con:
             self._verify(con)
+            if deployment_paper_entries_blocked():
+                raise ResearchLedgerError(GLOBAL_PAPER_CUTOVER_NOT_VERIFIED)
             ac = con.execute(
                 "SELECT cash_cents,reserved_cents FROM accounts WHERE account_id=?",
                 (self.account_id,),
@@ -550,6 +553,8 @@ class DurableResearchShadowLedger:
             raise ResearchLedgerError("Non-empty simulated event sequence required")
         with self._transaction() as con:
             self._verify(con)
+            if deployment_paper_entries_blocked():
+                raise ResearchLedgerError(GLOBAL_PAPER_CUTOVER_NOT_VERIFIED)
             row = con.execute(
                 "SELECT * FROM reservations WHERE account_id=? AND order_id=?",
                 (self.account_id, oid),
@@ -627,23 +632,26 @@ class DurableResearchShadowLedger:
 
     def status(self) -> ResearchLedgerStatus:
         with self._transaction() as con:
-            audited = self._verify(con)
-            ac = con.execute(
-                "SELECT initial_cents,cash_cents,reserved_cents FROM accounts WHERE account_id=?",
-                (self.account_id,),
-            ).fetchone()
-            counts = {r["status"]: r["n"] for r in con.execute(
-                "SELECT status, COUNT(*) AS n FROM reservations WHERE account_id=? GROUP BY status",
-                (self.account_id,),
-            )}
-            inventory = tuple((r["instrument_key"], r["quantity"]) for r in con.execute(
-                "SELECT instrument_key,quantity FROM inventory WHERE account_id=? ORDER BY instrument_key",
-                (self.account_id,),
-            ))
-            return ResearchLedgerStatus(
-                self.account_id, ac["initial_cents"] / 100, ac["cash_cents"] / 100,
-                ac["reserved_cents"] / 100,
-                (ac["cash_cents"] - ac["reserved_cents"]) / 100,
-                counts.get("OPEN", 0), counts.get("CLOSED", 0), counts.get("CANCELLED", 0),
-                inventory, audited,
-            )
+            return self._status_from_connection(con)
+
+    def _status_from_connection(self, con) -> ResearchLedgerStatus:
+        audited = self._verify(con)
+        ac = con.execute(
+            "SELECT initial_cents,cash_cents,reserved_cents FROM accounts WHERE account_id=?",
+            (self.account_id,),
+        ).fetchone()
+        counts = {r["status"]: r["n"] for r in con.execute(
+            "SELECT status, COUNT(*) AS n FROM reservations WHERE account_id=? GROUP BY status",
+            (self.account_id,),
+        )}
+        inventory = tuple((r["instrument_key"], r["quantity"]) for r in con.execute(
+            "SELECT instrument_key,quantity FROM inventory WHERE account_id=? ORDER BY instrument_key",
+            (self.account_id,),
+        ))
+        return ResearchLedgerStatus(
+            self.account_id, ac["initial_cents"] / 100, ac["cash_cents"] / 100,
+            ac["reserved_cents"] / 100,
+            (ac["cash_cents"] - ac["reserved_cents"]) / 100,
+            counts.get("OPEN", 0), counts.get("CLOSED", 0), counts.get("CANCELLED", 0),
+            inventory, audited,
+        )

@@ -64,14 +64,21 @@ class MarketRegimeDetector:
     def classify(self, candles: list[dict[str, float]]) -> MarketRegime:
         if len(candles) < self.lookback + 1:
             return MarketRegime("UNKNOWN", 0.0, 0.0, len(candles))
-        closes = [float(c["close"]) for c in candles[-(self.lookback + 1):]]
-        if any(not math.isfinite(v) or v <= 0 for v in closes):
-            raise ValueError("Regime detection requires finite positive close prices.")
+        raw = [c["close"] for c in candles[-(self.lookback + 1):]]
+        if any(type(v) not in (int, float) or not 0 < v <= 1e15 for v in raw):
+            raise ValueError("Regime detection requires bounded finite positive numeric close prices.")
+        closes = [float(v) for v in raw]
         trend = (closes[-1] / closes[0] - 1.0) * 100.0
         returns = [(closes[i] / closes[i - 1] - 1.0) * 100.0 for i in range(1, len(closes))]
+        if not math.isfinite(trend) or any(not math.isfinite(v) for v in returns):
+            raise ValueError("Non-finite regime return calculation.")
         mean = sum(returns) / len(returns)
+        if not math.isfinite(mean) or any(abs(v - mean) > 1e150 for v in returns):
+            raise ValueError("Regime variance exceeds numeric bounds.")
         variance = sum((v - mean) ** 2 for v in returns) / len(returns)
         volatility = math.sqrt(variance)
+        if not math.isfinite(volatility):
+            raise ValueError("Non-finite regime volatility calculation.")
         if volatility >= self.high_volatility_threshold_pct:
             regime = "HIGH_VOLATILITY"
         elif trend >= self.trend_threshold_pct:
@@ -155,13 +162,22 @@ class StrategyEvidenceRegistry:
         source = f"evolve-cohort:{digest}"
         items = []
         for row in leaderboard:
-            count = int(row.get("total_trades", 0) or 0)
-            key = str(row.get("strategy", "")).strip()
+            if not isinstance(row, Mapping):
+                raise ValueError("Strategy leaderboard rows must be mappings.")
+            count = row.get("total_trades", 0)
+            key = row.get("strategy", "")
+            if type(count) is not int or not 0 <= count <= 10_000_000:
+                raise ValueError("Strategy trade count must be a bounded non-negative integer.")
+            if type(key) is not str or len(key) > 1000:
+                raise ValueError("Strategy key must be bounded text.")
+            key = key.strip()
+            if count and not key:
+                raise ValueError("Strategy key required for nonzero trade count.")
             if key and count >= 1:
                 identity = f"{source}:{key}"
                 items.append(self._observation(
-                    key, regime, count, float(row.get("return_pct", 0.0)),
-                    float(row.get("max_drawdown_pct", 0.0)), row.get("sharpe_ratio"), source, identity,
+                    key, regime, count, row.get("return_pct", 0.0),
+                    row.get("max_drawdown_pct", 0.0), row.get("sharpe_ratio"), source, identity,
                 ))
         added = 0
         with self._connect() as db:
@@ -193,7 +209,16 @@ class StrategyEvidenceRegistry:
                 MAX(max_drawdown_pct),
                 SUM(COALESCE(sharpe_ratio, 0) * observations) / SUM(observations)
                 FROM strategy_regime_evidence
-                WHERE regime=? AND source NOT GLOB 'evolve-cycle:*' GROUP BY strategy_key""",
+                WHERE regime=? AND source NOT GLOB 'evolve-cycle:*' GROUP BY strategy_key
+                HAVING SUM(CASE WHEN
+                    typeof(observations) != 'integer' OR observations NOT BETWEEN 1 AND 10000000
+                    OR typeof(net_return_pct) NOT IN ('integer','real')
+                    OR net_return_pct NOT BETWEEN -1e12 AND 1e12
+                    OR typeof(max_drawdown_pct) NOT IN ('integer','real')
+                    OR max_drawdown_pct NOT BETWEEN 0 AND 1e12
+                    OR (sharpe_ratio IS NOT NULL AND (typeof(sharpe_ratio) NOT IN ('integer','real')
+                        OR sharpe_ratio NOT BETWEEN -1e12 AND 1e12))
+                    THEN 1 ELSE 0 END) = 0""",
                 (regime.strip().upper(),)).fetchall()
         eligible = []
         for key, count, avg_return, worst_dd, avg_sharpe in rows:

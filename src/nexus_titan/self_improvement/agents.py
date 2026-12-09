@@ -20,15 +20,19 @@ from typing import Any, Mapping
 from .adaptive import MarketRegimeDetector, StrategyEvidenceRegistry
 from .code_proposals import CodeChangeProposalManager
 from .decision_alternatives import decision_source_lineage, review_decision_alternatives
+from .decision_memory import decision_review_lineage
 from .engine import TitanEvolveEngine
 from .experimentation import StrategyExperimentRunner
 from .frozen_holdout import evaluate_frozen_holdout, freeze_holdout_candidate
 from .parameter_evolution import run_parameter_evolution
 from .research_campaign import run_research_campaign
+from .strategy_discovery import run_strategy_discovery
 from .research_sources import ResearchDocument, ResearchIngestionService
 from .llm_provider import OpenAICompatibleProvider
 from .llm_research import LLMResearchService
 from .agent_creation import AgentCreationEngine
+from nexus_titan.intelligence.specialist_performance import evaluate_specialist_performance
+from nexus_titan.intelligence.adaptive_specialists import evaluate_adaptive_specialists
 
 
 _FO_RESEARCH_OPERATIONS = {
@@ -38,6 +42,8 @@ _FO_RESEARCH_OPERATIONS = {
                           "Results are selection evidence, not independent validation."),
     "parameter_evolution": (run_parameter_evolution, "Bounded parameter evolution checkpointed.",
                             "Adaptive selection on reused data is not independent validation."),
+    "strategy_discovery": (run_strategy_discovery, "Multi-family strategy discovery checkpointed.",
+                           "Family-local candidates require separate frozen holdout review."),
     "freeze_holdout": (freeze_holdout_candidate, "Candidate freeze reviewed.",
                        "A completed discovery campaign with an eligible candidate is required to freeze a plan."),
     "frozen_holdout": (evaluate_frozen_holdout, "Frozen candidate holdout review completed.",
@@ -165,6 +171,8 @@ class LearningMemoryAgent(SpecialistAgent):
         lineage = None
         if isinstance(lineage_id, str) and lineage_id.startswith("fo-decision-source:"):
             lineage = decision_source_lineage(context.engine.store, lineage_id)
+        elif isinstance(lineage_id, str) and lineage_id.startswith("fo-decision-review:"):
+            lineage = decision_review_lineage(context.engine.store, lineage_id)
         elif lineage_id is not None:
             lineage = context.engine.store.market_analyst_lineage(lineage_id)
         item = context.get("learning_record")
@@ -195,6 +203,20 @@ class SelfAnalysisAgent(SpecialistAgent):
     purpose = "Identify measurable performance weaknesses, classify market regime, and record post-mortem evidence."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        adaptive = context.get("adaptive_specialist_review")
+        if adaptive is not None:
+            if set(context.payload) != {"adaptive_specialist_review"}:
+                raise ValueError("Adaptive specialist review must be isolated.")
+            report = evaluate_adaptive_specialists(adaptive)
+            return self.outcome("RESEARCH_ONLY", "Historical adaptive specialist policy evaluated.",
+                                tuple(report["limitations"]), report)
+        review = context.get("specialist_performance_review")
+        if review is not None:
+            if context.get("performance_metrics") is not None:
+                raise ValueError("Specialist performance review must be isolated from strategy metrics.")
+            report = evaluate_specialist_performance(review)
+            return self.outcome("RESEARCH_ONLY", "Matched specialist performance evaluated.",
+                                tuple(report["limitations"]), report)
         metrics = context.get("performance_metrics")
         if not isinstance(metrics, Mapping):
             return self.outcome("IDLE", "No performance metrics supplied for self-analysis.")
@@ -204,6 +226,13 @@ class SelfAnalysisAgent(SpecialistAgent):
         expectancy = metrics.get("expectancy")
         alpha = metrics.get("alpha_pct")
         trades = metrics.get("total_trades", 0)
+        if type(trades) is not int or not 0 <= trades <= 10_000_000:
+            raise ValueError("Self-analysis requires a bounded integer trade count.")
+        for value in (pf, dd, expectancy, alpha):
+            if value is not None and (type(value) not in (int, float) or not -1e12 <= value <= 1e12):
+                raise ValueError("Self-analysis requires bounded finite numeric metrics.")
+        if (pf is not None and pf < 0) or (dd is not None and dd < 0):
+            raise ValueError("Self-analysis requires non-negative profit factor and drawdown.")
         if pf is not None and float(pf) < 1.0:
             issues.append("Profit factor below 1.0: strategy loses more than it earns before further validation.")
         if dd is not None and float(dd) > 5.0:
@@ -226,7 +255,7 @@ class SelfAnalysisAgent(SpecialistAgent):
             leaderboard = context.get("strategy_leaderboard")
             if isinstance(leaderboard, list) and regime.name != "UNKNOWN":
                 regime_observations_recorded = registry.record_cycle(
-                    regime.name, candles, [row for row in leaderboard if isinstance(row, Mapping)],
+                    regime.name, candles, leaderboard,
                 )
                 regime_recommendation = asdict(registry.recommend(regime.name, min_observations=30))
         post_mortem_learning_ids = []
@@ -597,6 +626,10 @@ class EvolutionAgentCoordinator:
     def run_cycle(self, payload: Mapping[str, Any] | None = None,
                   project_root: str | Path | None = None) -> list[AgentOutcome]:
         cycle_payload = dict(payload or {})
+        if "adaptive_specialist_review" in cycle_payload and (
+                set(cycle_payload) != {"adaptive_specialist_review"}
+                or cycle_payload["adaptive_specialist_review"] is None):
+            raise ValueError("Adaptive specialist review must be isolated.")
         root = Path(project_root).resolve() if project_root else None
         isolated = bool(fo_research_operations(cycle_payload))
         context = EvolutionAgentContext(self.engine, {} if isolated else cycle_payload, root,
@@ -629,32 +662,80 @@ class EvolutionAgentCoordinator:
         context.shared["final_outcomes"] = outcomes
         return outcomes
 
-    def run_improvement_review(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """Dispatch only the three existing local review operations.
-
-        This deliberately bypasses the general agent cycle: diagnostics cannot
-        trigger model calls, skill/code proposals, or changes to the roster.
-        Requests cannot supply an agent implementation or change risk settings.
-        """
+    @staticmethod
+    def validate_improvement_review(request: Mapping[str, Any]) -> str:
+        """Validate a bounded review request before opening writable persistence."""
         if not isinstance(request, Mapping):
             raise ValueError("A specialist review request must be a mapping")
         operation = request.get("operation")
+        if operation in ("health", "checkpoint", "research_priority"):
+            allowed = {"operation", "window"}
+            if operation == "research_priority":
+                allowed.add("limit")
+                limit = request.get("limit", 5)
+                if type(limit) is not int or not 1 <= limit <= 24:
+                    raise ValueError("Research priority limit must be 1 to 24")
+            window = request.get("window", 30)
+            if set(request) - allowed or type(window) is not int or not 1 <= window <= 100:
+                raise ValueError("Invalid specialist review fields or window")
+        elif operation == "decision_lineage":
+            if set(request) == {"operation", "source_id"}:
+                identity, pattern = request["source_id"], r"fo-decision-source:[0-9a-f]{64}"
+            elif set(request) == {"operation", "learning_id"}:
+                identity, pattern = request["learning_id"], r"fo-decision-review:[0-9a-f]{64}"
+            else:
+                raise ValueError("Decision lineage requires exactly one archived ID")
+            if type(identity) is not str or re.fullmatch(pattern, identity) is None:
+                raise ValueError("Canonical decision lineage ID required")
+        elif operation in ("market_analyst_lineage", "evaluate"):
+            pattern = r"[0-9a-f]{64}" if operation == "market_analyst_lineage" else r"specialist-review:[0-9a-f]{64}"
+            if (set(request) != {"operation", "learning_id"}
+                    or type(request["learning_id"]) is not str
+                    or re.fullmatch(pattern, request["learning_id"]) is None):
+                raise ValueError("Canonical archived learning ID required")
+        else:
+            raise ValueError("Unsupported specialist review operation")
+        return operation
+
+    def research_priority(self, *, window: int = 30, limit: int = 5) -> dict[str, Any]:
+        """Bound the human review queue, without scheduling or disabling specialists.
+
+        Existing failure severity always takes precedence. Governance specialists
+        receive priority only within equal severity. The audit snapshot pins
+        local operational observations, not trading skill or market forecasts.
+        """
+        self.validate_improvement_review({"operation": "research_priority", "window": window, "limit": limit})
+        report = self.health_report(window=window)
+        governance = {"QUALITY_ASSURANCE", "ADVERSARIAL_RED_TEAM", "VALIDATION_PROMOTION"}
+        ordered = sorted(report["research_review_backlog"], key=lambda task: (
+            task["priority"], task["agent_id"] not in governance, task["agent_id"], task["action"]))
+        tasks = [{**task, "audit_window_sha256": report["agents"][task["agent_id"]]["audit_window_sha256"]}
+                 for task in ordered]
+        return {"schema": "titan.evolve.research-priority.v1", "window_per_agent": window,
+                "limit": limit, "selected_tasks": tasks[:limit], "deferred_tasks": tasks[limit:],
+                "total_tasks": len(tasks), "specialist_roster": list(self.agent_ids),
+                "scope": "human operational review queue only; not market-regime or execution routing",
+                "automatic_agent_mutation_authorized": False, "strategy_promotion_authorized": False,
+                "paper_order_authorized": False, "live_trading_authorized": False}
+
+    def run_improvement_review(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Dispatch only bounded local reviews; no model calls or agent cycle."""
+        operation = self.validate_improvement_review(request)
         if operation in ("health", "checkpoint"):
-            if set(request) - {"operation", "window"}:
-                raise ValueError("Unexpected specialist review request fields")
             window = request.get("window", 30)
             result = (self.health_report(window=window) if operation == "health"
                       else self.checkpoint_improvement_review(window=window))
+        elif operation == "research_priority":
+            result = self.research_priority(window=request.get("window", 30), limit=request.get("limit", 5))
         elif operation == "decision_lineage":
-            if set(request) != {"operation", "source_id"}:
-                raise ValueError("Decision lineage requires one archived source ID")
-            result = decision_source_lineage(self.engine.store, request["source_id"])
-        elif operation == "evaluate":
-            if set(request) != {"operation", "learning_id"}:
-                raise ValueError("Evaluation requires one archived review ID")
+            if "source_id" in request:
+                result = decision_source_lineage(self.engine.store, request["source_id"])
+            else:
+                result = decision_review_lineage(self.engine.store, request["learning_id"])
+        elif operation == "market_analyst_lineage":
+            result = self.engine.store.market_analyst_lineage(request["learning_id"])
+        else:  # validated evaluate operation
             result = self.evaluate_improvement_review(request["learning_id"])
-        else:
-            raise ValueError("Unsupported specialist review operation")
         return {
             "schema": "titan.evolve.isolated-review.v1",
             "operation": operation, "result": result,

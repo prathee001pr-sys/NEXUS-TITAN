@@ -242,3 +242,65 @@ def test_wrong_telemetry_shape_refused_even_with_valid_mac(tmp_path):
     with pytest.raises(Stage55SyntheticBookBlocked):
         execute(env,op,forged)
     assert env["book"].inspect().revision==0
+
+
+def test_replay_rejects_valid_mac_with_regressed_evidence_time(tmp_path):
+    env = environment(tmp_path)
+    env['clock'][0] += 5
+    first, second = opening(env), opening(env, 'order-b', 'BANKNIFTY')
+    execute(env, first, issue(env, first))
+    permit = issue(env, second)
+    execute(env, second, permit)
+    # A valid MAC alone does not prove chronological journal consistency.
+    changed = resign(env, permit, issued_epoch=permit.issued_epoch-1,
+                     expires_epoch=permit.expires_epoch-1)
+    with closing(sqlite3.connect(env['path'])) as db, db:
+        db.execute('UPDATE execution_fo_permits SET permit_json=? WHERE seq=2', (changed.encode(),))
+    assert not env['book'].inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked, match='chronology'):
+        env['book'].snapshot_local_synthetic_portfolio()
+
+
+@pytest.mark.parametrize('stopped,revision', [(0, 1), (1, 0)])
+def test_selected_stop_state_must_match_one_way_revision(tmp_path, stopped, revision):
+    env = environment(tmp_path)
+    with closing(sqlite3.connect(env['path'])) as conn, conn:
+        conn.execute('UPDATE execution_local_risk SET stopped=?,risk_revision=?', (stopped, revision))
+    assert not env['book'].inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked, match='risk state'):
+        reopen(env)
+    with pytest.raises(Stage55SyntheticBookBlocked, match='risk state'):
+        env['book'].snapshot_local_synthetic_portfolio()
+
+
+def test_replay_rejects_signed_entry_with_post_stop_revision(tmp_path):
+    env = environment(tmp_path)
+    op = opening(env)
+    permit = issue(env, op)
+    execute(env, op, permit)
+    env['book'].set_local_synthetic_kill_switch(active=True, operation_id='stop')
+    inconsistent = resign(env, permit, risk_revision=1)
+    with closing(sqlite3.connect(env['path'])) as conn, conn:
+        conn.execute('UPDATE execution_fo_permits SET permit_json=? WHERE seq=1',
+                     (inconsistent.encode(),))
+    assert not env['book'].inspect().local_integrity_verified
+    with pytest.raises(Stage55SyntheticBookBlocked, match='entry risk revision'):
+        reopen(env)
+
+
+def test_production_signed_entry_cannot_override_deployment_stop_and_retry_is_read_only(tmp_path, monkeypatch):
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'test')
+    env = environment(tmp_path)
+    op = opening(env)
+    permit = issue(env, op)
+    execute(env, op, permit)
+    fill = SyntheticFOOperation('FILL', 'fill-new', op.order_id, quantity=5, price_cents=550)
+    fill_permit = issue(env, fill)
+    before = env['book'].inspect()
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'production')
+    assert execute(env, op, permit).replayed
+    with pytest.raises(Stage55SyntheticBookBlocked, match='GLOBAL_PAPER_CUTOVER_NOT_VERIFIED'):
+        execute(env, fill, fill_permit)
+    assert env['book'].inspect() == before
+    cancel = SyntheticFOOperation('CANCEL', 'cancel-a', op.order_id)
+    assert execute(env, cancel).open_reserved_cents == 0

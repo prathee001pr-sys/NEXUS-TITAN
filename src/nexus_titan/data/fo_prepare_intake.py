@@ -10,6 +10,8 @@ import json
 import math
 from pathlib import Path
 
+from nexus_titan.cost.charges import IndianCostConfig, validate_indian_cost_config
+from nexus_titan.data.fo_manifest import iso_date, parse_manifest_bytes
 from nexus_titan.data.fo_session_pair_audit import audit_fo_session_pair, _parse_master
 from nexus_titan.data.fo_vendor_sample_screen import REQUIRED, VendorSampleBlocked
 
@@ -103,10 +105,13 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
              and _ref(costs["version"]) and _ref(costs["source_reference"]),
              "Explicit cost schedule required")
     try:
-        cost_start=date.fromisoformat(costs["effective_from"])
-        cost_end=date.fromisoformat(costs["effective_to"])
+        cost_start=iso_date(costs["effective_from"])
+        cost_end=iso_date(costs["effective_to"])
+        validate_indian_cost_config(IndianCostConfig(
+            version=costs["version"], effective_date=costs["effective_from"],
+            **{k: costs[k] for k in COST_KEYS - {"version", "source_reference", "effective_from", "effective_to"}}))
     except (ValueError,TypeError) as exc:
-        raise VendorSampleBlocked("Invalid cost dates") from exc
+        raise VendorSampleBlocked("Invalid indicative cost schedule") from exc
     _require(cost_start<=session_date<=cost_end,"Cost schedule not effective")
     _require(all(type(costs[k]) in (int,float) and 0<=costs[k]<=10**9
                  and math.isfinite(costs[k]) for k in COST_KEYS-{"version","source_reference","effective_from","effective_to"}),
@@ -115,7 +120,7 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     _require(type(holidays) is list and len(holidays)<=3660
              and all(type(x) is str for x in holidays),"Explicit calendar declaration required")
     try:
-        holiday_days=[date.fromisoformat(x) for x in holidays]
+        holiday_days=[iso_date(x) for x in holidays]
     except ValueError as exc:
         raise VendorSampleBlocked("Invalid holiday date") from exc
     _require(session_date.weekday()<5 and session_date not in holiday_days,"Declared session closed")
@@ -215,11 +220,41 @@ def prepare_fo_intake(futures, options, master, *, futures_mapping, options_mapp
     return files
 
 
-_PREPARED_NAMES=frozenset((
-    "future/future.csv","options/chain_0.csv","options/chain_1.csv",
-    "future.json","options.json","depth.json","replay.json","intake.json",
-    "preparation-evidence.json",
-))
+PREPARED_FILE_BUDGETS = {
+    "future/future.csv": 2_000_000,
+    "options/chain_0.csv": 8 * 1024 * 1024,
+    "options/chain_1.csv": 8 * 1024 * 1024,
+    **{name: 128 * 1024 for name in ("future.json", "options.json", "depth.json", "replay.json", "intake.json")},
+}
+_PREPARED_NAMES = frozenset((*PREPARED_FILE_BUDGETS, "preparation-evidence.json"))
+UNCLASSIFIED = "UNCLASSIFIED_LOCAL_REPLAY"
+
+
+def preparation_source_class(evidence):
+    source_class = evidence.get("source_class", UNCLASSIFIED)
+    if (type(source_class) is not str or source_class not in (*DECLARED_SOURCE_CLASSES, UNCLASSIFIED)
+            or evidence.get("source_class_authenticated", False) is not False):
+        raise ValueError("Invalid replay preparation source class")
+    return source_class
+
+
+def validate_preparation_evidence(evidence):
+    """Shared offline scope and fixed inventory gate. Hashes do not authenticate source."""
+    if (type(evidence) is not dict or evidence.get("schema") != "titan.fo.preparation-evidence.v1"
+            or evidence.get("status") != "PREPARED_UNVERIFIED_RESEARCH_ONLY"
+            or any(evidence.get(k) is not False for k in (
+                "depth_independently_authenticated", "official_contract_metadata_verified",
+                "license_verified", "real_replay_verified", "paper_order_authorized", "live_trading_authorized"))
+            or type(evidence.get("broker_orders_transmitted")) is not int
+            or evidence["broker_orders_transmitted"] != 0):
+        raise ValueError("Preparation evidence scope mismatch")
+    preparation_source_class(evidence)
+    hashes = evidence.get("generated_sha256")
+    if (type(hashes) is not dict or set(hashes) != set(PREPARED_FILE_BUDGETS)
+            or any(type(v) is not str or len(v) != 64 or any(c not in "0123456789abcdef" for c in v)
+                   for v in hashes.values())):
+        raise ValueError("Unexpected generated file inventory")
+    return hashes
 
 
 def write_prepared_bundle(output, files):
@@ -236,6 +271,15 @@ def write_prepared_bundle(output, files):
     _require(isinstance(output,Path) and not output.exists() and not output.is_symlink()
              and not any(p.is_symlink() for p in output.parents),
              "New private output directory required")
+    # Snapshot the mapping before validation and writes (payload bytes are immutable).
+    files = dict(files)
+    try:
+        hashes = validate_preparation_evidence(parse_manifest_bytes(files["preparation-evidence.json"]))
+        for name, budget in PREPARED_FILE_BUDGETS.items():
+            if len(files[name]) > budget or _sha(files[name]) != hashes[name]:
+                raise ValueError("Prepared input budget or digest mismatch")
+    except (ValueError, TypeError, KeyError) as exc:
+        raise VendorSampleBlocked("Invalid prepared bundle evidence or payload") from exc
     created_files=[]
     created_dirs=[]
     output.mkdir(mode=0o700)

@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 
 import pytest
 
@@ -219,5 +220,73 @@ def test_master_complete_configured_roster_still_requires_risk_and_redteam():
             expected_edge_bps=10)
         assert rejected.status is MasterCycleStatus.RED_TEAM_VETO
         assert rejected.execution is None and not rejected.order_submitted
+    finally:
+        orchestrator.close()
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_production_never_stages_into_legacy_account(tmp_path, strict):
+    core = CoreRuntime(settings=Settings(environment="production", paper_trading_enabled=True))
+    account = VirtualAccount("PRODUCTION-NO-GO", 50_000, state_dir=tmp_path,
+                             strict_paper_mode=strict, trading_mode=TradingMode.MANUAL_APPROVAL,
+                             approval_authorizer=lambda *_: True)
+    orchestrator = MasterTradingOrchestrator(core=core)
+    args = dict(state=valid_state(), proposals=proposals(), risk_request=risk_request(),
+                execution_request=execution_request(), expected_edge_bps=20)
+    try:
+        before = account.dashboard_account_snapshot()
+        result = orchestrator.run_cycle(**args, virtual_account=account, stage_virtual_order=True)
+        assert result.status is MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED
+        assert "GLOBAL_PAPER_CUTOVER_NOT_VERIFIED" in result.reasons[0]
+        assert not result.order_submitted and not result.live_trading_enabled
+        assert account.orders == {}
+        assert account.dashboard_account_snapshot() == before
+        assert orchestrator.run_cycle(**args).status is MasterCycleStatus.SHADOW_FILL_SIMULATED
+    finally:
+        core.close()
+
+
+@pytest.mark.parametrize("defect", ["expired", "future", "naive", "reversed"])
+def test_legacy_staging_rechecks_state_age_at_mutation_boundary(defect):
+    core = CoreRuntime(settings=Settings(paper_trading_enabled=True))
+    account = VirtualAccount("STATE-TIME-REVIEW", 50_000, trading_mode=TradingMode.MANUAL_APPROVAL)
+    state = valid_state()
+    if defect == "expired":
+        state = replace(state, event_time=state.event_time-timedelta(minutes=3),
+                        ingest_time=state.ingest_time-timedelta(minutes=3))
+    elif defect == "future":
+        state = replace(state, event_time=state.event_time+timedelta(minutes=3),
+                        ingest_time=state.ingest_time+timedelta(minutes=3))
+    elif defect == "naive":
+        state = replace(state, event_time=state.event_time.replace(tzinfo=None))
+    else:
+        state = replace(state, ingest_time=state.event_time-timedelta(seconds=1))
+    args = dict(state=state, proposals=proposals(), risk_request=risk_request(),
+                execution_request=execution_request(), expected_edge_bps=20)
+    try:
+        orchestrator = MasterTradingOrchestrator(core=core)
+        result = orchestrator.run_cycle(**args, virtual_account=account, stage_virtual_order=True)
+        assert result.status is MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED
+        assert "freshness" in result.reasons[0]
+        assert account.orders == {}
+        # Historical research can still replay the supplied snapshot, without mutation.
+        assert orchestrator.run_cycle(**args).status is MasterCycleStatus.SHADOW_FILL_SIMULATED
+    finally:
+        core.close()
+
+
+def test_environment_loaded_default_master_denies_staging_but_preserves_shadow(monkeypatch):
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'production')
+    monkeypatch.setenv('TITAN_PAPER_TRADING_ENABLED', 'true')
+    account = VirtualAccount('ENV-MASTER', 50_000, trading_mode=TradingMode.MANUAL_APPROVAL)
+    orchestrator = MasterTradingOrchestrator()
+    try:
+        args = dict(state=valid_state(), proposals=proposals(), risk_request=risk_request(),
+                    execution_request=execution_request(), expected_edge_bps=20)
+        result = orchestrator.run_cycle(**args, virtual_account=account, stage_virtual_order=True)
+        assert result.status is MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED
+        assert result.reasons == ('GLOBAL_PAPER_CUTOVER_NOT_VERIFIED',)
+        assert account.orders == {}
+        assert orchestrator.run_cycle(**args).status is MasterCycleStatus.SHADOW_FILL_SIMULATED
     finally:
         orchestrator.close()

@@ -261,3 +261,68 @@ def test_pinned_runner_blocks_linked_file(tmp_path):
         pytest.skip("symlinks unavailable")
     with pytest.raises(ValueError,match="Linked path"):
         run_prepared_replay(tmp_path,expected_evidence_sha256=digest)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('brokerage_flat_cap', 0), ('gst_pct', 101), ('brokerage_pct', 101),
+    ('sebi_per_crore', 10_000_001), ('version', 'v' * 81),
+    ('effective_from', '20261101'), ('effective_to', '20261105'),
+    ('stt_options_sell_pct', True), ('stamp_duty_options_pct', float('nan')),
+])
+def test_invalid_cost_schedule_blocked_before_preparation(field, value):
+    a = inputs()
+    a['plan']['cost_schedule'][field] = value
+    with pytest.raises(VendorSampleBlocked, match='cost schedule'):
+        prepare_fo_intake(**a)
+
+
+@pytest.mark.parametrize('name', ['future/future.csv', 'options/chain_0.csv', 'depth.json', 'replay.json', 'intake.json'])
+def test_writer_blocks_mutated_payload_without_creating_directory(tmp_path, name):
+    from nexus_titan.data.fo_prepare_intake import write_prepared_bundle
+    files = prepare_fo_intake(**inputs())
+    files[name] += b'\n'
+    root = tmp_path / 'candidate'
+    with pytest.raises(VendorSampleBlocked, match='evidence or payload'):
+        write_prepared_bundle(root, files)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize('field,value', [
+    ('live_trading_authorized', True), ('broker_orders_transmitted', False),
+    ('source_class_authenticated', True), ('source_class', 'LIVE'),
+    ('license_verified', True), ('generated_sha256', {}),
+])
+def test_writer_rejects_false_evidence_scope(tmp_path, field, value):
+    from nexus_titan.data.fo_prepare_intake import write_prepared_bundle
+    files = prepare_fo_intake(**inputs())
+    evidence = json.loads(files['preparation-evidence.json'])
+    evidence[field] = value
+    files['preparation-evidence.json'] = json.dumps(evidence).encode()
+    root = tmp_path / 'candidate'
+    with pytest.raises(VendorSampleBlocked, match='evidence or payload'):
+        write_prepared_bundle(root, files)
+    assert not root.exists()
+
+
+def test_writer_rejects_oversized_rehashed_payload(tmp_path):
+    from nexus_titan.data.fo_prepare_intake import write_prepared_bundle
+    files = prepare_fo_intake(**inputs())
+    files['depth.json'] = b'x' * (128 * 1024 + 1)
+    evidence = json.loads(files['preparation-evidence.json'])
+    evidence['generated_sha256']['depth.json'] = hashlib.sha256(files['depth.json']).hexdigest()
+    files['preparation-evidence.json'] = json.dumps(evidence).encode()
+    root = tmp_path / 'candidate'
+    with pytest.raises(VendorSampleBlocked):
+        write_prepared_bundle(root, files)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize('payload', [b'{"schema":1,"schema":2}', b'{"x":1e999}', b'[' * 2000 + b']' * 2000])
+def test_writer_strict_evidence_json(tmp_path, payload):
+    from nexus_titan.data.fo_prepare_intake import write_prepared_bundle
+    files = prepare_fo_intake(**inputs())
+    files['preparation-evidence.json'] = payload
+    root = tmp_path / 'candidate'
+    with pytest.raises(VendorSampleBlocked):
+        write_prepared_bundle(root, files)
+    assert not root.exists()

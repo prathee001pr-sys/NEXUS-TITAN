@@ -19,6 +19,7 @@ MODULES = {
                 "verify_prepared_fo_replay", "verify_fo_replay_batch", "verify_fo_cash_sequence", "reconcile_fo_forward_replay"),
     "src/nexus_titan": ("__init__",),
     "src/nexus_titan/ai_agents": ("__init__", "agent_system"),
+    "src/nexus_titan/core": ("__init__", "config"),
     "src/nexus_titan/cost": ("__init__", "charges"),
     "src/nexus_titan/data": ("__init__", "bounded_source", "fo_pilot", "canonical", "fo_manifest", "provenance", "fo_prepare_intake",
                             "fo_session_pair_audit", "fo_vendor_row_screen", "fo_vendor_sample_screen",
