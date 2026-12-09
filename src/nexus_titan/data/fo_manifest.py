@@ -30,13 +30,23 @@ def _finite_float(token):
     return value
 
 
-def read_manifest(path: Path) -> tuple[dict, str]:
-    raw = read_bounded_regular_file(path, 128 * 1024)
-    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields,
-                      parse_constant=_invalid_constant, parse_float=_finite_float)
+def parse_manifest_bytes(raw: bytes) -> dict:
+    """Strict bounded manifest parser shared by disk readers and bundle writers."""
+    if type(raw) is not bytes or not 1 <= len(raw) <= 128 * 1024:
+        raise ValueError("manifest byte budget exceeded")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields,
+                          parse_constant=_invalid_constant, parse_float=_finite_float)
+    except RecursionError as exc:
+        raise ValueError("manifest nesting budget exceeded") from exc
     if type(data) is not dict:
         raise ValueError("manifest must be a JSON object")
-    return data, hashlib.sha256(raw).hexdigest()
+    return data
+
+
+def read_manifest(path: Path) -> tuple[dict, str]:
+    raw = read_bounded_regular_file(path, 128 * 1024)
+    return parse_manifest_bytes(raw), hashlib.sha256(raw).hexdigest()
 
 
 def require_fields(obj, required, optional=()):

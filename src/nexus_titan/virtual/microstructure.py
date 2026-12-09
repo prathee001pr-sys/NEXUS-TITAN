@@ -31,6 +31,8 @@ class OrderBookSnapshot:
     tick_size: float = 0.05
 
     def __post_init__(self) -> None:
+        if type(self.is_halted) is not bool or type(self.is_circuit_locked) is not bool:
+            raise ValueError("Market halt and circuit flags must be explicit booleans.")
         if not isinstance(self.symbol, str) or not self.symbol.strip():
             raise ValueError("Order book symbol is required.")
         try:
@@ -77,7 +79,7 @@ class MicrostructureConfig:
     allow_optimistic_mid_fills: bool = False
 
     def __post_init__(self) -> None:
-        if self.allow_optimistic_mid_fills:
+        if self.allow_optimistic_mid_fills is not False:
             raise ValueError("Optimistic mid-price fills are blocked by default per Workstream J.")
         for name, value in (("max_quote_age_ms", self.max_quote_age_ms),
                             ("arrival_latency_ms", self.arrival_latency_ms),
@@ -111,6 +113,9 @@ class MicrostructureSimulator:
     """Simulate realistic spread crossing, queue priority, market impact, stale-quote rejection, and partial fills."""
 
     def __init__(self, config: MicrostructureConfig = MicrostructureConfig()) -> None:
+        if type(config) is not MicrostructureConfig:
+            raise ValueError("Explicit MicrostructureConfig required.")
+        config.__post_init__()
         self.config = config
 
     def evaluate_order_against_book(
@@ -124,6 +129,9 @@ class MicrostructureSimulator:
         limit_price: float | None = None,
         queue_traded_volume: int = 0,
     ) -> SimulatedExecutionOutcome:
+        if type(book) is not OrderBookSnapshot:
+            raise ValueError("Explicit OrderBookSnapshot required.")
+        book.__post_init__()
         if side not in ("BUY", "SELL"):
             raise ValueError("side must be exactly BUY or SELL.")
         if order_type not in ("MARKET", "LIMIT"):

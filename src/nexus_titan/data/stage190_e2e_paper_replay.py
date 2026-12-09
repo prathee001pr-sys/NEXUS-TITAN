@@ -91,7 +91,8 @@ def replay_synthetic_roundtrip(*, quotes: tuple[TapeQuote, ...], contract_id: st
         blockers.append('fill or closed settlement failed')
     if (type(independent_review) is not DerivativesReviewReceipt
             or independent_review.accepted_for_offline_paper_review is not True
-            or independent_review.blockers or independent_review.live_trading_authorized is not False
+            or type(independent_review.blockers) is not tuple or independent_review.blockers
+            or independent_review.live_trading_authorized is not False
             or independent_review.autonomous_execution_authorized is not False
             or independent_review.strategy_promotion_authorized is not False):
         blockers.append('Stage 185 review not approved for offline evidence')

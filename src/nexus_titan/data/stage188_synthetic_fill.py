@@ -8,6 +8,7 @@ import json
 import re
 from .stage176_quote_sanity import parse_amount
 from .stage187_causal_signal import CausalSignalReceipt
+from .stage186_quote_tape import _CONTRACT, _SHA256
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +36,48 @@ class SyntheticFillReceipt:
     blockers: tuple[str, ...]
 
 
+def _positive_price(value: object) -> bool:
+    return (type(value) is Decimal and value.is_finite()
+            and Decimal('0.00000001') <= value < Decimal('1e18'))
+
+
+def _aware_utc(value: object) -> datetime | None:
+    try:
+        if type(value) is datetime and value.tzinfo is not None and value.utcoffset() is not None:
+            return value.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def _identity(value: object, pattern: str | re.Pattern) -> bool:
+    return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def _valid_causal_receipt(signal: object) -> bool:
+    # Structural validation only. The caller must still reproduce the tape and
+    # signal evidence; a well-shaped receipt is not an authenticated attestation.
+    return (type(signal) is CausalSignalReceipt and signal.accepted is True
+            and type(signal.blockers) is tuple and not signal.blockers
+            and _identity(signal.signal_id, r'[A-Za-z0-9_-]{1,128}')
+            and _identity(signal.quote_id, r'[A-Za-z0-9_-]{1,128}')
+            and _identity(signal.contract_id, _CONTRACT)
+            and _identity(signal.dataset_sha256, _SHA256)
+            and _identity(signal.tape_sha256, _SHA256)
+            and _aware_utc(signal.decision_at) is not None
+            and type(signal.side) is str and signal.side in ('BUY', 'SELL')
+            and type(signal.quantity) is int and 1 <= signal.quantity <= 1_000_000
+            and type(signal.max_slippage_bps) is int and 0 <= signal.max_slippage_bps <= 1000
+            and _positive_price(signal.bid) and _positive_price(signal.ask)
+            and signal.bid <= signal.ask
+            and type(signal.bid_depth) is int and 1 <= signal.bid_depth <= 1_000_000
+            and type(signal.ask_depth) is int and 1 <= signal.ask_depth <= 1_000_000)
+
+
 def audit_synthetic_fills(events: tuple[SyntheticFillEvent, ...], *,
                           signal: CausalSignalReceipt, max_latency_ms: int = 5000) -> SyntheticFillReceipt:
     blockers: list[str] = []
-    if (not isinstance(signal, CausalSignalReceipt) or not signal.accepted or signal.blockers
-            or signal.decision_at is None or signal.bid is None or signal.ask is None):
+    if not _valid_causal_receipt(signal):
         blockers.append('invalid causal signal')
     if type(max_latency_ms) is not int or not 0 <= max_latency_ms <= 86_400_000:
         blockers.append('invalid latency bound')
@@ -52,7 +90,7 @@ def audit_synthetic_fills(events: tuple[SyntheticFillEvent, ...], *,
     high = signal.ask * (1 + slippage) if signal.side == 'BUY' else signal.ask
     depth = signal.ask_depth if signal.side == 'BUY' else signal.bid_depth
     seen: set[str] = set()
-    last = signal.decision_at
+    last = decision = _aware_utc(signal.decision_at)
     quantity = 0
     notional = Decimal(0)
     canonical: list[tuple[str, str, int, str]] = []
@@ -68,7 +106,7 @@ def audit_synthetic_fills(events: tuple[SyntheticFillEvent, ...], *,
             if not isinstance(event.filled_at, datetime) or event.filled_at.tzinfo is None or event.filled_at.utcoffset() is None:
                 raise ValueError('missing fill clock')
             stamp = event.filled_at.astimezone(timezone.utc)
-            if stamp <= last or stamp - signal.decision_at > timedelta(milliseconds=max_latency_ms):
+            if stamp <= last or stamp - decision > timedelta(milliseconds=max_latency_ms):
                 raise ValueError('future, stale, or nonmonotonic fill')
             price = parse_amount(event.execution_price)
             if not low <= price <= high or price <= 0:
