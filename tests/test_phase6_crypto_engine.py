@@ -1,5 +1,6 @@
 """Regression coverage for the isolated crypto virtual account."""
 import unittest
+import pytest
 from nexus_titan.crypto.crypto_engine import CryptoVirtualAccount, calculate_crypto_trade_costs
 
 
@@ -51,3 +52,17 @@ class CryptoEngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize('environment', ['production', 'invalid'])
+def test_legacy_crypto_deployment_blocks_entry_preserves_exit(monkeypatch, environment):
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'test')
+    account = CryptoVirtualAccount(starting_capital=1000)
+    account.execute_crypto_order('BTCUSDT', 'BUY', 50000, 0.001)
+    before = account.reconcile_crypto()
+    monkeypatch.setenv('TITAN_ENVIRONMENT', environment)
+    with pytest.raises(ValueError, match='GLOBAL_PAPER_CUTOVER_NOT_VERIFIED'):
+        account.execute_crypto_order('BTCUSDT', 'BUY', 50000, 0.001)
+    assert account.reconcile_crypto() == before
+    account.execute_crypto_order('BTCUSDT', 'SELL', 50000, 0.001)
+    assert not account.positions and account.reconcile_crypto()['is_reconciled']

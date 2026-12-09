@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass
 from typing import Literal
 
+from nexus_titan.core.config import deployment_paper_entries_blocked, GLOBAL_PAPER_CUTOVER_NOT_VERIFIED
+
 
 @dataclass(frozen=True)
 class CryptoSymbolSpec:
@@ -108,6 +110,8 @@ class CryptoVirtualAccount:
                                              apply_indian_vda_tds=self.apply_indian_vda_tds, spec=spec)
         fee, tds = costs.exchange_fee, costs.tds_tax
         if side.upper() == "BUY":
+            if deployment_paper_entries_blocked():
+                raise ValueError(GLOBAL_PAPER_CUTOVER_NOT_VERIFIED)
             total_cost = notional + fee
             exposure = sum(item["avg_price"] * item["quantity"] for item in self.positions.values())
             max_exposure = self.starting_capital * (self.max_portfolio_exposure_pct / 100.0)

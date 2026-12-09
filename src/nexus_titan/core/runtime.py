@@ -3,7 +3,10 @@ from collections.abc import Callable
 from typing import Any
 
 from nexus_titan.core.audit import AuditLedger
-from nexus_titan.core.config import Settings
+from nexus_titan.core.config import (
+    Settings, load_settings, deployment_paper_entries_blocked,
+    GLOBAL_PAPER_CUTOVER_NOT_VERIFIED,
+)
 from nexus_titan.core.events import Event, EventBus
 from nexus_titan.core.memory import MemoryEntry, MemoryStore
 from nexus_titan.core.modules import ModuleRegistry
@@ -26,7 +29,7 @@ class CoreRuntime:
         audit: AuditLedger | None = None,
         modules: ModuleRegistry | None = None,
     ) -> None:
-        self.settings = settings if settings is not None else Settings()
+        self.settings = settings if settings is not None else load_settings()
         self.events = events if events is not None else EventBus()
         self.memory = memory if memory is not None else MemoryStore()
         self.audit = audit if audit is not None else AuditLedger()
@@ -42,11 +45,19 @@ class CoreRuntime:
             action,
             paper_trading_enabled=self.settings.paper_trading_enabled,
         )
+        details = {"requested_action": action.value}
+        # This release has not passed the global risk/capital cutover. A
+        # local paper opt-in is research permission, not production approval.
+        if action is Action.PAPER_TRADE and (
+            self.settings.environment == "production" or deployment_paper_entries_blocked()
+        ):
+            decision = Decision.DENY
+            details["reason"] = GLOBAL_PAPER_CUTOVER_NOT_VERIFIED
         self.audit.append(
             actor="core",
             action="permission_check",
             outcome=decision.value,
-            details={"requested_action": action.value},
+            details=details,
         )
         return decision
 
