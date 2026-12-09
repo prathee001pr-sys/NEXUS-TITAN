@@ -425,6 +425,22 @@ def test_recovery_cancel_rejects_damaged_journal(tmp_path):
     assert not book.inspect().local_integrity_verified
 
 
+def test_production_guard_is_enforced_through_legacy_gateway(tmp_path, monkeypatch):
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'test')
+    gateway, book = build(tmp_path)
+    reserve(gateway)
+    before = book.inspect()
+    monkeypatch.setenv('TITAN_ENVIRONMENT', 'production')
+    with pytest.raises(Stage77SyntheticGatewayBlocked, match='simulated fill failed'):
+        gateway.record_synthetic_fill(request_id='fo-order-1', fill_id='blocked',
+            quantity=1, price_cents=3900, fee_cents=0, telemetry=telemetry())
+    assert book.inspect() == before
+    assert gateway.cancel_synthetic_remaining(request_id='fo-order-1', cancel_id='cancel').reserved_cents_after == 0
+    with pytest.raises(Stage77SyntheticGatewayBlocked, match='reserve rejected'):
+        reserve(gateway, request_id='new')
+    assert book.inspect().total_orders == 1
+
+
 @pytest.mark.parametrize('operation', ['reserve', 'fill'])
 def test_gateway_risk_review_cannot_rebind_to_newer_ledger_head(tmp_path, monkeypatch, operation):
     _, book = build(tmp_path)
@@ -437,6 +453,8 @@ def test_gateway_risk_review_cannot_rebind_to_newer_ledger_head(tmp_path, monkey
     original = gateway._review
     def interleaved_review(pulse):
         review = original(pulse)
+        # One other cooperative operation commits after the original review,
+        # but before its caller begins the capital mutation.
         monkeypatch.setattr(gateway, '_review', original)
         reserve(gateway, research_packet_sha256=second.research_packet_sha256,
                 symbol=second.option_symbol, request_id='other-order')
@@ -452,6 +470,7 @@ def test_gateway_risk_review_cannot_rebind_to_newer_ledger_head(tmp_path, monkey
     orders = book.snapshot_local_synthetic_portfolio().orders
     assert all(o.filled_quantity == 0 for o in orders)
     assert book.inspect().local_integrity_verified
+    # A new review against the advanced ledger can proceed in research mode.
     if operation == 'reserve':
         receipt = reserve(gateway)
     else:

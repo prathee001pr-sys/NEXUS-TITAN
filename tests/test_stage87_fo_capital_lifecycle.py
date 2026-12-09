@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 import runpy
 import sqlite3
+from contextlib import closing
 from threading import Barrier
 
 import pytest
@@ -202,7 +203,7 @@ def test_crash_rolls_back_capital_event_and_risk_proof_together(tmp_path,monkeyp
     snapshot = gate(env).snapshot()
     check_cash(snapshot)
     assert snapshot.journal_revision == 0 and snapshot.reserved_cents == 0
-    with sqlite3.connect(env['path']) as db:
+    with closing(sqlite3.connect(env['path'])) as db, db:
         assert db.execute('SELECT count(*) FROM execution_fo_permits').fetchone()[0] == 0
     assert not gate(env).apply(op,risk_permit=permit).replayed
 
@@ -255,3 +256,60 @@ def test_public_gateway_rejects_legacy_unprotected_book(tmp_path):
                                                 account_id='legacy',starting_cents=100000)
     with pytest.raises(Stage55SyntheticBookBlocked,match='mandatory F&O account'):
         SyntheticFOExecutionGateway(book)
+
+
+@pytest.mark.parametrize('next_action', ['fill', 'second-fill', 'other-market-open'])
+def test_selected_ledger_rejects_signed_clock_rollback(tmp_path, next_action):
+    env = environment(tmp_path)
+    env['clock'][0] += 5
+    op = opening(env)
+    admit(env, op)
+    if next_action == 'second-fill':
+        admit(env, SyntheticFOOperation('FILL', 'first-fill', op.order_id,
+                                       quantity=5, price_cents=550))
+    env['clock'][0] -= 1  # Still fresh under the pinned quote/permit rules.
+    action = (opening(env, 'other-order', 'BANKNIFTY') if next_action == 'other-market-open'
+              else SyntheticFOOperation('FILL', 'backdated-fill', op.order_id,
+                                        quantity=5, price_cents=550))
+    before = gate(env).snapshot()
+    permit = issue(env, action)
+    with pytest.raises(Stage55SyntheticBookBlocked, match='chronology'):
+        gate(env).apply(action, risk_permit=permit)
+    assert gate(env).snapshot() == before
+    env['book'] = reopen(env)
+    assert gate(env).snapshot() == before
+    # Cancellation remains a safe, unsigned risk-reducing operation.
+    gate(env).apply(SyntheticFOOperation('CANCEL', 'release-hold', op.order_id))
+    assert gate(env).snapshot().reserved_cents == 0
+
+
+@pytest.mark.parametrize('kind', ['OPEN', 'FILL'])
+def test_committed_retry_after_stop_is_read_only_but_new_exposure_is_denied(tmp_path, kind):
+    env = environment(tmp_path)
+    op = opening(env)
+    admit(env, op)
+    if kind == 'FILL':
+        op = SyntheticFOOperation('FILL', 'part-before-stop', op.order_id,
+                                  quantity=5, price_cents=550, fee_cents=1)
+        admit(env, op)
+    # Simulate a committed response lost immediately before emergency stop.
+    new_op = opening(env, 'new-after-stop', 'BANKNIFTY')
+    stale_permit = issue(env, new_op)
+    new_fill = SyntheticFOOperation('FILL', 'new-fill-after-stop', opening(env).order_id,
+                                    quantity=5, price_cents=550, fee_cents=1)
+    stale_fill_permit = issue(env, new_fill)
+    env['book'].set_local_synthetic_kill_switch(active=True, operation_id='emergency-stop')
+    env['clock'][0] += 60
+    env['book'] = reopen(env)
+    before = gate(env).snapshot()
+    receipt = gate(env).apply(op)
+    assert receipt.replayed and receipt.revision == before.journal_revision
+    assert not receipt.trading_authority and receipt.live_orders_transmitted == 0
+    assert gate(env).snapshot() == before
+    with pytest.raises(Stage55SyntheticBookBlocked, match='Idempotency ID conflicts'):
+        gate(env).apply(replace(op, quantity=op.quantity+1))
+    with pytest.raises(Stage55SyntheticBookBlocked, match='kill switch'):
+        gate(env).apply(new_op, risk_permit=stale_permit)
+    with pytest.raises(Stage55SyntheticBookBlocked, match='kill switch'):
+        gate(env).apply(new_fill, risk_permit=stale_fill_permit)
+    assert gate(env).snapshot() == before
