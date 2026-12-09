@@ -254,3 +254,56 @@ def test_inconsistent_local_risk_flags_cannot_pass_budget(tmp_path,field):
     report=inspect_stage83_fo_account_reconciliation(b(tmp_path/"single.db"),replace(research(),**{field:False}))
     assert report.local_single_book_reconciliation_consistent
     assert not report.local_budget_screen_passed
+
+
+@pytest.mark.parametrize("field", ["local_portfolio_budget_checks_passed",
+                                    "local_untrusted_risk_telemetry_checks_passed",
+                                    "local_research_fence_passed"])
+def test_reconciliation_fingerprint_binds_actual_risk_screen(tmp_path, field):
+    book = b(tmp_path / "single.db")
+    accepted = inspect_stage83_fo_account_reconciliation(book, research())
+    denied = inspect_stage83_fo_account_reconciliation(book, replace(research(), **{field: False}))
+    assert accepted.local_budget_screen_passed and not denied.local_budget_screen_passed
+    assert accepted.research_digest_sha256 != denied.research_digest_sha256
+    assert denied == inspect_stage83_fo_account_reconciliation(book, replace(research(), **{field: False}))
+    assert not accepted.paper_order_authorized and not denied.paper_order_authorized
+
+
+@pytest.mark.parametrize("changes", [
+    {"local_research_audit_sha256": None},
+    {"local_research_audit_sha256": "g" * 64},
+    {"local_research_audit_sha256": "a" * 63},
+    {"local_portfolio_budget_checks_passed": 1},
+    {"local_untrusted_risk_telemetry_checks_passed": "true"},
+    {"local_research_fence_passed": None},
+])
+def test_reconciliation_rejects_malformed_digest_and_flags(tmp_path, changes):
+    book = b(tmp_path / "single.db")
+    before = book.snapshot_local_synthetic_portfolio()
+    with pytest.raises(Stage83LedgerMismatch, match="Malformed local research"):
+        inspect_stage83_fo_account_reconciliation(book, replace(research(), **changes))
+    assert book.snapshot_local_synthetic_portfolio() == before
+
+
+def test_reconciliation_fingerprint_changes_with_fill_and_restart(tmp_path):
+    path = tmp_path / "single.db"
+    book = b(path)
+    reserve(book, rid="nifty", symbol="NIFTYOPT", amount=100000)
+    before = inspect_stage83_fo_account_reconciliation(book, research())
+    book.record_simulated_fill(order_id="nifty", fill_id="partial", quantity=5,
+        price_cents=9500, fee_cents=0, evidence_source="LOCAL_SYNTHETIC_TEST_ONLY")
+    after = inspect_stage83_fo_account_reconciliation(book, research())
+    assert before.research_digest_sha256 != after.research_digest_sha256
+    assert after == inspect_stage83_fo_account_reconciliation(b(path), research())
+    assert not after.global_single_atomic_capital_authority
+
+
+def test_reconciliation_receipt_binds_distinct_local_ledger_scopes(tmp_path):
+    first = b(tmp_path/'a.db')
+    second = b(tmp_path/'b.db')
+    a = inspect_stage83_fo_account_reconciliation(first, research())
+    z = inspect_stage83_fo_account_reconciliation(second, research())
+    assert first.snapshot_local_synthetic_portfolio().ledger_scope_sha256 != second.snapshot_local_synthetic_portfolio().ledger_scope_sha256
+    assert a.research_digest_sha256 != z.research_digest_sha256
+    assert a == inspect_stage83_fo_account_reconciliation(b(tmp_path/'a.db'), research())
+    assert not a.global_single_atomic_capital_authority and not z.global_single_atomic_capital_authority

@@ -90,6 +90,13 @@ def inspect_stage83_fo_account_reconciliation(
                 "actual_fill_or_shadow_pnl_verified", "owner_approval_authenticated",
                 "strategy_promotion_authorized"))):
         raise Stage83LedgerMismatch("Stage76 research-only boundary violated")
+    if (type(research.local_research_audit_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", research.local_research_audit_sha256) is None
+            or any(type(getattr(research, name)) is not bool for name in (
+                "local_portfolio_budget_checks_passed",
+                "local_untrusted_risk_telemetry_checks_passed",
+                "local_research_fence_passed"))):
+        raise Stage83LedgerMismatch("Malformed local research digest or risk flags")
     if (research.account_id != book.account_id
             or type(research.virtual_capital_cents) is not int
             or research.virtual_capital_cents != book.starting_cents):
@@ -129,7 +136,9 @@ def inspect_stage83_fo_account_reconciliation(
                 snap.entry_fees_cents,snap.exit_fees_cents,snap.remaining_cost_basis_cents,
                 snap.gross_entry_commitment_cents,snap.journal_revision,snap.risk_revision))
             or type(snap.realized_net_pnl_cents) is not int
-            or type(snap.journal_tip) is not str or re.fullmatch(r"[0-9a-f]{64}",snap.journal_tip) is None):
+            or type(snap.journal_tip) is not str or re.fullmatch(r"[0-9a-f]{64}",snap.journal_tip) is None
+            or type(snap.ledger_scope_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", snap.ledger_scope_sha256) is None):
         raise Stage83LedgerMismatch("Unverified local synthetic snapshot")
     groups = {k: [0, 0, 0] for k in limits}
     for order in snap.orders:
@@ -164,21 +173,46 @@ def inspect_stage83_fo_account_reconciliation(
             or not 0 <= snap.reserved_cents <= snap.cash_cents
             or snap.available_cents != snap.cash_cents-snap.reserved_cents):
         raise Stage83LedgerMismatch("Ledger cash conservation mismatch")
+    # Selected books derive loss limits from the same durable journal snapshot
+    # used for capital accounting. Caller-supplied Stage76 telemetry cannot
+    # override that local veto. Legacy books have no such realized-risk model.
+    realized_reasons: tuple[str, ...] = ()
+    if book.selected_fo_boundary_sha256 is not None:
+        try:
+            realized_reasons = book.selected_fo_realized_veto_reasons(snap.realized_risk)
+        except Stage55SyntheticBookBlocked as exc:
+            raise Stage83LedgerMismatch("Selected journal realized risk unreadable") from exc
+    elif snap.realized_risk is not None:
+        raise Stage83LedgerMismatch("Unexpected realized risk on legacy ledger")
     local_budget = (
         research.local_research_fence_passed is True
         and not snap.kill_switch_active
+        and not realized_reasons
         and committed <= research.total_hypothetical_debit_cents
         and research.local_portfolio_budget_checks_passed is True
         and research.local_untrusted_risk_telemetry_checks_passed is True
         and all(m.gross_entry_commitment_cents <= m.stage76_hypothetical_debit_limit_cents
                 for m in markets)
     )
+    # Bind the actual local screen, not only the caller-supplied Stage76 digest.
+    # A changed boolean or balance must not produce an identical receipt.
+    # This is a content fingerprint, not authenticated telemetry or authority.
     payload = json.dumps([
-        snap.account_id, snap.journal_revision, snap.journal_tip,
-        snap.risk_revision, snap.kill_switch_active, committed,
-        research.local_research_audit_sha256,
-        [(m.underlying,m.reserved_cents,m.gross_entry_commitment_cents,
-          m.stage76_hypothetical_debit_limit_cents) for m in markets],
+        "STAGE83_RECONCILIATION_V3",
+        snap.ledger_scope_sha256, book.selected_fo_boundary_sha256, realized_reasons,
+        snap.account_id, snap.initial_cents, snap.journal_revision, snap.journal_tip,
+        snap.risk_revision, snap.kill_switch_active,
+        snap.cash_cents, snap.paid_fees_cents, snap.paid_notional_cents,
+        snap.reserved_cents, snap.available_cents, committed,
+        snap.exit_proceeds_cents, snap.entry_fees_cents, snap.exit_fees_cents,
+        snap.remaining_cost_basis_cents, snap.realized_net_pnl_cents,
+        research.total_hypothetical_debit_cents, research.local_research_audit_sha256,
+        research.local_portfolio_budget_checks_passed,
+        research.local_untrusted_risk_telemetry_checks_passed,
+        research.local_research_fence_passed, local_budget,
+        [(m.underlying,m.known_open_order_count,m.reserved_cents,
+          m.gross_entry_commitment_cents,m.stage76_hypothetical_debit_limit_cents)
+         for m in markets],
     ], separators=(",", ":"), allow_nan=False).encode("utf-8")
     return Stage83OneFileFOReconciliation(
         account_id=snap.account_id, virtual_starting_cents=snap.initial_cents,
@@ -202,5 +236,6 @@ def inspect_stage83_fo_account_reconciliation(
             "MULTI_DATABASE_AND_CRYPTO_CAPITAL_STILL_SEPARATE",
             "NO_REAL_FO_POSITIONS_MTM_SETTLEMENT_MARGIN_OR_EXECUTION",
             "NO_AUTHENTICATED_GLOBAL_RISK_OR_OWNER_AUTHORIZATION",
-        ) + (() if local_budget else ("LOCAL_BUDGET_OR_KILL_SWITCH_SCREEN_BLOCKED",)),
+        ) + (() if local_budget else ("LOCAL_BUDGET_OR_KILL_SWITCH_SCREEN_BLOCKED",))
+          + (("LOCAL_JOURNAL_REALIZED_RISK_VETO",) if realized_reasons else ()),
     )
