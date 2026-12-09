@@ -11,7 +11,7 @@ from hashlib import sha256
 import json
 
 from .stage112_fo_contract_master import Stage112Master
-from .stage113_fo_source_provenance import Stage113Dataset, _stamp
+from .stage113_fo_source_provenance import Stage113Dataset, _stamp, validate_stage113_dataset
 
 
 class Stage115Blocked(ValueError):
@@ -73,6 +73,7 @@ def review_stage115_coverage(master: Stage112Master,dataset: Stage113Dataset,
         from .stage112_fo_contract_master import review_stage112_master
         if review_stage112_master(master.contracts,trading_date=master.trading_date)!=master:
             raise Stage115Blocked("Master fingerprint mismatch")
+        validate_stage113_dataset(master, dataset)
         start,end=_stamp(session.expected_open_ist),_stamp(session.expected_close_ist)
     except ValueError as exc:
         raise Stage115Blocked("Bad expected session clock") from exc

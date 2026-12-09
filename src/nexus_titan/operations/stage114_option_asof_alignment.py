@@ -11,7 +11,7 @@ from hashlib import sha256
 import json
 
 from .stage112_fo_contract_master import Stage112Master
-from .stage113_fo_source_provenance import Stage113Dataset, Stage113Quote, _stamp
+from .stage113_fo_source_provenance import Stage113Dataset, Stage113Quote, _stamp, validate_stage113_dataset
 
 
 class Stage114Blocked(ValueError):
@@ -70,6 +70,7 @@ def review_stage114_asof(master: Stage112Master, dataset: Stage113Dataset,
         from .stage112_fo_contract_master import review_stage112_master
         if review_stage112_master(master.contracts, trading_date=master.trading_date) != master:
             raise Stage114Blocked("Master fingerprint mismatch")
+        validate_stage113_dataset(master, dataset)
         decision = _stamp(clock.decision_at_ist)
     except ValueError as exc:
         raise Stage114Blocked("Invalid master or timestamp") from exc

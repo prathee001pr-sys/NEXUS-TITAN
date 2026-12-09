@@ -55,6 +55,8 @@ def review_stage104_catalog(windows: list[Stage101DataWindow] | tuple[Stage101Da
             raise Stage104Blocked("Unsupported market, currency, or data authenticity claim")
         if type(w.content_sha256) is not str or not _HEX.fullmatch(w.content_sha256):
             raise Stage104Blocked("Invalid source-window hash")
+        if w.content_sha256 in hashes:
+            raise Stage104Blocked("Duplicate source-window fingerprint")
         if type(w.bar_count) is not int or not 1 <= w.bar_count <= 375:
             raise Stage104Blocked("Invalid bounded minute-bar count")
         if (type(w.min_close_paise) is not int or type(w.max_close_paise) is not int

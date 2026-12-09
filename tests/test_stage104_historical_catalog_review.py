@@ -78,3 +78,9 @@ def test_fingerprint_changes_with_input_data():
     base=review_stage104_catalog(valid())
     alt=review_stage104_catalog([window('2026-11-09'), window('2026-11-10',count=4)])
     assert base.catalog_sha256!=alt.catalog_sha256
+
+
+def test_relabelled_session_cannot_reuse_source_fingerprint():
+    first, second = valid()
+    with pytest.raises(Stage104Blocked, match="Duplicate source-window fingerprint"):
+        review_stage104_catalog([first, replace(second, content_sha256=first.content_sha256)])

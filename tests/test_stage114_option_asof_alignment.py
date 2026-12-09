@@ -88,3 +88,34 @@ def test_missing_ce_pe_pair_even_if_source_complete():
     raw=csv_payload(quotes=quotes)
     data=review_stage113_csv(master,manifest(raw),raw)
     with pytest.raises(Stage114Blocked):review_stage114_asof(master,data,Stage114Clock(f'{DAY}T09:17:00+05:30'))
+
+
+@pytest.mark.parametrize('mutation', ['negative_bid','changed_valid_bid','duplicate','future_unknown','row_count','clock','manifest','digest','provider'])
+def test_downstream_dataset_receipt_tampering_rejected(mutation):
+    _, master, _, _, data, clock, session = base()
+    from nexus_titan.operations.stage115_session_coverage import Stage115Blocked, review_stage115_coverage
+    quotes = data.quote_rows
+    changes = {
+        'negative_bid': {'quote_rows': quotes[:-1]+(replace(quotes[-1], bid_paise=-5),)},
+        'changed_valid_bid': {'quote_rows': quotes[:-1]+(replace(quotes[-1], bid_paise=quotes[-1].bid_paise-5),)},
+        'duplicate': {'quote_rows': quotes+(quotes[-1],), 'row_count':len(quotes)+1},
+        'future_unknown': {'quote_rows': quotes+(replace(quotes[-1], contract_id='UNKNOWN', observed_at_ist=f'{DAY}T09:18:00+05:30'),), 'row_count':len(quotes)+1},
+        'row_count': {'row_count':True},
+        'clock': {'first_asof_ist':data.last_asof_ist},
+        'manifest': {'source_manifest':None},
+        'digest': {'dataset_sha256':'0'*64},
+        'provider': {'provider_declared':'OTHER_PROVIDER'},
+    }
+    altered=replace(data,**changes[mutation])
+    with pytest.raises(Stage114Blocked):
+        review_stage114_asof(master, altered, clock)
+    with pytest.raises(Stage115Blocked):
+        review_stage115_coverage(master, altered, session)
+
+
+def test_dataset_receipt_reordered_rows_still_valid():
+    _, master, _, _, data, clock, session = base()
+    from nexus_titan.operations.stage115_session_coverage import review_stage115_coverage
+    reordered = replace(data, quote_rows=tuple(reversed(data.quote_rows)))
+    assert review_stage114_asof(master, reordered, clock) == review_stage114_asof(master,data,clock)
+    assert review_stage115_coverage(master,reordered,session) == review_stage115_coverage(master,data,session)

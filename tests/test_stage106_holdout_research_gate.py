@@ -135,3 +135,23 @@ def test_bad_experiment_id(experiment):
 
 def test_no_unauthorized_mutation_of_research_verdict():
     with pytest.raises(FrozenInstanceError):check().autonomous_strategy_promotion=True
+
+
+@pytest.mark.parametrize("changes", [
+    dict(first_date="not-a-date"), dict(last_date=None),
+    dict(first_date="2026-11-08"), dict(first_date="2026-11-10"),
+    dict(source_window_hashes=("bad",)),
+    dict(source_window_hashes=(), session_count=0, minute_bar_count=0),
+    dict(minute_bar_count=376),
+    dict(session_count=2, source_window_hashes=("a"*64, "a"*64)),
+])
+def test_catalog_metadata_cannot_bypass_holdout_gate(changes):
+    tr, _, _, _, _ = fixtures()
+    with pytest.raises(Stage106Blocked):
+        check(train=replace(tr, **changes))
+
+
+def test_execution_must_link_to_final_holdout_window():
+    _, ho, _, _, _ = fixtures()
+    with pytest.raises(Stage106Blocked):
+        check(holdout=replace(ho, source_window_hashes=("0"*64,)))
