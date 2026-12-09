@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from importlib.util import find_spec
 import json
+import math
 
 from nexus_titan.ai_agents.agent_system import MarketAnalystAgent
 from nexus_titan.data.fo_pilot import JAN_DAYS, read_pilot
@@ -234,12 +235,20 @@ def _meta_learning_review(phases):
     audit = phases["audit"]["days"]
 
     def covered(days):
-        return bool(days) and all(
-            row["matched_calls"] >= MIN_CALLS
-            and row["matched_calls"] * 2 >= row["total_directional_calls"]
-            and all(row["brier"][method] is not None for method in methods)
-            for row in days.values()
-        )
+        if not days:
+            return False
+        for row in days.values():
+            matched = row.get("matched_calls")
+            total = row.get("total_directional_calls")
+            scores = row.get("brier")
+            if (type(matched) is not int or type(total) is not int
+                    or not MIN_CALLS <= matched <= total or matched * 2 < total
+                    or type(scores) is not dict
+                    or any(type(scores.get(method)) not in (int, float)
+                           or not 0 <= scores[method] <= 1
+                           or not math.isfinite(scores[method]) for method in methods)):
+                return False
+        return True
 
     validation_worst = (
         {method: max(row["brier"][method] for row in validation.values())
@@ -269,7 +278,19 @@ def _meta_learning_review(phases):
             "selected_brier": selected_loss,
             "alternative_minus_selected_brier": deltas,
         }
+    # A minimax winner is a selection result, not evidence that the challenger
+    # beats each comparator on every observed validation day. Never reselect
+    # using the audit scores. Require at least two dates in each partition
+    # before giving a fitted method even a further-private-research verdict.
+    validation_gains = {}
+    if selected is not None:
+        for day, row in sorted(validation.items()):
+            scores = row["brier"]
+            validation_gains[day] = min(scores[method] - scores[selected]
+                                        for method in methods if method != selected)
     outcomes = [row["outcome"] for row in audit_comparisons.values()]
+    sufficient_days = len(validation) >= 2 and len(audit) >= 2
+    stable_validation = bool(validation_gains) and all(gain > 1e-12 for gain in validation_gains.values())
     if selected is None:
         disposition = "INSUFFICIENT_EVIDENCE"
     elif "WORSE_THAN_ALTERNATIVE" in outcomes:
@@ -278,7 +299,9 @@ def _meta_learning_review(phases):
         disposition = "INSUFFICIENT_EVIDENCE"
     elif selected != "fitted":
         disposition = "BASELINE_RETAINED"
-    elif all(outcome == "BETTER_THAN_ALL" for outcome in outcomes):
+    elif not sufficient_days:
+        disposition = "INSUFFICIENT_EVIDENCE"
+    elif stable_validation and all(outcome == "BETTER_THAN_ALL" for outcome in outcomes):
         disposition = "FURTHER_PRIVATE_RESEARCH_ONLY"
     else:
         disposition = "REJECT"
@@ -288,6 +311,10 @@ def _meta_learning_review(phases):
         "validation_cohort_sha256": phases["validate"]["cohort_sha256"],
         "audit_cohort_sha256": phases["audit"]["cohort_sha256"],
         "validation_worst_day_brier": validation_worst,
+        "validation_minimum_daily_gain_vs_alternatives": validation_gains,
+        "minimum_days_per_later_partition": 2,
+        "minimum_day_coverage_met": sufficient_days,
+        "selected_method_strictly_better_each_validation_day": stable_validation,
         "selected_method": selected,
         "audit_days": audit_comparisons,
         "disposition": disposition,
