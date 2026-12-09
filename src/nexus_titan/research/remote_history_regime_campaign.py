@@ -1,7 +1,9 @@
 """Fixed regime/holding-period experiments on unverified futures labels."""
+from datetime import date
 from decimal import Decimal
 from fractions import Fraction
 
+from nexus_titan.data.remote_history_inspection import RemoteHistoryBlocked
 from nexus_titan.data.remote_history_monthly import _group, EXPECTED_LABELS
 from nexus_titan.research.remote_history_cost_campaign import _validate, _net, _report, UNIT
 from nexus_titan.research.remote_history_walkforward import _fingerprint, _sign
@@ -56,9 +58,22 @@ def _choose(window, market):
     return chosen, evidence
 
 
-def run_regime_campaign(months):
-    """Prior-only selection; fixed thresholds, no strategy promotion or fills."""
+def run_regime_campaign(months, *, holdout_from=None):
+    """Prior-only selection, or freeze choices before a declared month boundary.
+
+    The frozen mode is a chronological protocol on unverified labels, not
+    evidence of independent or previously unseen market data.
+    """
     _validate(months)
+    frozen_mode = holdout_from is not None
+    if frozen_mode:
+        dates = [m for m, _ in months]
+        if (type(holdout_from) is not date or holdout_from not in dates[1:] or
+                any(b.year*12+b.month-a.year*12-a.month != 1
+                    for a, b in zip(dates, dates[1:]))):
+            raise RemoteHistoryBlocked("Frozen holdout requires a later declared month and contiguous pairs")
+    frozen_window = None
+    frozen_choices = None
     seen = [set(), set()]
     history, sessions, pins = [], [], []
     totals = [{n: [0, 0, 0] for n in ("selected", "baseline", "cash")} for _ in range(2)]
@@ -67,6 +82,11 @@ def run_regime_campaign(months):
         if last and month.year*12+month.month-last.year*12-last.month != 1:
             history.clear()
         last = month
+        in_holdout = frozen_mode and month >= holdout_from
+        if in_holdout and frozen_window is None:
+            frozen_window = tuple(history[-LOOKBACK:])
+            if len(frozen_window) >= WARMUP:
+                frozen_choices = tuple(_choose(frozen_window, i) for i in range(2))
         audits, groups = zip(*(_group(s, raw, month, close_type=Decimal) for s, raw in partitions))
         pins.extend(dict(symbol=s.symbol, month=month.isoformat(), sha256=a["sha256"], rows=a["source_rows"])
                     for (s, _), a in zip(partitions, audits))
@@ -85,22 +105,25 @@ def run_regime_campaign(months):
                 sessions.append(dict(entry, status="EXCLUDED_REPEATED_PRICE_PATH"))
                 continue
             scores, regimes = zip(*(_daily(p) for p in prices))
-            window = history[-LOOKBACK:]
-            if len(window) < WARMUP:
-                sessions.append(dict(entry, status="WARMUP_ONLY"))
+            window = frozen_window if in_holdout else history[-LOOKBACK:]
+            if frozen_mode and not in_holdout:
+                sessions.append(dict(entry, status="CALIBRATION_ONLY"))
+            elif len(window) < WARMUP:
+                sessions.append(dict(entry, status="INSUFFICIENT_FROZEN_CALIBRATION" if in_holdout else "WARMUP_ONLY"))
             else:
                 series = []
                 for i, (spec, _) in enumerate(partitions):
-                    chosen, evidence = _choose(window, i)
+                    chosen, evidence = frozen_choices[i] if in_holdout else _choose(window, i)
                     matched = dict(selected=scores[i][chosen], baseline=scores[i]["SMA_5_10_H30"], cash=scores[i]["CASH"])
                     for name, r in matched.items():
                         totals[i][name] = [x+y for x, y in zip(totals[i][name], r)]
                     series.append(dict(symbol=spec.symbol, selected_rule=chosen, training=evidence,
                                        regime_slots=regimes[i], **{k: _report(v) for k, v in matched.items()}))
                 sessions.append(dict(entry, status="EVALUATED", training_dates=[d for d, _ in window], series=series))
-            history.append((entry["date"], scores))
+            if not in_holdout:
+                history.append((entry["date"], scores))
     n = sum(s["status"] == "EVALUATED" for s in sessions)
-    return dict(schema="titan.remote-history.regime-campaign.v1", evaluated_days=n,
+    report = dict(schema="titan.remote-history.regime-campaign.v1", evaluated_days=n,
                 status="UNVERIFIED_LABEL_REGIME_RESEARCH_ONLY" if n else "INSUFFICIENT_PRIOR_SESSIONS",
                 rules=[name for name, _ in RULES], warmup_days=WARMUP, lookback_days=LOOKBACK,
                 selection_cost_bps=5, stress_cost_bps=10, source_pins=pins, sessions=sessions,
@@ -110,3 +133,13 @@ def run_regime_campaign(months):
                 license_verified=False, execution_costs_verified=False, real_fo_backtest_verified=False,
                 strategy_promotion_authorized=False, paper_order_authorized=False,
                 live_trading_authorized=False, broker_orders_transmitted=0)
+
+    if frozen_mode:
+        report.update(schema="titan.remote-history.frozen-regime-campaign.v1",
+                      status="UNVERIFIED_LABEL_FROZEN_HOLDOUT_ONLY" if n else "INSUFFICIENT_FROZEN_HOLDOUT",
+                      holdout_from=holdout_from.isoformat(),
+                      frozen_training_dates=[d for d, _ in frozen_window],
+                      frozen_rules=[choice[0] for choice in frozen_choices] if frozen_choices else [],
+                      calibration_days=sum(x["status"] == "CALIBRATION_ONLY" for x in sessions),
+                      selection_frozen=True)
+    return report
