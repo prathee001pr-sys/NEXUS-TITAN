@@ -1,12 +1,5 @@
 """Causal feature extraction, historical replication and nested model comparison."""
 
-import numpy as np
-import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
-from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-
 from .data import matrix
 
 ROLES = {
@@ -29,6 +22,9 @@ SLOTS = (61, 121, 181, 241, 301)
 
 
 def features(frames, symbol):
+    import numpy as np
+    import pandas as pd
+
     peer = "BANKNIFTY" if symbol == "NIFTY" else "NIFTY"
     m, p, v = [matrix(frames[k]) for k in (symbol, peer, "VIX")]
     days = m["day"]
@@ -101,10 +97,18 @@ def features(frames, symbol):
 
 
 def logistic():
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
     return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
 
 
 def annual(f, year):
+    from sklearn.linear_model import Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
     train = f[(f.year >= year - 3) & (f.year < year)]
     test = f[f.year == year].copy()
     if len(train) < 100 or test.empty or train.resolved.max() >= test["at"].min():
@@ -129,6 +133,8 @@ def once(d, condition):
 
 
 def consensus(f):
+    import numpy as np
+
     f = f.sort_values("at").copy()
     if f["at"].duplicated().any() or (f["at"] < f.resolved.shift()).any():
         raise ValueError("overlap")
@@ -193,6 +199,13 @@ def splits(f, year):
 
 
 def advanced(f, year):
+    import numpy as np
+    import pandas as pd
+    from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+    from sklearn.linear_model import LogisticRegression, Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
     test = annual(f, year)
     folds, a, b = splits(f, year)
     if b.resolved.max() >= test["at"].min():
@@ -292,6 +305,9 @@ MODELS = [
 
 
 def scorecards(f):
+    import numpy as np
+    import pandas as pd
+
     rows = []
     bins = []
     for label, part in [
@@ -345,6 +361,8 @@ def scorecards(f):
 
 def bootstrap(values, B=2000, block=20, seed=42):
     """Paired moving-block bootstrap of per-day means. Centered one-sided test."""
+    import numpy as np
+
     x = np.asarray(values, float)
     n = len(x)
     block = min(block, n)
@@ -371,6 +389,8 @@ def bootstrap(values, B=2000, block=20, seed=42):
 
 
 def holm(d):
+    import numpy as np
+
     order = np.argsort(d.p.values)
     out = np.zeros(len(d))
     out[order] = np.minimum(
@@ -380,6 +400,8 @@ def holm(d):
 
 
 def compare(f):
+    import pandas as pd
+
     rows = []
     for name, part in [
         ("legacy", f[f.year.between(2019, 2023)]),
@@ -423,6 +445,10 @@ def compare(f):
 
 def frozen(f):
     """Separate fixed refit at the retrospective boundary. No annual holdout feedback."""
+    from sklearn.linear_model import Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
     tr = f[f.year.between(2021, 2023)].copy()
     te = f[f.year >= 2024].copy()
     if te.empty or len(tr) < 100:

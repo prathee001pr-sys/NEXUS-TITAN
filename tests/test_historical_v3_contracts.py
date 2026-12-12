@@ -72,3 +72,20 @@ def test_settlement(right, index, expected):
 def test_existing_independent_veto():
     a, r = DeterministicRiskVetoAgent().evaluate(100000, 0, 0, 4.0, 0, 100, 98)
     assert not r.approved and a.decision == "VETO"
+
+
+def test_imports_do_not_require_optional_research_stack():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src"
+    probe = """import sys, importlib
+sys.path.insert(0,sys.argv[1])
+for component in ('data','derivatives','learning','strategies','contracts'):
+    importlib.import_module('nexus_titan.historical_v3.'+component)
+assert not {'sklearn','pandas','numpy','pyarrow'}.intersection(sys.modules)
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c", probe, str(src)], check=True, timeout=20
+    )

@@ -1,8 +1,5 @@
 """Pure intraday spot proxies. Position changes are executed at subsequent opens."""
 
-import numpy as np
-import pandas as pd
-
 from .data import matrix
 from .learning import bootstrap, holm, once
 
@@ -10,6 +7,9 @@ COSTS = (0, 1, 2, 5, 10)
 
 
 def rules(m):
+    import numpy as np
+    import pandas as pd
+
     c = pd.DataFrame(m["close"].T)
 
     def ema(x, n):
@@ -71,6 +71,8 @@ def rules(m):
 
 
 def record(m, symbol, name, i, a, b, side):
+    import pandas as pd
+
     if (a < 1).any() or (b <= a).any() or (b >= 375).any():
         raise ValueError("invalid trade bounds")
     entry = m["open"][i, a]
@@ -93,6 +95,8 @@ def record(m, symbol, name, i, a, b, side):
 
 def slow(m):
     # No annual fitting. Cap each low-turnover rule at two chronological entries.
+    import numpy as np
+
     c = m["close"]
     hi = m["high"][:, :30].max(1)
     lo = m["low"][:, :30].min(1)
@@ -113,6 +117,9 @@ def slow(m):
 
 
 def backtest(d, symbol):
+    import numpy as np
+    import pandas as pd
+
     m = matrix(d)
     rows = []
     for name, state in rules(m):
@@ -127,6 +134,8 @@ def backtest(d, symbol):
 
 
 def ml_trades(f):
+    import pandas as pd
+
     rows = []
     for k in (
         "price_only",
@@ -178,6 +187,8 @@ def risk_filter(t, limit=150):
 
 
 def summary(x, days, cost):
+    import numpy as np
+
     n = len(x)
     r = x.gross - cost * 2
     g = float(x.gross.sum())
@@ -206,6 +217,8 @@ def summary(x, days, cost):
 
 
 def assess(trades, dates, aligned, symbol):
+    import pandas as pd
+
     metrics = []
     curves = []
     tests = []

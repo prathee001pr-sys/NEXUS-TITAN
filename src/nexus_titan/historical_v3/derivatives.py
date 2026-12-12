@@ -9,9 +9,6 @@ from datetime import datetime
 from pathlib import Path
 from zipfile import ZipFile
 
-import numpy as np
-import pandas as pd
-
 from .data import ARCHIVES, TZ, check, dump, ohlc_ok, sha
 
 COLS = [
@@ -56,6 +53,8 @@ def parse_option(raw):
 
 
 def read_member(raw):
+    import pandas as pd
+
     if raw.splitlines()[0].count(b",") not in (7, 8):
         raise ValueError("unexpected row width")
     d = pd.read_csv(
@@ -85,6 +84,8 @@ def read_member(raw):
 
 
 def curves(archive, root):
+    import pandas as pd
+
     check(archive, "spot.zip")
     results = []
     fs = {}
@@ -131,6 +132,8 @@ def curves(archive, root):
 
 
 def option_month(z, month, key, ym, folder):
+    import pandas as pd
+
     rows = []
     frames = []
     seen = set()
@@ -213,6 +216,8 @@ def option_month(z, month, key, ym, folder):
 
 
 def options(archive, root):
+    import pandas as pd
+
     check(archive, "options.zip")
     items = []
     files = {}
@@ -270,6 +275,8 @@ NSE_PINS = {
 def daily_reference(cache, online):
     import urllib.request
 
+    import pandas as pd
+
     tables = []
     pins = []
     for day, (size, h) in NSE_PINS.items():
@@ -323,6 +330,8 @@ def daily_reference(cache, online):
 
 
 def reconcile(daily, fs, files):
+    import pandas as pd
+
     rows = []
     for day, g in daily[daily.SYMBOL == "NIFTY"].groupby("day"):
         fut = g[g.INSTRUMENT == "FUTIDX"].sort_values("expiry").iloc[0]
@@ -376,6 +385,8 @@ def fee_schedule(day):
 
 
 def size(lot, requested, prior_volume, price, capital, margin, limit=2):
+    import numpy as np
+
     if (
         any(type(x) != int or x <= 0 for x in (lot, requested, limit))
         or not all(np.isfinite([price, capital, margin, prior_volume]))
@@ -397,6 +408,9 @@ def size(lot, requested, prior_volume, price, capital, margin, limit=2):
 
 def scenario(d, files, fs):
     """Single position per instrument/day. Fill size uses lagged volume only."""
+    import numpy as np
+    import pandas as pd
+
     from nexus_titan.cost.charges import calculate_indian_trade_costs
 
     days = d.loc["2020-07":"2020-12"].index.normalize().unique()

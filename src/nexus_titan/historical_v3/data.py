@@ -8,9 +8,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
-
 TZ = "Asia/Kolkata"
 NAMES = {
     "NIFTY": "NIFTY 50_minute.csv",
@@ -114,6 +111,8 @@ def discover(root, cache, online=False):
 
 
 def ohlc_ok(d):
+    import numpy as np
+
     x = d[["open", "high", "low", "close", "volume"]].to_numpy(dtype=float)
     o, h, l, c, v = x.T
     return (
@@ -127,6 +126,8 @@ def ohlc_ok(d):
 
 
 def validate(d, calendar=None):
+    import pandas as pd
+
     d = d.copy()
     if set(d) != set(["date", "open", "high", "low", "close", "volume"]):
         raise ValueError("date and exact OHLCV schema required")
@@ -201,6 +202,8 @@ def validate(d, calendar=None):
 
 
 def bars(d, n):
+    import numpy as np
+
     if n not in (1, 5, 15, 30, 60, 375):
         raise ValueError("invalid interval")
     if n == 1:
@@ -215,6 +218,8 @@ def bars(d, n):
 
 
 def snapshot(path, symbol, root, calendar=None, allow_changed=False):
+    import pandas as pd
+
     digest = sha(path)
     if symbol in PINS and digest != PINS[symbol] and not allow_changed:
         raise ValueError(
@@ -267,6 +272,8 @@ def snapshot(path, symbol, root, calendar=None, allow_changed=False):
 
 
 def matrix(d):
+    import numpy as np
+
     if len(d) % 375 or not d.index.is_monotonic_increasing or not d.index.is_unique:
         raise ValueError("session alignment")
     dates = d.index[::375].normalize()
