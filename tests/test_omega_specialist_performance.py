@@ -91,3 +91,53 @@ def test_cli(tmp_path):
     path.write_text('{"roles":[],"roles":[]}')
     result = subprocess.run([sys.executable, str(script), str(path)], capture_output=True, text=True)
     assert result.returncode == 2 and not result.stdout and 'Duplicate JSON key' in result.stderr
+
+
+@pytest.mark.parametrize("extra", [{"promote_skill": {}}, {"learning_record": {}},
+                                   {"adaptive_specialist_review": {}}, {"decision_alternatives": {}}])
+def test_performance_review_isolated_before_any_specialist_runs(tmp_path, extra):
+    from nexus_titan.self_improvement import EvolutionAgentCoordinator, LearningStore, TitanEvolveEngine
+    store = LearningStore(tmp_path / "review.sqlite")
+    coordinator = EvolutionAgentCoordinator(TitanEvolveEngine(store), llm_enabled=False)
+    for request in ({"specialist_performance_review": plan(), **extra},
+                    {"specialist_performance_review": None}):
+        with pytest.raises(ValueError, match="isolated"):
+            coordinator.run_cycle(request)
+        with pytest.raises(ValueError, match="isolated"):
+            SelfAnalysisAgent().run(EvolutionAgentContext(None, request))
+    with store._connect() as db:
+        assert db.execute("SELECT count(*) FROM audit_log").fetchone()[0] == 0
+
+
+def test_performance_failure_review_is_pinned_across_restart(tmp_path):
+    from nexus_titan.self_improvement import EvolutionAgentCoordinator, LearningStore, TitanEvolveEngine
+    path = tmp_path / "review.sqlite"
+
+    def restart():
+        return EvolutionAgentCoordinator(TitanEvolveEngine(LearningStore(path)), llm_enabled=False)
+
+    def observe(coordinator, sample, expected):
+        outcomes = coordinator.run_cycle({"specialist_performance_review": sample})
+        statuses = {row.agent_id: row.status for row in outcomes}
+        assert len(statuses) == 12
+        assert statuses["SELF_ANALYSIS"] == expected
+        assert statuses["VALIDATION_PROMOTION"] == "BLOCKED"
+
+    coordinator = restart()
+    for _ in range(5):
+        observe(coordinator, {}, "ERROR")
+    checkpoint = {"operation": "checkpoint", "window": 5}
+    tasks = coordinator.run_improvement_review(checkpoint)["result"]["tasks"]
+    task = next(t for t in tasks if t["agent_id"] == "SELF_ANALYSIS")
+    coordinator = restart()
+    assert coordinator.run_improvement_review(checkpoint)["result"]["new_records"] == 0
+    request = {"operation": "evaluate", "learning_id": task["learning_id"]}
+    for _ in range(4):
+        observe(coordinator, plan(), "RESEARCH_ONLY")
+    assert coordinator.run_improvement_review(request)["result"]["disposition"] == "AWAITING_FIXED_WINDOW"
+    observe(coordinator, plan(), "RESEARCH_ONLY")
+    result = coordinator.run_improvement_review(request)["result"]
+    assert result["added"] and result["disposition"] == "LOWER_OBSERVED_ERROR_RATE"
+    assert result["baseline"]["error_events"] == 5 and result["later"]["error_events"] == 0
+    assert not result["independent_test_verified"] and not result["strategy_promotion_authorized"]
+    assert restart().run_improvement_review(request)["result"] == dict(result, added=False)

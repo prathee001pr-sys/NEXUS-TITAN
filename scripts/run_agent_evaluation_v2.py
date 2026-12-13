@@ -9,7 +9,7 @@ import json
 import math
 import random
 import sys
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,12 +18,15 @@ sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
 from nexus_titan.ai_agents.agent_system import MarketAnalystAgent, DeterministicRiskVetoAgent
 from nexus_titan.intelligence import MarketStateBuilder, ConsensusEngine
 from nexus_titan.intelligence.specialist_roles import SPECIALIST_ROLES, SpecialistEvidence, adapt_specialist_evidence
-from nexus_titan.intelligence.adaptive_specialists import evaluate_adaptive_specialists
+from nexus_titan.intelligence.calibration import CalibrationObservation, ProbabilityCalibrator
+from nexus_titan.self_improvement.agents import EvolutionAgentContext, SelfAnalysisAgent
 from nexus_titan.intelligence.specialist_performance import evaluate_specialist_performance
 from scripts.run_evolve_specialist_acceptance import run_acceptance
 
 REGIMES = ('UP', 'DOWN', 'RANGE', 'REVERSAL', 'HIGH_VOL', 'RANDOM')
 SEEDS = (6281, 7319, 9041)
+# Separate synthetic paths for a fixed-policy audit. No selection on these seeds.
+AUDIT_SEEDS = (19001, 19002, 19003)
 START = datetime(2025, 1, 1, 3, 45, tzinfo=timezone.utc)
 MINUTE = timedelta(minutes=1)
 
@@ -70,18 +73,22 @@ def load_csv(path):
 
 
 def replay(rows):
-    """Fixed candidate: abstain on weak trend, reversal conflict or high ATR.
+    """Replay the original, legacy abstention and rolling-reliability challenger.
 
     No fitting or runtime mutation. Score candidates on their own coverage AND
     the shared cohort; compare rule scores to neutral, not calibrated odds.
     """
     agent = MarketAnalystAgent()
     history, events = [], []
+    # Reliability is conditional on observed path efficiency, never generator labels.
+    resolved = {False: deque(maxlen=60), True: deque(maxlen=60)}
     last = None
     for bar in rows:
         t = datetime.fromisoformat(bar['timestamp'])
         if last is not None and t-last != MINUTE:
             history = []
+            for bucket in resolved.values():
+                bucket.clear()
         if len(history) == 20:
             a = agent.analyze(history)
             recent = history[-1]['close']-history[-6]['close']
@@ -89,12 +96,27 @@ def replay(rows):
             candidate = direction
             if direction in ('BUY','SELL') and ((a.directional_efficiency or 0) < .45 or (a.atr_percent or 0) >= 1.0 or recent == 0 or (recent > 0) != (direction == 'BUY')):
                 candidate = 'HOLD'
+            # A persistent trend can still dominate SMA20 during a reversal.
+            # Withhold confirmation after two consecutive contrary closes.
+            persistent = (a.directional_efficiency or 0) >= .75
+            prior = resolved[persistent]
+            sign = 1 if direction == 'BUY' else -1
+            turning = persistent and all(
+                sign * (history[i]['close'] - history[i-1]['close']) < 0 for i in (-2, -1))
+            challenger = 'HOLD' if turning else direction
+            # Ten neutral pseudo-observations shrink sparse histories. A weak
+            # track record cannot invert a signal into an opposite forecast.
+            reliability = max(.5, (5 + sum(prior)) / (10 + len(prior)))
             delta = bar['close']-history[-1]['close']
             previous = history[-1]['close']-history[-2]['close']
             events.append(dict(predicted_at=history[-1]['timestamp'],resolved_at=bar['timestamp'],
                                baseline=direction,candidate=candidate,score=a.confidence,
+                               challenger=challenger, reliability=reliability, prior_calls=len(prior),
                                up=None if delta == 0 else delta > 0,
                                last_move=None if previous == 0 else previous > 0))
+            # Update the underlying analyst even when the challenger abstains.
+            if direction in ('BUY', 'SELL') and delta != 0:
+                prior.append(sign * delta > 0)
         history = (history+[bar])[-20:]
         last = t
     return events
@@ -106,19 +128,73 @@ def metrics(events, key):
     n = len(scored)
     hits = sum((e[key]=='BUY') == e['up'] for e in scored)
     baseline = sum(.5 if e['last_move'] is None else e['last_move']==e['up'] for e in scored)
-    loss = math.fsum(((e['score'] if e[key]=='BUY' else 1-e['score'])-int(e['up']))**2 for e in scored)
+    score_key = 'reliability' if key == 'challenger' else 'score'
+    observations = (
+        CalibrationObservation(str(i), e[score_key], (e[key] == 'BUY') == e['up'],
+                               datetime.fromisoformat(e['predicted_at']),
+                               datetime.fromisoformat(e['resolved_at']))
+        for i, e in enumerate(scored)
+    )
+    calibration = ProbabilityCalibrator(min_samples=30).evaluate(observations)
     return dict(eligible=len(events), decisions=dict(Counter(e[key] for e in events)), scored=n,
                 flat_active=len(active)-n, coverage=len(active)/len(events) if events else None,
                 hit_rate=hits/n if n else None, matched_last_move=baseline/n if n else None,
-                rule_score_brier=loss/n if n else None, neutral_brier=.25 if n else None,
+                rule_score_brier=calibration.brier_score, neutral_brier=.25 if n else None,
+                confidence_ece=calibration.expected_calibration_error,
                 net_correct_per_opportunity=(2*hits-n)/len(events) if events else None,
                 review='DESCRIPTIVE_ONLY' if n >= 30 else 'INSUFFICIENT_EVIDENCE')
 
 
+def review_challenger(events, original=None):
+    """Compare like decisions and charge suppressed calls against all opportunities."""
+    shared = [e for e in events if e['challenger'] in ('BUY', 'SELL')]
+    if original is None:
+        original = metrics(events, 'baseline')
+    retained = metrics(shared, 'baseline')
+    challenger = metrics(events, 'challenger')
+    reasons = []
+    if challenger['scored'] < 30:
+        reasons.append('INSUFFICIENT_MATCHED_CALLS')
+    if original['scored']:
+        if (challenger['coverage'] < .9 * original['coverage']
+                or challenger['scored'] < .9 * original['scored']):
+            reasons.append('COVERAGE_LOSS')
+        if challenger['net_correct_per_opportunity'] < original['net_correct_per_opportunity']:
+            reasons.append('FEWER_NET_CORRECT')
+        if challenger['scored']:
+            if challenger['rule_score_brier'] >= challenger['neutral_brier']:
+                reasons.append('NO_GAIN_VS_NEUTRAL')
+            if challenger['hit_rate'] < original['hit_rate']:
+                reasons.append('LOWER_HIT_RATE')
+            if challenger['rule_score_brier'] > retained['rule_score_brier']:
+                reasons.append('WORSE_MATCHED_BRIER')
+            if challenger['confidence_ece'] > retained['confidence_ece']:
+                reasons.append('WORSE_MATCHED_CALIBRATION')
+    return dict(original=original, matched_original=retained, challenger=challenger,
+                withheld=sum(e['baseline'] != e['challenger'] for e in events),
+                rejection_reasons=reasons)
+
+
 def compare(events):
     shared = [e for e in events if e['candidate'] in ('BUY','SELL')]
-    return dict(original=metrics(events,'baseline'), candidate=metrics(events,'candidate'),
-                shared_original=metrics(shared,'baseline'), shared_candidate=metrics(shared,'candidate'))
+    original = metrics(events, 'baseline')
+    retained = metrics(shared, 'baseline')
+    return dict(original=original, candidate=metrics(events, 'candidate'),
+                shared_original=retained, shared_candidate=metrics(shared, 'candidate'),
+                walk_forward=review_challenger(events, original))
+
+
+def audit_paths(regime):
+    paths = {str(seed): review_challenger(replay(synthetic(seed, regime))) for seed in AUDIT_SEEDS}
+    reasons = sorted({reason for path in paths.values() for reason in path['rejection_reasons']})
+    if reasons:
+        verdict = 'INSUFFICIENT_EVIDENCE' if reasons == ['INSUFFICIENT_MATCHED_CALLS'] else 'REJECT'
+    elif all(p['challenger']['rule_score_brier'] < p['matched_original']['rule_score_brier']
+             for p in paths.values()):
+        verdict = 'DESCRIPTIVE_GAIN_ONLY'
+    else:
+        verdict = 'NO_CONSISTENT_GAIN'
+    return dict(paths=paths, verdict=verdict, reasons=reasons)
 
 
 def consensus_matrix():
@@ -134,26 +210,76 @@ def consensus_matrix():
     output = []
     for name, actions, expected in cases:
         result = ConsensusEngine().evaluate(state,adapt_specialist_evidence(evidence(actions)),expected_roles=roles)
-        output.append(dict(case=name,expected=expected,actual=str(result.decision),passed=str(result.decision)==expected))
+        expected_action = actions[0] if expected == 'TRADE CANDIDATE' else None
+        majority = next((side for side in ('BUY', 'SELL') if actions.count(side) > len(roles)//2), None)
+        output.append(dict(case=name, expected=expected, actual=str(result.decision),
+                           action=result.action, majority_action=majority,
+                           majority_matches_policy=majority == expected_action,
+                           passed=str(result.decision) == expected and result.action == expected_action))
     return output
 
 
-def adaptive_probe(seed=7319):
+def adaptive_probe(seed=7319, *, lagged=False):
     """Construct forecasts from the PREVIOUS outcome, never the target label."""
     rng = random.Random(seed)
     roles = list(SPECIALIST_ROLES)
     events = []
     previous = True
+    history = []
     for i in range(180):
         regime = 'PERSISTENT' if i < 90 else 'ALTERNATING'
         t = START+i*MINUTE
         p = .8 if previous else .2
-        probabilities = {role:(p if j==0 else 1-p if j==1 else .5) for j,role in enumerate(roles)}
+        if lagged:
+            # Four fixed persistence/reversal pairs, with different lags and
+            # strengths. Equal weighting no longer collapses to a constant .5.
+            probabilities = {}
+            for role, lag, strength in zip(roles, (1, 1, 2, 2, 3, 3, 5, 5),
+                                           (.30, -.20, .25, -.15, .20, -.10, .15, -.05), strict=True):
+                sign = 0 if len(history) < lag else (1 if history[-lag] else -1)
+                probabilities[role] = .5 + strength * sign
+        else:
+            probabilities = {role:(p if j==0 else 1-p if j==1 else .5) for j,role in enumerate(roles)}
         # The label is sampled only after the forecasts are fixed.
         outcome = previous if rng.random() < (.85 if i < 90 else .15) else not previous
         events.append(dict(event_id=f'probe-{i}',regime=regime,predicted_at=t.isoformat(),resolved_at=(t+MINUTE).isoformat(),outcome=outcome,evidence_split='OUT_OF_SAMPLE',probabilities=probabilities))
+        history.append(outcome)
         previous = outcome
     return dict(event_definition='SYNTHETIC_NEXT_UP',roles=roles,events=events)
+
+
+def specialist_benchmarks(probe):
+    """Use EVOLVE self-analysis and score fixed lanes on the same post-warmup targets."""
+    analyst = SelfAnalysisAgent()
+
+    def review(key):
+        result = analyst.run(EvolutionAgentContext(None, {key: probe}))
+        if result.status != 'RESEARCH_ONLY':
+            raise ValueError('Specialist review failed')
+        return result.artifacts
+
+    performance = review('specialist_performance_review')
+    adaptive = review('adaptive_specialist_review')
+    if performance['input_sha256'] != adaptive['input_sha256']:
+        raise ValueError('Specialist review input mismatch')
+    forecasts = {event['event_id']: event for event in probe['events']}
+    matched = [forecasts[row['event_id']] for row in adaptive['evaluated_events']]
+    fixed = evaluate_specialist_performance(dict(probe, events=matched))
+    adaptive['matched_fixed_lanes'] = {
+        role: report['overall'] for role, report in fixed['role_reports'].items()
+    }
+    # Equal weights equal neutral on this symmetric probe. Report the
+    # strongest fixed comparator post hoc, never as a selected live role.
+    adaptive['fixed_lane_review'] = 'INSUFFICIENT_EVIDENCE'
+    if matched:
+        best = min(lane['brier_score'] for lane in adaptive['matched_fixed_lanes'].values())
+        gain = best - adaptive['overall']['adaptive_brier']
+        adaptive['overall']['gain_vs_best_fixed_lane'] = gain
+        if adaptive['status'] != 'INSUFFICIENT_EVIDENCE':
+            adaptive['fixed_lane_review'] = (
+                'DESCRIPTIVE_GAIN_ONLY' if adaptive['status'] == 'HISTORICAL_GAIN_FOR_REVIEW'
+                and gain >= adaptive['policy']['min_descriptive_gain'] else 'REJECT')
+    return performance, {k: v for k, v in adaptive.items() if k != 'evaluated_events'}
 
 
 def risk_matrix():
@@ -172,14 +298,23 @@ def run(csv_path=None):
         groups = {regime:[e for seed in SEEDS for e in replay(synthetic(seed,regime))] for regime in REGIMES}
     else:
         rows,digest = load_csv(csv_path)
-        groups = {'USER_SUPPLIED_UNVERIFIED':replay(rows)}
+        events = replay(rows)
+        if not events:
+            raise ValueError('No continuous 21-minute window for evaluation')
+        groups = {'USER_SUPPLIED_UNVERIFIED': events}
     probe = adaptive_probe()
-    adaptive = evaluate_adaptive_specialists(probe)
+    performance, adaptive = specialist_benchmarks(probe)
+    _, lagged = specialist_benchmarks(adaptive_probe(lagged=True))
     return dict(schema='titan.agent-evaluation.offline.v2',source='SYNTHETIC' if csv_path is None else 'USER_SUPPLIED_UNVERIFIED',source_sha256=digest,
-                market={k:compare(v) for k,v in groups.items()},consensus=consensus_matrix(),risk=risk_matrix(),evolve=run_acceptance(),
-                specialist_probe_source='SYNTHETIC_PREVIOUS_LABEL_RULES_NOT_ACTUAL_AGENT_FORECASTS',specialist_performance=evaluate_specialist_performance(probe),
-                adaptive={k:v for k,v in adaptive.items() if k!='evaluated_events'},
-                limitations=['Candidate abstention is research-only and not independently validated.','No P&L or calibration claim; no authenticated market data.','Eight lanes are adapters; synthetic probabilities are test inputs.'],
+                market={k:compare(v) for k,v in groups.items()},
+                synthetic_audit={k:audit_paths(k) for k in REGIMES} if csv_path is None else None,
+                consensus=consensus_matrix(),risk=risk_matrix(),evolve=run_acceptance(),
+                specialist_probe_source='SYNTHETIC_PREVIOUS_LABEL_RULES_NOT_ACTUAL_AGENT_FORECASTS',specialist_performance=performance,
+                adaptive=adaptive, synthetic_lagged_benchmark=lagged,
+                limitations=['Research only. Synthetic audit paths share a generator with development paths.',
+                             'Confidence measures next-bar correctness. No P&L or market validation.',
+                             'Eight evidence adapters receive synthetic rules, not independent forecasts.',
+                             'Consensus measures policy agreement on designed scenarios.'],
                 real_market_data_verified=False,weight_change_authorized=False,strategy_promotion_authorized=False,paper_order_authorized=False,live_trading_authorized=False,broker_orders_transmitted=0)
 
 

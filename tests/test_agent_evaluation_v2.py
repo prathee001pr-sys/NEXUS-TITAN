@@ -79,3 +79,87 @@ def test_complete_report_is_offline():
     assert r['adaptive']['overall']['samples']==150
     assert not any(r[k] for k in ('real_market_data_verified','weight_change_authorized','strategy_promotion_authorized','paper_order_authorized','live_trading_authorized','broker_orders_transmitted'))
     json.dumps(r,allow_nan=False)
+
+
+def test_walk_forward_excludes_target_and_resets_history():
+    rows = synthetic(SEEDS[0], 'UP')
+    original = replay(rows)
+    assert original[0]['prior_calls'] == 0 and original[0]['reliability'] == .5
+    assert original[-1]['prior_calls'] == 60
+    altered = deepcopy(rows)
+    altered[100]['close'] = altered[100]['low']
+    changed = replay(altered)
+    assert original[80]['up'] != changed[80]['up']
+    assert changed[80] == dict(original[80], up=changed[80]['up'])
+    assert changed[81]['reliability'] < original[81]['reliability']
+    for bar in rows[100:]:
+        bar['timestamp'] = (datetime.fromisoformat(bar['timestamp']) + timedelta(days=1)).isoformat()
+    assert replay(rows)[80:] == replay(rows[100:])
+
+
+def test_walk_forward_rejects_coverage_loss_and_confidence_regression():
+    from scripts.run_agent_evaluation_v2 import review_challenger
+    events = replay(synthetic(SEEDS[0], 'UP'))
+    for event in events[:100]:
+        event['challenger'] = 'HOLD'
+    for event in events[100:]:
+        event['reliability'] = .51
+    review = review_challenger(events)
+    assert review['withheld'] == 100
+    assert review['matched_original']['scored'] == review['challenger']['scored'] == 120
+    assert set(review['rejection_reasons']) == {
+        'COVERAGE_LOSS', 'FEWER_NET_CORRECT', 'WORSE_MATCHED_BRIER', 'WORSE_MATCHED_CALIBRATION'}
+    assert review_challenger([])['rejection_reasons'] == ['INSUFFICIENT_MATCHED_CALLS']
+
+
+def test_synthetic_audit_retains_neutral_benchmark_and_conservative_verdict():
+    from scripts.run_agent_evaluation_v2 import AUDIT_SEEDS, audit_paths
+    assert set(AUDIT_SEEDS).isdisjoint(SEEDS)
+    for regime in ('RANDOM', 'HIGH_VOL'):
+        audit = audit_paths(regime)
+        assert audit['verdict'] == 'REJECT'
+        assert 'NO_GAIN_VS_NEUTRAL' in audit['reasons']
+    assert audit_paths('RANGE')['verdict'] == 'INSUFFICIENT_EVIDENCE'
+    reversal = audit_paths('REVERSAL')
+    assert reversal['verdict'] == 'DESCRIPTIVE_GAIN_ONLY'
+    for path in reversal['paths'].values():
+        assert path['challenger']['hit_rate'] >= path['original']['hit_rate']
+        assert path['challenger']['rule_score_brier'] < path['matched_original']['rule_score_brier']
+
+
+def test_fixed_lanes_match_post_warmup_identity_even_if_input_reordered():
+    from scripts.run_agent_evaluation_v2 import specialist_benchmarks, SPECIALIST_ROLES
+    plan = adaptive_probe(lagged=True)
+    forecasts = plan['events'][30:]
+    plan['events'].reverse()
+    _, report = specialist_benchmarks(plan)
+    assert set(report['matched_fixed_lanes']) == set(SPECIALIST_ROLES)
+    assert report['overall']['equal_brier'] != .25
+    assert report['overall']['gain_vs_equal'] > 0
+    assert report['overall']['gain_vs_best_fixed_lane'] < 0
+    assert report['fixed_lane_review'] == 'REJECT'
+    for role, lane in report['matched_fixed_lanes'].items():
+        assert lane['samples'] == report['overall']['samples'] == len(forecasts)
+        loss = sum((e['probabilities'][role] - e['outcome'])**2 for e in forecasts)
+        assert lane['brier_score'] == pytest.approx(loss / len(forecasts))
+    assert report['weight_change_authorized'] is False
+
+
+def test_consensus_checks_direction_and_withholds_unsafe_majorities():
+    cases = consensus_matrix()
+    assert [c['action'] for c in cases[:2]] == ['BUY', 'SELL']
+    assert all(c['action'] is None for c in cases[2:])
+    assert sum(c['majority_matches_policy'] for c in cases) == 3
+
+
+def test_csv_with_no_contiguous_window_cannot_report_success(tmp_path):
+    rows = synthetic(SEEDS[0], 'UP')[:30]
+    for i, row in enumerate(rows):
+        row['timestamp'] = (datetime.fromisoformat(row['timestamp']) + timedelta(minutes=i)).isoformat()
+    path = tmp_path / 'fragmented.csv'
+    with path.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(ValueError, match='continuous'):
+        run(path)
