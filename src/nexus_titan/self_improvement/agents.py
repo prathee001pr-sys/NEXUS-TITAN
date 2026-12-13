@@ -198,22 +198,26 @@ class LearningMemoryAgent(SpecialistAgent):
                             (f"Retrieved {len(found)} matching record(s).",), artifacts)
 
 
+def _validate_specialist_review(payload: Mapping[str, Any]) -> None:
+    # Reject mixed requests before any other specialist can write or promote.
+    for key in ("adaptive_specialist_review", "specialist_performance_review"):
+        if key in payload and (len(payload) != 1 or payload[key] is None):
+            raise ValueError("Specialist review must be isolated.")
+
+
 class SelfAnalysisAgent(SpecialistAgent):
     agent_id = "SELF_ANALYSIS"
     purpose = "Identify measurable performance weaknesses, classify market regime, and record post-mortem evidence."
 
     def run(self, context: EvolutionAgentContext) -> AgentOutcome:
+        _validate_specialist_review(context.payload)
         adaptive = context.get("adaptive_specialist_review")
         if adaptive is not None:
-            if set(context.payload) != {"adaptive_specialist_review"}:
-                raise ValueError("Adaptive specialist review must be isolated.")
             report = evaluate_adaptive_specialists(adaptive)
             return self.outcome("RESEARCH_ONLY", "Historical adaptive specialist policy evaluated.",
                                 tuple(report["limitations"]), report)
         review = context.get("specialist_performance_review")
         if review is not None:
-            if context.get("performance_metrics") is not None:
-                raise ValueError("Specialist performance review must be isolated from strategy metrics.")
             report = evaluate_specialist_performance(review)
             return self.outcome("RESEARCH_ONLY", "Matched specialist performance evaluated.",
                                 tuple(report["limitations"]), report)
@@ -626,10 +630,7 @@ class EvolutionAgentCoordinator:
     def run_cycle(self, payload: Mapping[str, Any] | None = None,
                   project_root: str | Path | None = None) -> list[AgentOutcome]:
         cycle_payload = dict(payload or {})
-        if "adaptive_specialist_review" in cycle_payload and (
-                set(cycle_payload) != {"adaptive_specialist_review"}
-                or cycle_payload["adaptive_specialist_review"] is None):
-            raise ValueError("Adaptive specialist review must be isolated.")
+        _validate_specialist_review(cycle_payload)
         root = Path(project_root).resolve() if project_root else None
         isolated = bool(fo_research_operations(cycle_payload))
         context = EvolutionAgentContext(self.engine, {} if isolated else cycle_payload, root,
