@@ -128,6 +128,24 @@ class MarketAnalystAgent:
             score *= efficiency * max(0., 1 - n / max(1, edge * edge))
         return .5 + score
 
+    @staticmethod
+    def research_session_rule(days, *, cost_bps):
+        """Fit one offline context using only closed sessions, never today's result.
+
+        Require positive average net edge even with the best session removed.
+        Fit correctness separately from net returns. Evidence cannot flip a call.
+        """
+        calls = sum(len(rows) for rows in days)
+        outcomes = [correct for rows in days for _, correct in rows if correct is not None]
+        margins = [math.fsum(gross - cost_bps for gross, _ in rows)/len(rows) for rows in days if rows]
+        strongest_removed = ((math.fsum(margins) - max(margins))/(len(margins)-1)
+                             if len(margins) > 1 else None)
+        score = (5 + sum(outcomes))/(10 + len(outcomes))
+        supported = len(margins) >= 5 and len(outcomes) >= 30
+        return dict(sessions=len(margins), calls=calls, nonflat=len(outcomes),
+                    lower_sensitivity_bps=strongest_removed, confidence=max(.5, score),
+                    admit=supported and score > .5 and strongest_removed > 0)
+
 
 class DeterministicRiskVetoAgent:
     """Authoritative deterministic veto agent. An LLM cannot override this veto."""

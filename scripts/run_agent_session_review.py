@@ -198,34 +198,73 @@ def diagnostic_priorities(store, identities):
                 paper_order_authorized=False, live_trading_authorized=False, broker_orders_transmitted=0)
 
 
+def _synthetic_sessions():
+    """Eighty-one synthetic IST dates, no calendar or exchange authenticity."""
+    from scripts.run_agent_evaluation_v2 import _stress_bars
+    rows = []
+    anchor = datetime(2026, 6, 2, 3, 45, tzinfo=timezone.utc)
+    regimes = ('UP', 'RANDOM', 'REVERSAL', 'DOWN', 'HIGH_VOL')
+    for day in range(81):
+        for minute, bar in enumerate(_stress_bars(62003 + day, regimes[day % len(regimes)])):
+            rows.append(dict(bar, timestamp=(anchor + timedelta(days=day, minutes=minute)).isoformat()))
+    return rows
+
+
+def integrated_review(rows, source):
+    from scripts.run_agent_evaluation_v2 import replay, _digest
+    from scripts.run_agent_cost_review import cost_guard_review
+    events = replay(rows)
+    predictions = _digest([(e['predicted_at'],e['confirmation'],e['confirmation_score']) for e in events])
+    if source == 'SYNTHETIC' and (
+            _digest(rows) != '491e634e7ad24c89280d8918855c4e41fb6b5df89618cd2fd42b1206a76030e7'
+            or predictions != 'ee9001ad3e99060a50e0ed8a83f49ad79b857406aae81ca25cae4f93ffc632e8'):
+        raise ValueError('Frozen synthetic session inputs or forecasts changed')
+    costs = cost_guard_review(rows, events, source=source, experiment=True)
+    experiment = costs.pop('experiment')
+    experiment['forecast_sha256'] = predictions
+    return dict(session_review=session_benchmark(events, source=source),
+                cost_review=costs, experiment=experiment)
+
+
 def main():
     sys.path[:0] = [str(ROOT/'src'), str(ROOT)]
-    from scripts.run_agent_evaluation_v2 import load_csv, replay, _publish, _same_path
+    from scripts.run_agent_evaluation_v2 import load_csv, _publish, _same_path
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--csv', type=Path)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument('--csv', type=Path)
+    inputs.add_argument('--synthetic', action='store_true', help='Replay pinned synthetic stress sessions')
+    parser.add_argument('--checkpoint', action='store_true', help='Record the bounded experiment in the learning DB')
     parser.add_argument('--learning-db', type=Path)
     parser.add_argument('--trial', nargs='+')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    if bool(args.learning_db) != bool(args.trial) or not (args.csv or args.trial):
-        parser.error('Provide a market CSV and/or an existing learning DB with diagnostic trial IDs')
+    if args.checkpoint and not (args.csv or args.synthetic):
+        parser.error('--checkpoint requires session inputs')
+    if bool(args.learning_db) != bool(args.trial or args.checkpoint) or not (args.csv or args.synthetic or args.trial):
+        parser.error('Provide session inputs and/or a learning DB with trial IDs or --checkpoint')
     protected = [p for p in (args.csv, args.learning_db) if p is not None]
     if args.learning_db:
         protected += [Path(str(args.learning_db.resolve())+s) for s in ('-wal','-shm','-journal')]
-    if any(_same_path(args.output, p) for p in protected):
-        parser.error('Output must be separate from all input files')
+    if (any(_same_path(args.output, p) for p in protected)
+            or (args.csv and any(_same_path(args.csv, p) for p in protected[1:]))):
+        parser.error('Output, market data and learning database must be separate')
     report = {}
     if args.csv:
         rows, digest = load_csv(args.csv)
-        from scripts.run_agent_cost_review import cost_guard_review
-        events = replay(rows)
-        report['session_review'] = session_benchmark(events, source='USER_SUPPLIED_UNVERIFIED')
-        report['cost_review'] = cost_guard_review(rows, events, source='USER_SUPPLIED_UNVERIFIED')
+        report = integrated_review(rows, 'USER_SUPPLIED_UNVERIFIED')
         report['source_sha256'] = digest
+    elif args.synthetic:
+        report = integrated_review(_synthetic_sessions(), 'SYNTHETIC')
     if args.trial:
         from nexus_titan.self_improvement.engine import LearningStore
         from scripts.run_evolve_cohort_review import cohort_priorities
         report['diagnostics'] = cohort_priorities(LearningStore(args.learning_db, read_only=True), args.trial)
+    if args.checkpoint:
+        from nexus_titan.self_improvement.engine import LearningStore
+        if report['experiment']['status'] != 'EVALUATED':
+            parser.error('Insufficient sessions for a frozen experiment')
+        report['checkpoint'] = LearningStore(args.learning_db).checkpoint_session_experiment(
+            report['experiment'], args.trial or ())
     _publish(report, args.output)
     return 0
 
