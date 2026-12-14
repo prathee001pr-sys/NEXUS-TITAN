@@ -167,3 +167,31 @@ def test_regime_comparisons_expose_sparse_and_losing_windows():
     assert report['underpowered_regimes'] == ['RARE']
     assert report['mixture_regressions'] == ['MAIN']
     assert report['mixture_review'] == 'REJECT'
+
+
+def test_local_specialization_is_causal_and_cannot_hide_fixed_lane_regression():
+    p = plan(140)
+    for i, event in enumerate(p['events']):
+        event['regime'] = 'FIRST' if i < 70 else 'SECOND'
+        if i >= 70:
+            event['probabilities'][B], event['probabilities'][A] = event['probabilities'][A], .5
+    result = evaluate_adaptive_specialists(p)
+    rows = result['evaluated_events']
+    assert rows[0]['local_leaders'] == [A]
+    assert rows[40]['local_leaders'] == []
+    assert rows[40]['local_probability'] == rows[40]['mixture_probability']
+    assert rows[70]['local_leaders'] == [B]
+    assert result['by_regime']['SECOND']['best_fixed_brier'] == pytest.approx(.01)
+    assert 'SECOND' in result['local_regressions'] and result['local_review'] == 'REJECT'
+    p['events'][100]['outcome'] = not p['events'][100]['outcome']
+    changed = evaluate_adaptive_specialists(p)['evaluated_events']
+    assert rows[70]['local_probability'] == changed[70]['local_probability']
+
+
+def test_tied_local_specialists_are_averaged_without_role_order_bias():
+    p = plan(100)
+    for event in p['events']:
+        event['probabilities'][B] = event['probabilities'][A]
+    report = evaluate_adaptive_specialists(p)
+    assert report['evaluated_events'][-1]['local_leaders'] == sorted([A,B])
+    assert report['local_review'] == 'REJECT'

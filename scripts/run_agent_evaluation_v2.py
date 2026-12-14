@@ -654,7 +654,8 @@ def synthetic_weight_audit():
                     event['regime'] = 'UNKNOWN'
             report = evaluate_adaptive_specialists(probe)
             paths[str(seed)][condition] = dict(scores=report['overall'],
-                                               review=report['mixture_review'])
+                                               review=report['mixture_review'],
+                                               local_review=report['local_review'])
     return paths
 
 
@@ -670,6 +671,8 @@ def _archived_consensus(matched, bars, evidence, digest):
     decisions = Counter()
     votes = Counter()
     hits = calls = stale = 0
+    majority_calls = majority_correct = unsafe_actions = 0
+    lane_health = {role: Counter() for role in SPECIALIST_ROLES}
     builder = MarketStateBuilder()
     consensus = ConsensusEngine()
     for event in matched:
@@ -686,10 +689,14 @@ def _archived_consensus(matched, bars, evidence, digest):
             action = 'HOLD'
             if stamp - issued >= MINUTE:
                 stale += 1
+                lane_health[role]['stale'] += 1
             elif probability > .55:
                 action = 'BUY'
             elif probability < .45:
                 action = 'SELL'
+            if action != 'HOLD':
+                lane_health[role]['calls'] += 1
+                lane_health[role]['wrong'] += (action == 'BUY') != event['outcome']
             lanes.append(SpecialistEvidence(role, action, 'Archived next-bar probability', identity,
                                             'Withhold stale or uncertain evidence'))
         result = consensus.evaluate(state, adapt_specialist_evidence(lanes), expected_roles=SPECIALIST_ROLES)
@@ -699,10 +706,22 @@ def _archived_consensus(matched, bars, evidence, digest):
             votes['conflicting_events'] += 1
         if 'HOLD' in sides:
             votes['withheld_events'] += 1
+        counts = Counter(lane.action for lane in lanes)
+        for side in ('BUY', 'SELL'):
+            if counts[side] > len(lanes)//2:
+                majority_calls += 1
+                majority_correct += (side == 'BUY') == event['outcome']
         if result.action is not None:
+            unsafe_actions += sides != {result.action}
             calls += 1
             hits += (result.action == 'BUY') == event['outcome']
+    if unsafe_actions:
+        raise ValueError('Consensus admitted conflicting, uncertain or stale evidence')
     return dict(decisions=dict(decisions), matched=len(matched), directional_calls=calls,
+                net_correct=2*hits-calls, false_signals=calls-hits, unsafe_actions=unsafe_actions,
+                majority_calls=majority_calls, majority_net_correct=2*majority_correct-majority_calls,
+                lane_health={role: {k: counts[k] for k in ('stale', 'calls', 'wrong')}
+                             for role, counts in lane_health.items()},
                 hit_rate=hits / calls if calls else None, coverage=calls / len(matched),
                 conflicting_events=votes['conflicting_events'], withheld_events=votes['withheld_events'],
                 stale_lane_count=stale, neutral_band=[.45, .55], paper_order_authorized=False,
@@ -762,6 +781,7 @@ def archived_forecasts(path, digest, events, rows):
         raise ValueError('No non-flat matched forecasts')
     bars = {bar['timestamp']: bar for bar in rows}
     consensus = _archived_consensus(matched, bars, evidence, digest)
+    consensus['coverage_all_eligible'] = consensus['directional_calls'] / len(events)
     # A stale lane withholds consensus and excludes the entire target from
     # model fitting and scoring, including the adaptive warm-up.
     fresh = [event for event in matched if all(

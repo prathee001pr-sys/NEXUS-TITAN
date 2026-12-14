@@ -357,6 +357,11 @@ def test_archive_consensus_respects_conflicts_stale_and_uncertain_lanes(tmp_path
     assert review['decisions'] == {'WAIT FOR CONFIRMATION': 3, 'TRADE CANDIDATE': 67}
     assert review['stale_lane_count'] == review['conflicting_events'] == 1
     assert review['withheld_events'] == 2
+    assert review['unsafe_actions'] == review['false_signals'] == 0
+    assert review['net_correct'] == 67 and review['majority_net_correct'] == 70
+    assert review['coverage_all_eligible'] == 67/80
+    assert sum(row['stale'] for row in review['lane_health'].values()) == 1
+    assert sum(row['wrong'] for row in review['lane_health'].values()) == 1
     assert output['archived_forecasts']['excluded_stale'] == 1
     assert output['archived_forecasts']['adaptive']['overall']['samples'] == 39
     assert review['coverage'] == 67 / 70 and review['hit_rate'] == 1
