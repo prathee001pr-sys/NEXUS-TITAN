@@ -286,3 +286,45 @@ def test_forecast_cli_protects_source_and_reports_coverage(tmp_path, monkeypatch
     result = json.loads(output.read_text())
     assert result['archived_forecasts']['covered'] == 70
     assert not result['weight_change_authorized']
+
+
+def test_archive_consensus_respects_conflicts_stale_and_uncertain_lanes(tmp_path):
+    market, rows = _archive_fixture(tmp_path)
+    rows[0]['probability_up'] = .1
+    rows[8]['issued_at'] = rows[0]['issued_at']
+    rows[16]['probability_up'] = .5
+    output = run(market, _write_forecasts(tmp_path, rows[::-1]))
+    review = output['archived_forecasts']['consensus']
+    assert review['decisions'] == {'WAIT FOR CONFIRMATION': 3, 'TRADE CANDIDATE': 67}
+    assert review['stale_lane_count'] == review['conflicting_events'] == 1
+    assert review['withheld_events'] == 2
+    assert output['archived_forecasts']['excluded_stale'] == 1
+    assert output['archived_forecasts']['adaptive']['overall']['samples'] == 39
+    assert review['coverage'] == 67 / 70 and review['hit_rate'] == 1
+    assert not review['paper_order_authorized'] and not review['independent_evidence_verified']
+
+
+def test_selective_review_is_causal_and_scores_withheld_calls_at_neutral():
+    from scripts.run_agent_evaluation_v2 import CHALLENGE_SEEDS, AUDIT_SEEDS, selective_review
+    assert set(CHALLENGE_SEEDS).isdisjoint(SEEDS + AUDIT_SEEDS)
+    rows = synthetic(CHALLENGE_SEEDS[0], 'REVERSAL')
+    events = replay(rows)
+    assert replay(rows[:121]) == events[:101]
+    assert events[100]['selective'] == 'BUY'
+    assert events[101]['selective'] == 'HOLD'
+    assert all(e['selective'] in (e['challenger'], 'HOLD') for e in events)
+    result = selective_review(events)
+    retained = result['matched_previous']
+    assert retained['scored'] == result['selective']['scored']
+    n = retained['scored']
+    assert result['filter_only_brier'] == pytest.approx(
+        (n * retained['rule_score_brier'] + (len(events)-n)*.25) / len(events))
+    assert 'MATCHED_CALIBRATION_REGRESSION' in result['reasons']
+
+
+def test_noise_does_not_qualify_by_removing_calls():
+    from scripts.run_agent_evaluation_v2 import challenge_paths
+    for regime in ('HIGH_VOL', 'RANDOM'):
+        report = challenge_paths(regime)
+        assert 'COVERAGE_LOSS' in report['reasons']
+        assert report['paths_passing'] == 0

@@ -28,6 +28,8 @@ REGIMES = ('UP', 'DOWN', 'RANGE', 'REVERSAL', 'HIGH_VOL', 'RANDOM')
 SEEDS = (6281, 7319, 9041)
 # Separate synthetic paths for a fixed-policy audit. No selection on these seeds.
 AUDIT_SEEDS = (19001, 19002, 19003)
+# Disjoint from the paths used to diagnose the hard abstention filter.
+CHALLENGE_SEEDS = (26141, 26143, 26147, 26149, 26153)
 START = datetime(2025, 1, 1, 3, 45, tzinfo=timezone.utc)
 MINUTE = timedelta(minutes=1)
 
@@ -113,11 +115,20 @@ def replay(rows):
             # A descriptive filter only: serially dependent calls are not IID.
             supported = len(prior) >= 30 and 2 * hits - len(prior) > 1.96 * math.sqrt(len(prior))
             guarded = challenger if supported else 'HOLD'
+            # A coherent path needs no history warm-up. In noisy conditions
+            # shrink excess confidence continuously towards neutral instead of
+            # dropping the entire cohort. Confirm a new turn against the last
+            # five closes, using only bars already visible at prediction time.
+            previous = history[-1]['close'] - history[-2]['close']
+            conflict = sign * recent <= 0 or sign * previous < 0
+            selective = 'HOLD' if conflict else direction
+            efficiency = a.directional_efficiency or 0.
+            selective_score = .5 + (reliability - .5) * efficiency
             delta = bar['close']-history[-1]['close']
-            previous = history[-1]['close']-history[-2]['close']
             events.append(dict(predicted_at=history[-1]['timestamp'],resolved_at=bar['timestamp'],
                                baseline=direction,candidate=candidate,score=a.confidence,
                                challenger=challenger, reliability=reliability, prior_calls=len(prior),
+                               selective=selective, selective_score=selective_score,
                                guarded=guarded, observed_regime=a.regime or 'UNKNOWN',
                                up=None if delta == 0 else delta > 0,
                                last_move=None if previous == 0 else previous > 0))
@@ -129,13 +140,19 @@ def replay(rows):
     return events
 
 
+def _score_key(key):
+    if key == 'selective':
+        return 'selective_score'
+    return 'reliability' if key in ('challenger', 'guarded') else 'score'
+
+
 def metrics(events, key):
     active = [e for e in events if e[key] in ('BUY','SELL')]
     scored = [e for e in active if e['up'] is not None]
     n = len(scored)
     hits = sum((e[key]=='BUY') == e['up'] for e in scored)
     baseline = sum(.5 if e['last_move'] is None else e['last_move']==e['up'] for e in scored)
-    score_key = 'reliability' if key in ('challenger', 'guarded') else 'score'
+    score_key = _score_key(key)
     observations = (
         CalibrationObservation(str(i), e[score_key], (e[key] == 'BUY') == e['up'],
                                datetime.fromisoformat(e['predicted_at']),
@@ -152,19 +169,20 @@ def metrics(events, key):
                 review='DESCRIPTIVE_ONLY' if n >= 30 else 'INSUFFICIENT_EVIDENCE')
 
 
-def uncertainty_review(events):
+def uncertainty_review(events, key="guarded"):
     """Score every non-flat opportunity, pricing abstentions at neutral probability."""
     scored = [e for e in events if e['up'] is not None]
-    active = metrics(events, 'guarded')
+    active = metrics(events, key)
 
-    def brier(key):
+    def brier(key, score_key):
         if not scored:
             return None
         losses = (.25 if e[key] == 'HOLD' else
-                  (e['reliability'] - ((e[key] == 'BUY') == e['up'])) ** 2 for e in scored)
+                  (e[score_key] - ((e[key] == 'BUY') == e['up'])) ** 2 for e in scored)
         return math.fsum(losses) / len(scored)
 
-    previous, guarded = brier('challenger'), brier('guarded')
+    previous = brier('challenger', 'reliability')
+    guarded = brier(key, _score_key(key))
     if active['scored'] < 30:
         verdict = 'INSUFFICIENT_EVIDENCE'
     elif guarded >= min(previous, .25):
@@ -172,6 +190,7 @@ def uncertainty_review(events):
     else:
         verdict = 'DESCRIPTIVE_GAIN_ONLY'
     return dict(comparable_events=len(scored), prior_brier=previous, guarded_brier=guarded,
+                filter_only_brier=brier(key, 'reliability'),
                 neutral_brier=.25 if scored else None, directional=active, verdict=verdict)
 
 
@@ -212,7 +231,41 @@ def compare(events):
     retained = metrics(shared, 'baseline')
     return dict(original=original, candidate=metrics(events, 'candidate'),
                 shared_original=retained, shared_candidate=metrics(shared, 'candidate'),
-                walk_forward=review_challenger(events, original))
+                walk_forward=review_challenger(events, original),
+                selective_review=selective_review(events))
+
+
+def selective_review(events):
+    """Evaluate signal retention and calibration on the same resolved opportunities."""
+    comparison = uncertainty_review(events, 'selective')
+    calls = comparison['directional']
+    previous = metrics(events, 'challenger')
+    retained = [e for e in events if e['selective'] != 'HOLD']
+    matched = metrics(retained, 'challenger')
+    reasons = []
+    if calls['scored'] < 30:
+        reasons.append('INSUFFICIENT_EVIDENCE')
+    if calls['scored'] < .9 * previous['scored']:
+        reasons.append('COVERAGE_LOSS')
+    if calls['scored']:
+        if comparison['guarded_brier'] >= .25:
+            reasons.append('NO_GAIN_VS_NEUTRAL')
+        if comparison['guarded_brier'] >= comparison['prior_brier']:
+            reasons.append('NO_OPPORTUNITY_GAIN')
+        if calls['rule_score_brier'] > matched['rule_score_brier']:
+            reasons.append('MATCHED_CALIBRATION_REGRESSION')
+        if calls['net_correct_per_opportunity'] < previous['net_correct_per_opportunity']:
+            reasons.append('FEWER_NET_CORRECT')
+    return dict(previous=previous, selective=calls, matched_previous=matched,
+                previous_brier=comparison['prior_brier'], selective_brier=comparison['guarded_brier'],
+                filter_only_brier=comparison['filter_only_brier'],
+                reasons=reasons, verdict='REJECT' if reasons else 'DESCRIPTIVE_GAIN_ONLY')
+
+
+def challenge_paths(regime):
+    paths = {str(seed): selective_review(replay(synthetic(seed, regime))) for seed in CHALLENGE_SEEDS}
+    return dict(paths=paths, reasons=sorted({r for path in paths.values() for r in path['reasons']}),
+                paths_passing=sum(not path['reasons'] for path in paths.values()))
 
 
 def audit_paths(regime):
@@ -319,7 +372,51 @@ def _utc_stamp(value):
     return stamp.astimezone(timezone.utc)
 
 
-def archived_forecasts(path, digest, events):
+def _archived_consensus(matched, bars, evidence, digest):
+    """Review the complete roster on the bar visible when the forecasts were issued."""
+    decisions = Counter()
+    votes = Counter()
+    hits = calls = stale = 0
+    builder = MarketStateBuilder()
+    consensus = ConsensusEngine()
+    for event in matched:
+        key = event['predicted_at']
+        stamp = _utc_stamp(key)
+        state = builder.build(exchange='UNVERIFIED', symbol='UNVERIFIED', interval='1m',
+                              event_time=stamp, ingest_time=stamp, price_volume=bars[key],
+                              regime={'label': event['regime']}, options_flow={'status': 'UNVERIFIED'},
+                              context={'source': 'ARCHIVE_REPLAY'}, provenance={'source_id': digest})
+        lanes = []
+        for role in SPECIALIST_ROLES:
+            probability = event['probabilities'][role]
+            identity, issued = evidence[key][role]
+            action = 'HOLD'
+            if stamp - issued >= MINUTE:
+                stale += 1
+            elif probability > .55:
+                action = 'BUY'
+            elif probability < .45:
+                action = 'SELL'
+            lanes.append(SpecialistEvidence(role, action, 'Archived next-bar probability', identity,
+                                            'Withhold stale or uncertain evidence'))
+        result = consensus.evaluate(state, adapt_specialist_evidence(lanes), expected_roles=SPECIALIST_ROLES)
+        decisions[str(result.decision)] += 1
+        sides = {lane.action for lane in lanes}
+        if 'BUY' in sides and 'SELL' in sides:
+            votes['conflicting_events'] += 1
+        if 'HOLD' in sides:
+            votes['withheld_events'] += 1
+        if result.action is not None:
+            calls += 1
+            hits += (result.action == 'BUY') == event['outcome']
+    return dict(decisions=dict(decisions), matched=len(matched), directional_calls=calls,
+                hit_rate=hits / calls if calls else None, coverage=calls / len(matched),
+                conflicting_events=votes['conflicting_events'], withheld_events=votes['withheld_events'],
+                stale_lane_count=stale, neutral_band=[.45, .55], paper_order_authorized=False,
+                independent_evidence_verified=False)
+
+
+def archived_forecasts(path, digest, events, rows):
     """Join forecasts to one pinned OHLCV file at export. Derive labels from closes.
 
     The file digest binds the evaluation inputs, not the claimed issuance time.
@@ -335,13 +432,15 @@ def archived_forecasts(path, digest, events):
         raise ValueError('Require exact forecast archive fields')
     timeline = {e['predicted_at']: e for e in events}
     grouped = {}
+    evidence = {}
     identities = set()
     for row in reader:
         if set(row) != fields or None in row.values() or row['market_sha256'] != digest:
             raise ValueError('Invalid forecast row or market digest mismatch')
         stamp = _utc_stamp(row['predicted_at'])
         key = stamp.isoformat()
-        if key not in timeline or _utc_stamp(row['issued_at']) > stamp:
+        issued = _utc_stamp(row['issued_at'])
+        if key not in timeline or issued > stamp:
             raise ValueError('Late or unmatched forecast')
         role, identity = row['role'], row['evidence_sha256']
         if not re.fullmatch('[0-9a-f]{64}', identity) or identity in identities:
@@ -354,6 +453,7 @@ def archived_forecasts(path, digest, events):
         if not 0 <= probability <= 1:
             raise ValueError('Invalid forecast probability')
         probabilities[role] = probability
+        evidence.setdefault(key, {})[role] = (identity, issued)
 
     matched = []
     for key, probabilities in grouped.items():
@@ -367,12 +467,20 @@ def archived_forecasts(path, digest, events):
                                 evidence_split='OUT_OF_SAMPLE', probabilities=probabilities))
     if not matched:
         raise ValueError('No non-flat matched forecasts')
-    plan = dict(event_definition='NEXT_NONFLAT_1M_UP', roles=list(SPECIALIST_ROLES), events=matched)
-    performance, adaptive = specialist_benchmarks(plan)
+    bars = {bar['timestamp']: bar for bar in rows}
+    consensus = _archived_consensus(matched, bars, evidence, digest)
+    # A stale lane withholds consensus and excludes the entire target from
+    # model fitting and scoring, including the adaptive warm-up.
+    fresh = [event for event in matched if all(
+        _utc_stamp(event['predicted_at']) - issued < MINUTE
+        for _, issued in evidence[event['predicted_at']].values())]
+    performance, adaptive = specialist_benchmarks(dict(
+        event_definition='NEXT_NONFLAT_1M_UP', roles=list(SPECIALIST_ROLES), events=fresh))
     return dict(source='USER_SUPPLIED_UNVERIFIED', archive_sha256=hashlib.sha256(raw).hexdigest(),
                 market_sha256=digest, eligible=len(events), covered=len(grouped),
                 excluded_flat=len(grouped)-len(matched), coverage=len(grouped)/len(events),
                 issuance_verified=False, independent_forecasts_verified=False,
+                excluded_stale=len(matched)-len(fresh), consensus=consensus,
                 performance=performance, adaptive=adaptive)
 
 
@@ -399,12 +507,13 @@ def run(csv_path=None, forecast_archive=None):
             raise ValueError('No continuous 21-minute window for evaluation')
         groups = {'USER_SUPPLIED_UNVERIFIED': events}
         if forecast_archive is not None:
-            archive = archived_forecasts(forecast_archive, digest, events)
+            archive = archived_forecasts(forecast_archive, digest, events, rows)
     probe = adaptive_probe()
     performance, adaptive = specialist_benchmarks(probe)
     _, lagged = specialist_benchmarks(adaptive_probe(lagged=True))
     return dict(schema='titan.agent-evaluation.offline.v2',source='SYNTHETIC' if csv_path is None else 'USER_SUPPLIED_UNVERIFIED',source_sha256=digest,
                 market={k:compare(v) for k,v in groups.items()},
+                synthetic_challenge={k:challenge_paths(k) for k in REGIMES} if csv_path is None else None,
                 synthetic_audit={k:audit_paths(k) for k in REGIMES} if csv_path is None else None,
                 consensus=consensus_matrix(),risk=risk_matrix(),evolve=run_acceptance(),
                 specialist_probe_source='SYNTHETIC_PREVIOUS_LABEL_RULES_NOT_ACTUAL_AGENT_FORECASTS',specialist_performance=performance,
