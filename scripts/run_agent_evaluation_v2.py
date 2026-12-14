@@ -8,6 +8,7 @@ import io
 import json
 import math
 import random
+import re
 import sys
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
@@ -18,9 +19,9 @@ sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
 from nexus_titan.ai_agents.agent_system import MarketAnalystAgent, DeterministicRiskVetoAgent
 from nexus_titan.intelligence import MarketStateBuilder, ConsensusEngine
 from nexus_titan.intelligence.specialist_roles import SPECIALIST_ROLES, SpecialistEvidence, adapt_specialist_evidence
+from nexus_titan.intelligence.adaptive_specialists import evaluate_adaptive_specialists
 from nexus_titan.intelligence.calibration import CalibrationObservation, ProbabilityCalibrator
 from nexus_titan.self_improvement.agents import EvolutionAgentContext, SelfAnalysisAgent
-from nexus_titan.intelligence.specialist_performance import evaluate_specialist_performance
 from scripts.run_evolve_specialist_acceptance import run_acceptance
 
 REGIMES = ('UP', 'DOWN', 'RANGE', 'REVERSAL', 'HIGH_VOL', 'RANDOM')
@@ -106,12 +107,18 @@ def replay(rows):
             challenger = 'HOLD' if turning else direction
             # Ten neutral pseudo-observations shrink sparse histories. A weak
             # track record cannot invert a signal into an opposite forecast.
-            reliability = max(.5, (5 + sum(prior)) / (10 + len(prior)))
+            hits = sum(prior)
+            reliability = max(.5, (5 + hits) / (10 + len(prior)))
+            # A Wilson lower bound above .5 is equivalent to this score test.
+            # A descriptive filter only: serially dependent calls are not IID.
+            supported = len(prior) >= 30 and 2 * hits - len(prior) > 1.96 * math.sqrt(len(prior))
+            guarded = challenger if supported else 'HOLD'
             delta = bar['close']-history[-1]['close']
             previous = history[-1]['close']-history[-2]['close']
             events.append(dict(predicted_at=history[-1]['timestamp'],resolved_at=bar['timestamp'],
                                baseline=direction,candidate=candidate,score=a.confidence,
                                challenger=challenger, reliability=reliability, prior_calls=len(prior),
+                               guarded=guarded, observed_regime=a.regime or 'UNKNOWN',
                                up=None if delta == 0 else delta > 0,
                                last_move=None if previous == 0 else previous > 0))
             # Update the underlying analyst even when the challenger abstains.
@@ -128,7 +135,7 @@ def metrics(events, key):
     n = len(scored)
     hits = sum((e[key]=='BUY') == e['up'] for e in scored)
     baseline = sum(.5 if e['last_move'] is None else e['last_move']==e['up'] for e in scored)
-    score_key = 'reliability' if key == 'challenger' else 'score'
+    score_key = 'reliability' if key in ('challenger', 'guarded') else 'score'
     observations = (
         CalibrationObservation(str(i), e[score_key], (e[key] == 'BUY') == e['up'],
                                datetime.fromisoformat(e['predicted_at']),
@@ -143,6 +150,29 @@ def metrics(events, key):
                 confidence_ece=calibration.expected_calibration_error,
                 net_correct_per_opportunity=(2*hits-n)/len(events) if events else None,
                 review='DESCRIPTIVE_ONLY' if n >= 30 else 'INSUFFICIENT_EVIDENCE')
+
+
+def uncertainty_review(events):
+    """Score every non-flat opportunity, pricing abstentions at neutral probability."""
+    scored = [e for e in events if e['up'] is not None]
+    active = metrics(events, 'guarded')
+
+    def brier(key):
+        if not scored:
+            return None
+        losses = (.25 if e[key] == 'HOLD' else
+                  (e['reliability'] - ((e[key] == 'BUY') == e['up'])) ** 2 for e in scored)
+        return math.fsum(losses) / len(scored)
+
+    previous, guarded = brier('challenger'), brier('guarded')
+    if active['scored'] < 30:
+        verdict = 'INSUFFICIENT_EVIDENCE'
+    elif guarded >= min(previous, .25):
+        verdict = 'REJECT'
+    else:
+        verdict = 'DESCRIPTIVE_GAIN_ONLY'
+    return dict(comparable_events=len(scored), prior_brier=previous, guarded_brier=guarded,
+                neutral_brier=.25 if scored else None, directional=active, verdict=verdict)
 
 
 def review_challenger(events, original=None):
@@ -171,6 +201,7 @@ def review_challenger(events, original=None):
             if challenger['confidence_ece'] > retained['confidence_ece']:
                 reasons.append('WORSE_MATCHED_CALIBRATION')
     return dict(original=original, matched_original=retained, challenger=challenger,
+                uncertainty=uncertainty_review(events),
                 withheld=sum(e['baseline'] != e['challenger'] for e in events),
                 rejection_reasons=reasons)
 
@@ -262,24 +293,87 @@ def specialist_benchmarks(probe):
     adaptive = review('adaptive_specialist_review')
     if performance['input_sha256'] != adaptive['input_sha256']:
         raise ValueError('Specialist review input mismatch')
-    forecasts = {event['event_id']: event for event in probe['events']}
-    matched = [forecasts[row['event_id']] for row in adaptive['evaluated_events']]
-    fixed = evaluate_specialist_performance(dict(probe, events=matched))
-    adaptive['matched_fixed_lanes'] = {
-        role: report['overall'] for role, report in fixed['role_reports'].items()
-    }
-    # Equal weights equal neutral on this symmetric probe. Report the
-    # strongest fixed comparator post hoc, never as a selected live role.
-    adaptive['fixed_lane_review'] = 'INSUFFICIENT_EVIDENCE'
-    if matched:
-        best = min(lane['brier_score'] for lane in adaptive['matched_fixed_lanes'].values())
-        gain = best - adaptive['overall']['adaptive_brier']
-        adaptive['overall']['gain_vs_best_fixed_lane'] = gain
-        if adaptive['status'] != 'INSUFFICIENT_EVIDENCE':
-            adaptive['fixed_lane_review'] = (
-                'DESCRIPTIVE_GAIN_ONLY' if adaptive['status'] == 'HISTORICAL_GAIN_FOR_REVIEW'
-                and gain >= adaptive['policy']['min_descriptive_gain'] else 'REJECT')
     return performance, {k: v for k, v in adaptive.items() if k != 'evaluated_events'}
+
+
+def synthetic_weight_audit():
+    """Pair identical paths with and without the generator's regime label."""
+    paths = {}
+    for seed in AUDIT_SEEDS:
+        probe = adaptive_probe(seed, lagged=True)
+        paths[str(seed)] = {}
+        for condition in ('labelled', 'blind'):
+            if condition == 'blind':
+                for event in probe['events']:
+                    event['regime'] = 'UNKNOWN'
+            report = evaluate_adaptive_specialists(probe)
+            paths[str(seed)][condition] = dict(scores=report['overall'],
+                                               review=report['mixture_review'])
+    return paths
+
+
+def _utc_stamp(value):
+    stamp = datetime.fromisoformat(value)
+    if stamp.utcoffset() is None:
+        raise ValueError('Forecast timestamps require timezone offsets')
+    return stamp.astimezone(timezone.utc)
+
+
+def archived_forecasts(path, digest, events):
+    """Join forecasts to one pinned OHLCV file at export. Derive labels from closes.
+
+    The file digest binds the evaluation inputs, not the claimed issuance time.
+    Evidence digests distinguish records but cannot prove independent origins.
+    """
+    with path.open('rb') as stream:
+        raw = stream.read(32 * 1024 * 1024 + 1)
+    if len(raw) > 32 * 1024 * 1024:
+        raise ValueError('Forecast archive too large')
+    reader = csv.DictReader(io.StringIO(raw.decode('utf-8-sig'), newline=''))
+    fields = {'market_sha256', 'predicted_at', 'issued_at', 'role', 'evidence_sha256', 'probability_up'}
+    if len(reader.fieldnames or []) != len(fields) or set(reader.fieldnames or []) != fields:
+        raise ValueError('Require exact forecast archive fields')
+    timeline = {e['predicted_at']: e for e in events}
+    grouped = {}
+    identities = set()
+    for row in reader:
+        if set(row) != fields or None in row.values() or row['market_sha256'] != digest:
+            raise ValueError('Invalid forecast row or market digest mismatch')
+        stamp = _utc_stamp(row['predicted_at'])
+        key = stamp.isoformat()
+        if key not in timeline or _utc_stamp(row['issued_at']) > stamp:
+            raise ValueError('Late or unmatched forecast')
+        role, identity = row['role'], row['evidence_sha256']
+        if not re.fullmatch('[0-9a-f]{64}', identity) or identity in identities:
+            raise ValueError('Invalid or reused forecast evidence')
+        identities.add(identity)
+        probabilities = grouped.setdefault(key, {})
+        if len(grouped) > 10000 or role not in SPECIALIST_ROLES or role in probabilities:
+            raise ValueError('Invalid forecast count or duplicate/unknown role')
+        probability = float(row['probability_up'])
+        if not 0 <= probability <= 1:
+            raise ValueError('Invalid forecast probability')
+        probabilities[role] = probability
+
+    matched = []
+    for key, probabilities in grouped.items():
+        if set(probabilities) != set(SPECIALIST_ROLES):
+            raise ValueError('Incomplete specialist roster')
+        event = timeline[key]
+        if event['up'] is not None:
+            matched.append(dict(event_id=hashlib.sha256(key.encode()).hexdigest(),
+                                predicted_at=key, resolved_at=event['resolved_at'],
+                                regime=event['observed_regime'], outcome=event['up'],
+                                evidence_split='OUT_OF_SAMPLE', probabilities=probabilities))
+    if not matched:
+        raise ValueError('No non-flat matched forecasts')
+    plan = dict(event_definition='NEXT_NONFLAT_1M_UP', roles=list(SPECIALIST_ROLES), events=matched)
+    performance, adaptive = specialist_benchmarks(plan)
+    return dict(source='USER_SUPPLIED_UNVERIFIED', archive_sha256=hashlib.sha256(raw).hexdigest(),
+                market_sha256=digest, eligible=len(events), covered=len(grouped),
+                excluded_flat=len(grouped)-len(matched), coverage=len(grouped)/len(events),
+                issuance_verified=False, independent_forecasts_verified=False,
+                performance=performance, adaptive=adaptive)
 
 
 def risk_matrix():
@@ -292,8 +386,10 @@ def risk_matrix():
     return output
 
 
-def run(csv_path=None):
-    digest = None
+def run(csv_path=None, forecast_archive=None):
+    if forecast_archive is not None and csv_path is None:
+        raise ValueError('Forecast archive requires a market CSV')
+    digest = archive = None
     if csv_path is None:
         groups = {regime:[e for seed in SEEDS for e in replay(synthetic(seed,regime))] for regime in REGIMES}
     else:
@@ -302,6 +398,8 @@ def run(csv_path=None):
         if not events:
             raise ValueError('No continuous 21-minute window for evaluation')
         groups = {'USER_SUPPLIED_UNVERIFIED': events}
+        if forecast_archive is not None:
+            archive = archived_forecasts(forecast_archive, digest, events)
     probe = adaptive_probe()
     performance, adaptive = specialist_benchmarks(probe)
     _, lagged = specialist_benchmarks(adaptive_probe(lagged=True))
@@ -310,7 +408,8 @@ def run(csv_path=None):
                 synthetic_audit={k:audit_paths(k) for k in REGIMES} if csv_path is None else None,
                 consensus=consensus_matrix(),risk=risk_matrix(),evolve=run_acceptance(),
                 specialist_probe_source='SYNTHETIC_PREVIOUS_LABEL_RULES_NOT_ACTUAL_AGENT_FORECASTS',specialist_performance=performance,
-                adaptive=adaptive, synthetic_lagged_benchmark=lagged,
+                adaptive=adaptive, synthetic_lagged_benchmark=lagged, archived_forecasts=archive,
+                synthetic_weight_audit=synthetic_weight_audit() if csv_path is None else None,
                 limitations=['Research only. Synthetic audit paths share a generator with development paths.',
                              'Confidence measures next-bar correctness. No P&L or market validation.',
                              'Eight evidence adapters receive synthetic rules, not independent forecasts.',
@@ -321,9 +420,16 @@ def run(csv_path=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--csv',type=Path)
+    parser.add_argument('--forecast-archive', type=Path,
+                        help='Optional eight-lane CSV bound to --csv. Columns: market_sha256, '
+                             'predicted_at, issued_at, role, evidence_sha256, probability_up')
     parser.add_argument('--output',type=Path,required=True)
     args = parser.parse_args()
-    result = run(args.csv)
+    if any(source is not None and (args.output.resolve() == source.resolve()
+            or (args.output.exists() and args.output.samefile(source)))
+           for source in (args.csv, args.forecast_archive)):
+        parser.error('Output must be separate from evaluation inputs')
+    result = run(args.csv, args.forecast_archive)
     args.output.write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
     return 0 if all(r['passed'] for r in result['risk']+result['consensus']) and result['evolve']['status']=='FIXED_SYNTHETIC_CYCLE_PASSED' else 2
 

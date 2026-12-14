@@ -1,8 +1,8 @@
 """Retrospective walk-forward specialist adaptation, never an execution policy."""
 from collections import deque
-from math import fsum
+from math import exp, fsum
 
-from .specialist_performance import canonicalize_specialist_events
+from .specialist_performance import canonicalize_specialist_events, score_specialist
 
 # Fixed before evaluation; no tuning on the evaluation events.
 _MIN_HISTORY = 30
@@ -23,6 +23,7 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
     global_history = deque(maxlen=_WINDOW)
     by_regime = {}
     rows = []
+    frozen_role = None
     for event in events:
         local = by_regime.setdefault(event['regime'], deque(maxlen=_WINDOW))
         if len(local) >= _MIN_HISTORY:
@@ -36,13 +37,26 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
             strength = {r: 1.0/(_SMOOTHING + losses[r]) for r in roles}
             total = fsum(strength.values())
             weights = {r: _SHRINKAGE/len(roles) + (1-_SHRINKAGE)*strength[r]/total for r in roles}
+            # The first scored event follows exactly the global warm-up.
+            # Freeze its best role before looking at any scored outcome.
+            if frozen_role is None:
+                frozen_role = min(roles, key=losses.get)
             forecasts = event['probabilities']
+            # Offline alternative: exponential weighting of cumulative Brier
+            # loss, including a neutral expert. Start unseen regimes uniformly
+            # instead of transferring another regime's leader into a shift.
+            strengths = {r: exp(-fsum(item['losses'][r] for item in local)) for r in roles}
+            neutral = exp(-.25 * len(local))
+            denominator = fsum(strengths.values()) + neutral
+            mixture = (fsum(strengths[r] * forecasts[r] for r in roles) + .5 * neutral) / denominator
             adaptive = min(1.0, max(0.0, fsum(weights[r]*forecasts[r] for r in roles)))
             equal = fsum(forecasts.values())/len(roles)
             rows.append({'event_id': event['event_id'], 'regime': event['regime'],
                          'predicted_at': event['predicted_at'], 'history_last_resolved_at': history[-1]['resolved_at'],
                          'history_count': len(history), 'history_scope': scope, 'weights': weights,
                          'adaptive_probability': adaptive, 'equal_probability': equal,
+                         'frozen_probability': forecasts[frozen_role],
+                         'mixture_probability': mixture, 'mixture_history_count': len(local),
                          'outcome': event['outcome']})
         # Update only AFTER forming this event's forecast; canonical validator
         # rejects overlaps, so the history is resolved by the next prediction.
@@ -53,13 +67,18 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
 
     def metrics(items):
         n = len(items)
-        if not n:
-            return {'samples': 0, 'adaptive_brier': None, 'equal_brier': None,
-                    'neutral_brier': None, 'gain_vs_equal': None, 'gain_vs_neutral': None}
-        adaptive = fsum((row['adaptive_probability']-int(row['outcome']))**2 for row in items)/n
-        equal = fsum((row['equal_probability']-int(row['outcome']))**2 for row in items)/n
+
+        def loss(name):
+            if not n:
+                return None
+            return fsum((row[name] - int(row['outcome']))**2 for row in items) / n
+
+        adaptive = loss('adaptive_probability')
+        equal = loss('equal_probability')
         return {'samples': n, 'adaptive_brier': adaptive, 'equal_brier': equal,
-                'neutral_brier': 0.25, 'gain_vs_equal': equal-adaptive, 'gain_vs_neutral': 0.25-adaptive}
+                'frozen_brier': loss('frozen_probability'), 'mixture_brier': loss('mixture_probability'),
+                'neutral_brier': .25 if n else None, 'gain_vs_equal': equal-adaptive if n else None,
+                'gain_vs_neutral': .25-adaptive if n else None}
 
     overall = metrics(rows)
     groups = {}
@@ -69,14 +88,32 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
     if overall['samples'] >= _MIN_HISTORY:
         status = ('HISTORICAL_GAIN_FOR_REVIEW' if overall['gain_vs_equal'] >= _MIN_GAIN
                   and overall['gain_vs_neutral'] >= _MIN_GAIN else 'NO_DEMONSTRATED_GAIN')
+    # Score the fixed comparators on exactly the normalized, post-warmup
+    # suffix. The best retrospective role is a diagnostic, never a forecast.
+    matched = events[len(events) - len(rows):]
+    lanes = {role: score_specialist(matched, role) for role in roles}
+    fixed_review = mixture_review = 'INSUFFICIENT_EVIDENCE'
+    if rows:
+        best = min(lane['brier_score'] for lane in lanes.values())
+        overall['gain_vs_best_fixed_lane'] = best - overall['adaptive_brier']
+        overall['mixture_gain_vs_best_fixed_lane'] = best - overall['mixture_brier']
+    if len(rows) >= _MIN_HISTORY:
+        fixed_review = ('DESCRIPTIVE_GAIN_ONLY' if status == 'HISTORICAL_GAIN_FOR_REVIEW'
+                        and overall['gain_vs_best_fixed_lane'] >= _MIN_GAIN else 'REJECT')
+        control = min(best, overall['equal_brier'], overall['adaptive_brier'], .25)
+        mixture_review = ('DESCRIPTIVE_GAIN_ONLY' if control - overall['mixture_brier'] >= _MIN_GAIN
+                          else 'REJECT')
     return {'schema': 'titan.adaptive-specialists.v1', 'event_definition': definition,
             'input_sha256': digest, 'roles': roles, 'policy': {'min_history': _MIN_HISTORY,
             'window': _WINDOW, 'uniform_shrinkage': _SHRINKAGE, 'loss_smoothing': _SMOOTHING,
             'min_descriptive_gain': _MIN_GAIN}, 'status': status,
             'warmup_events': len(events)-len(rows), 'overall': overall,
+            'frozen_role': frozen_role, 'matched_fixed_lanes': lanes,
+            'fixed_lane_review': fixed_review, 'mixture_review': mixture_review,
             'by_regime': {k: metrics(v) for k,v in sorted(groups.items())}, 'evaluated_events': rows,
             'independent_source_verified': False, 'weight_change_authorized': False,
             'strategy_promotion_authorized': False, 'live_trading_authorized': False,
-            'limitations': ['Historical simulated adaptation; input timestamps and outcomes are unverified.',
+            'limitations': ['Frozen role selected on warm-up only. Best fixed lane selected retrospectively.',
+                            'Historical simulated adaptation; input timestamps and outcomes are unverified.',
                             'A descriptive Brier gain is not statistical significance or trading profitability.',
                             'No runtime weight, strategy, risk or permission changes; independent prospective review required.']}

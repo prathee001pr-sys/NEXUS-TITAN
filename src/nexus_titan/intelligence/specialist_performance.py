@@ -76,26 +76,29 @@ def canonicalize_specialist_events(plan: dict) -> tuple[str, list[str], list[dic
     return definition, roles, canonical, digest
 
 
+def score_specialist(rows, role):
+    """Score a single lane on previously canonicalized events."""
+    obs = [CalibrationObservation(row["event_id"], row["probabilities"][role], row["outcome"],
+                                  _stamp(row["predicted_at"]), _stamp(row["resolved_at"])) for row in rows]
+    report = ProbabilityCalibrator(min_samples=30).evaluate(obs)
+    n = len(obs)
+    brier = report.brier_score
+    return {"samples": n, "brier_score": brier,
+            "brier_gain_vs_neutral": None if brier is None else 0.25 - brier,
+            "expected_calibration_error": report.expected_calibration_error,
+            "mean_probability": fsum(o.probability for o in obs)/n if n else None,
+            "observed_frequency": sum(o.outcome for o in obs)/n if n else None,
+            "status": report.status}
+
+
 def evaluate_specialist_performance(plan: dict) -> dict:
     """Compare matched binary forecasts; supplied OOS claims are not attestation."""
     definition, roles, canonical, digest = canonicalize_specialist_events(plan)
     groups = {}
     for item in canonical:
         groups.setdefault(item["regime"], []).append(item)
-    def score(rows, role):
-        obs = [CalibrationObservation(row["event_id"], row["probabilities"][role], row["outcome"],
-                                      _stamp(row["predicted_at"]), _stamp(row["resolved_at"])) for row in rows]
-        report = ProbabilityCalibrator(min_samples=30).evaluate(obs)
-        n = len(obs)
-        brier = report.brier_score
-        return {"samples": n, "brier_score": brier,
-                "brier_gain_vs_neutral": None if brier is None else 0.25 - brier,
-                "expected_calibration_error": report.expected_calibration_error,
-                "mean_probability": fsum(o.probability for o in obs)/n if n else None,
-                "observed_frequency": sum(o.outcome for o in obs)/n if n else None,
-                "status": report.status}
-    reports = {role: {"overall": score(canonical, role),
-                      "by_regime": {g: score(rows, role) for g, rows in sorted(groups.items())}} for role in roles}
+    reports = {role: {"overall": score_specialist(canonical, role),
+                      "by_regime": {g: score_specialist(rows, role) for g, rows in sorted(groups.items())}} for role in roles}
     comparisons = []
     for i, a in enumerate(roles):
         for b in roles[i+1:]:
