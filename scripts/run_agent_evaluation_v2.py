@@ -13,11 +13,14 @@ import random
 import re
 import sys
 from collections import Counter, deque
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
+from nexus_titan.research.fo_regime_review import _digest
+from nexus_titan.cost.charges import IndianCostConfig, calculate_indian_trade_costs
 from nexus_titan.ai_agents.agent_system import MarketAnalystAgent, DeterministicRiskVetoAgent
 from nexus_titan.intelligence import MarketStateBuilder, ConsensusEngine
 from nexus_titan.intelligence.specialist_roles import SPECIALIST_ROLES, SpecialistEvidence, adapt_specialist_evidence
@@ -127,11 +130,13 @@ def replay(rows):
             selective = 'HOLD' if conflict else direction
             efficiency = a.directional_efficiency or 0.
             selective_score = .5 + (reliability - .5) * efficiency
+            confirmation, confirmation_score = agent.research_confirmation(a, previous, reliability)
             delta = bar['close']-history[-1]['close']
             events.append(dict(predicted_at=history[-1]['timestamp'],resolved_at=bar['timestamp'],
                                baseline=direction,candidate=candidate,score=a.confidence,
                                challenger=challenger, reliability=reliability, prior_calls=len(prior),
                                selective=selective, selective_score=selective_score,
+                               confirmation=confirmation, confirmation_score=confirmation_score,
                                guarded=guarded, observed_regime=a.regime or 'UNKNOWN',
                                up=None if delta == 0 else delta > 0,
                                last_move=None if previous == 0 else previous > 0))
@@ -144,6 +149,8 @@ def replay(rows):
 
 
 def _score_key(key):
+    if key == 'confirmation':
+        return 'confirmation_score'
     if key == 'selective':
         return 'selective_score'
     return 'reliability' if key in ('challenger', 'guarded') else 'score'
@@ -235,7 +242,8 @@ def compare(events):
     return dict(original=original, candidate=metrics(events, 'candidate'),
                 shared_original=retained, shared_candidate=metrics(shared, 'candidate'),
                 walk_forward=review_challenger(events, original),
-                selective_review=selective_review(events))
+                selective_review=selective_review(events),
+                confirmation=metrics(events, 'confirmation'))
 
 
 def selective_review(events):
@@ -282,6 +290,126 @@ def audit_paths(regime):
     else:
         verdict = 'NO_CONSISTENT_GAIN'
     return dict(paths=paths, verdict=verdict, reasons=reasons)
+
+
+BENCHMARK_PIN = '930a66c9ea245863ba4e6fce30d5d795be27aebfa191b82253a00f0659c02419'
+BENCHMARK_SEEDS = (41333, 41341, 41351, 41357)
+BENCHMARK_REGIMES = ('UP', 'DOWN', 'REVERSAL', 'HIGH_VOL', 'RANDOM')
+COST_PIN = '572a7e4b97e99f18291ccd9004cc8ae1798f3e8c2d8c8a8b192d17156f79dfdc'
+BENCHMARK_BASE = '0f862f60b21d39dcdc9aac188f45046f0608363a'
+
+
+def _frozen_bars(seed, regime):
+    """Synthetic one-minute test paths, integer ticks and variable turning points."""
+    rng = random.Random(seed)
+    turn = rng.randrange(75, 166)
+    start = datetime(2026, 6, 1, 3, 45, tzinfo=timezone.utc)
+    price = 20000
+    rows = []
+    for i in range(240):
+        drift = {'UP': 14, 'DOWN': -14, 'RANDOM': 0, 'HIGH_VOL': 8,
+                 'REVERSAL': 16 if i < turn else -16}[regime]
+        noise = 160 if regime == 'HIGH_VOL' else 11
+        previous = price
+        price += drift + rng.randint(-noise, noise)
+        rows.append(dict(timestamp=(start+i*MINUTE).isoformat(), open=previous/20,
+                         high=(max(previous, price)+5)/20, low=(min(previous, price)-5)/20,
+                         close=price/20, volume=1000.))
+    return rows
+
+
+def _pin_path(hasher, bars, events):
+    baseline = [(e['challenger'], e['reliability'], e['selective'], e['selective_score'],
+                 e['up']) for e in events]
+    hasher.update(json.dumps([bars, baseline], sort_keys=True, separators=(',', ':'),
+                             allow_nan=False).encode())
+
+
+def _costed_calls(events, bars, key):
+    """One synthetic futures lot, next open to close, one adverse tick per side."""
+    net = fees = 0
+    for event, bar in zip(events, bars[20:], strict=True):
+        if event[key] == 'HOLD':
+            continue
+        buy, sell = (bar['open'], bar['close']) if event[key] == 'BUY' else (bar['close'], bar['open'])
+        buy_paise, sell_paise = round(buy * 100) + 5, round(sell * 100) - 5
+        charges = sum(round(calculate_indian_trade_costs(side, price / 100, 25, 'FUTURES').total_charges * 100)
+                      for side, price in (('BUY', buy_paise), ('SELL', sell_paise)))
+        fees += charges
+        net += (sell_paise - buy_paise) * 25 - charges
+    return {'fees_paise': fees, 'net_paise': net}
+
+
+def _benchmark_metrics(events, key, costs):
+    report = metrics(events, key)
+    n = sum(e['up'] is not None for e in events)
+    loss = (report['rule_score_brier'] or 0.) * report['scored']
+    hits = sum((e[key] == 'BUY') == e['up'] for e in events
+               if e[key] != 'HOLD' and e['up'] is not None)
+    return dict(eligible=len(events), calls=report['scored'], coverage=report['coverage'],
+                net_correct=2*hits-report['scored'], hit_rate=report['hit_rate'],
+                opportunity_brier=(loss + .25*(n-report['scored']))/n if n else None,
+                calibration_error=report['confidence_ece'], **costs)
+
+
+def _compare_path(events, costs):
+    previous = _benchmark_metrics(events, 'challenger', costs['challenger'])
+    current = _benchmark_metrics(events, 'confirmation', costs['confirmation'])
+    matched = metrics([e for e in events if e['confirmation'] != 'HOLD'], 'challenger')
+    reasons = []
+    if current['calls'] < 30:
+        reasons.append('SPARSE')
+    if current['coverage'] < previous['coverage'] * .9:
+        reasons.append('COVERAGE_LOSS')
+    if current['net_correct'] < previous['net_correct']:
+        reasons.append('NET_CORRECT_LOSS')
+    if current['net_paise'] < previous['net_paise']:
+        reasons.append('AFTER_COST_REGRESSION')
+    if current['net_paise'] <= 0:
+        reasons.append('NO_POSITIVE_NET_AFTER_COSTS')
+    if current['calls']:
+        if current['opportunity_brier'] >= .25:
+            reasons.append('NO_NEUTRAL_GAIN')
+        if current['opportunity_brier'] > previous['opportunity_brier']:
+            reasons.append('BRIER_REGRESSION')
+        if current['calibration_error'] > matched['confidence_ece'] + 1e-12:
+            reasons.append('MATCHED_CALIBRATION_REGRESSION')
+    return dict(before=previous, after=current, matched_before_ece=matched['confidence_ece'],
+                rejection_reasons=reasons)
+
+
+def frozen_benchmark():
+    if _digest(asdict(IndianCostConfig())) != COST_PIN:
+        raise ValueError('Cost schedule changed. Version the benchmark before comparison.')
+    pin = hashlib.sha256()
+    regimes = {}
+    for regime in BENCHMARK_REGIMES:
+        paths, pooled = {}, []
+        totals = {'challenger': Counter(), 'confirmation': Counter()}
+        for seed in BENCHMARK_SEEDS:
+            bars = _frozen_bars(seed, regime)
+            events = replay(bars)
+            _pin_path(pin, bars, events)
+            costs = {key: _costed_calls(events, bars, key) for key in totals}
+            for key, amounts in costs.items():
+                totals[key].update(amounts)
+            paths[str(seed)] = _compare_path(events, costs)
+            pooled.extend(events)
+        summary = _compare_path(pooled, totals)
+        reasons = sorted(set(summary['rejection_reasons']).union(
+            *(path['rejection_reasons'] for path in paths.values())))
+        regimes[regime] = dict(summary=summary, paths=paths, rejection_reasons=reasons)
+    if pin.hexdigest() != BENCHMARK_PIN:
+        raise ValueError('Frozen inputs or baseline changed. Version the benchmark before comparison.')
+    rejected = any(row['rejection_reasons'] for row in regimes.values())
+    return dict(schema='titan.fo.frozen-agent-benchmark.v1', baseline_commit=BENCHMARK_BASE,
+                cohort_sha256=BENCHMARK_PIN, source='SYNTHETIC', regimes=regimes,
+                cost_model=dict(instrument='FUTURES', synthetic_units=25, adverse_ticks_per_side=1,
+                                tick_paise=5, schedule=IndianCostConfig().version, schedule_sha256=COST_PIN,
+                                execution='NEXT_OPEN_TO_CLOSE_INDEPENDENT_TRIALS'),
+                verdict='REJECT' if rejected else 'HUMAN_REVIEW_ONLY',
+                independent_market_validation=False, operational_acceptance=False,
+                strategy_promotion_authorized=False, weight_change_authorized=False)
 
 
 def consensus_matrix():
@@ -524,6 +652,7 @@ def run(csv_path=None, forecast_archive=None):
     _, lagged = specialist_benchmarks(adaptive_probe(lagged=True))
     return dict(schema='titan.agent-evaluation.offline.v2',source='SYNTHETIC' if csv_path is None else 'USER_SUPPLIED_UNVERIFIED',source_sha256=digest,
                 cohort_sha256=cohort, market={k:compare(v) for k,v in groups.items()},
+                frozen_benchmark=frozen_benchmark() if csv_path is None else None,
                 synthetic_challenge={k:challenge_paths(k) for k in REGIMES} if csv_path is None else None,
                 synthetic_audit={k:audit_paths(k) for k in REGIMES} if csv_path is None else None,
                 consensus=consensus_matrix(),risk=risk_matrix(),evolve=run_acceptance(),
@@ -531,7 +660,7 @@ def run(csv_path=None, forecast_archive=None):
                 adaptive=adaptive, synthetic_lagged_benchmark=lagged, archived_forecasts=archive,
                 synthetic_weight_audit=synthetic_weight_audit() if csv_path is None else None,
                 limitations=['Research only. Synthetic audit paths share a generator with development paths.',
-                             'Confidence measures next-bar correctness. No P&L or market validation.',
+                             'Confidence measures next-bar correctness. Cost trials are synthetic and exclude margin and depth.',
                              'Eight evidence adapters receive synthetic rules, not independent forecasts.',
                              'Consensus measures policy agreement on designed scenarios.'],
                 real_market_data_verified=False,weight_change_authorized=False,strategy_promotion_authorized=False,paper_order_authorized=False,live_trading_authorized=False,broker_orders_transmitted=0)

@@ -93,6 +93,24 @@ class MarketAnalystAgent:
             regime=regime, directional_efficiency=efficiency, atr_percent=volatility_pct,
         )
 
+    @staticmethod
+    def research_confirmation(assessment: AgentAssessment, previous_move: float,
+                              rolling_score: float) -> tuple[str, float]:
+        """Offline challenger. Withhold the first opposing move on a persistent path."""
+        if (assessment.decision not in ('BUY', 'SELL') or not math.isfinite(previous_move)
+                or not .5 <= rolling_score <= 1):
+            return 'HOLD', .5
+        efficiency = assessment.directional_efficiency
+        if efficiency is None or not 0 <= efficiency <= 1:
+            return 'HOLD', .5
+        if efficiency >= .75:
+            sign = 1 if assessment.decision == 'BUY' else -1
+            if sign * previous_move < 0:
+                return 'HOLD', .5
+            return assessment.decision, rolling_score
+        # Keep noisy calls observable while shrinking excess confidence.
+        return assessment.decision, .5 + efficiency * (rolling_score - .5)
+
 
 class DeterministicRiskVetoAgent:
     """Authoritative deterministic veto agent. An LLM cannot override this veto."""

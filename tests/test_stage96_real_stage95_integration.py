@@ -98,6 +98,18 @@ def test_closed_experience_reconciles_fee_drag_and_cannot_promote(tmp_path, mark
     assert receipt['independent_evidence_count'] == 0
     assert pipeline.record_closed_experience(LearningStore(db)) == dict(receipt, added=0)
     engine = TitanEvolveEngine(store)
+    trial_id, = receipt['trial_ids']
+    review = LearningStore(db, read_only=True).diagnostic_trial_review(trial_id)
+    assert review['result'] == ('REJECT' if market == 'BANKNIFTY' else 'REVIEW')
+    assert review['trial']['samples'] == 1
+    assert review['trial']['before'] == row['net_paise']
+    assert review['trial']['after'] == row['net_paise'] - 2 * 50 * review['trial']['tick_paise']
+    assert review['learning_id'] == receipt['learning_ids'][0]
+    assert not review['independent_test_verified'] and review['independent_evidence_count'] == 0
+    with pytest.raises(PermissionError, match='Diagnostic'):
+        engine.record_experiment(trial_id, 0, 2, 'accuracy', 50, True, True)
+    with pytest.raises(PermissionError, match='Diagnostic'):
+        engine.approve_and_promote_skill(trial_id, 'test', 'test', 'test', 'operator')
     context = EvolutionAgentContext(engine, {'memory_query': 'fo-synthetic-closed-order-v1'})
     assert LearningMemoryAgent().run(context).artifacts['retrieved_ids'] == receipt['learning_ids']
     assert context.shared['memory_references'] == []

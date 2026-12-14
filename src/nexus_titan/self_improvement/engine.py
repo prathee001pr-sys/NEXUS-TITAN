@@ -134,6 +134,7 @@ class LearningStore:
                     sample_size INTEGER NOT NULL, out_of_sample INTEGER NOT NULL,
                     safety_checks_passed INTEGER NOT NULL, result TEXT NOT NULL, recorded_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_evolve_experiment_proposal ON experiments(proposal_id);
                 CREATE TABLE IF NOT EXISTS skills (
                     skill_id TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL,
                     description TEXT NOT NULL, instructions TEXT NOT NULL, status TEXT NOT NULL,
@@ -477,7 +478,86 @@ class LearningStore:
                 raise ValueError("Research identity already contains different evidence")
         return added
 
-    def record_cohort_use(self, record: LearningRecord, cohort_sha256: str, *, companions=()):
+    @staticmethod
+    def _trial_rows(record, trial):
+        """Bind a reproducible comparison to immutable, non-promotable evidence."""
+        if (record.confidence != 0 or "no-promotion" not in record.tags
+                or record.source != _skill_digest(json.loads(record.content))
+                or record.topic not in {"agent-evaluation", "fo-synthetic-closed-order-v1"}):
+            raise ValueError("Invalid diagnostic trial source")
+        if (type(trial["samples"]) is not int or not 1 <= trial["samples"] <= 100000
+                or any(type(trial[k]) not in (int, float) or not math.isfinite(trial[k])
+                       for k in ("before", "after"))):
+            raise ValueError("Invalid diagnostic trial metrics")
+        body = {"schema": "titan.evolve.diagnostic-trial.v1", "learning_id": record.learning_id,
+                "source_sha256": record.source, "trial": trial}
+        digest = _skill_digest(body)
+        identity = "diagnostic-trial:" + digest
+        proposal = (identity, trial["title"], trial["hypothesis"], _skill_json(body),
+                    "Independent replication before any change", "MEDIUM", "RESEARCH_ONLY")
+        experiment = ("diagnostic-result:" + digest, identity, trial["before"], trial["after"],
+                      trial["metric"], trial["samples"], 0, 0, "REJECT" if trial["reasons"] else "REVIEW")
+        return proposal, experiment
+
+    @staticmethod
+    def _check_trial(db, proposal, experiment):
+        stored = db.execute("""SELECT proposal_id,title,description,rationale,expected_benefit,
+                             risk_level,status,approved_by FROM proposals WHERE proposal_id=?""",
+                            (proposal[0],)).fetchone()
+        results = db.execute("""SELECT experiment_id,proposal_id,baseline_metric,candidate_metric,
+                              metric_name,sample_size,out_of_sample,safety_checks_passed,result
+                              FROM experiments WHERE proposal_id=? LIMIT 2""", (proposal[0],)).fetchall()
+        if stored is None and not results:
+            return False
+        if (stored is None or tuple(stored) != (*proposal, None) or len(results) != 1
+                or tuple(results[0]) != experiment):
+            raise ValueError("Diagnostic trial evidence changed")
+        return True
+
+    def _record_trials(self, db, record, trials):
+        for trial in trials:
+            proposal, experiment = self._trial_rows(record, trial)
+            if self._check_trial(db, proposal, experiment):
+                continue
+            timestamp = _now()
+            db.execute("INSERT INTO proposals VALUES(?,?,?,?,?,?,?,?,NULL)", (*proposal, timestamp))
+            db.execute("INSERT INTO experiments VALUES(?,?,?,?,?,?,?,?,?,?)", (*experiment, timestamp))
+            db.execute("INSERT INTO audit_log(event,entity_type,entity_id,details_json,created_at) VALUES(?,?,?,?,?)",
+                       ("DIAGNOSTIC_TRIAL_RECORDED", "proposal", proposal[0],
+                        _skill_json({"learning_id": record.learning_id, "result": experiment[-1]}), timestamp))
+
+    def diagnostic_trial_review(self, proposal_id: str) -> dict:
+        """Read source, proposal and comparison in one SQLite snapshot."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT rationale FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
+            if row is None or len(row[0]) > 64000:
+                raise ValueError("Diagnostic proposal unavailable")
+            body = json.loads(row[0])
+            source = db.execute("SELECT * FROM learnings WHERE learning_id=?", (body["learning_id"],)).fetchone()
+            if source is None:
+                raise ValueError("Diagnostic source unavailable")
+            record = LearningRecord(source["learning_id"], source["topic"], source["content"], source["source"],
+                                    source["learned_at"], source["confidence"], source["evidence"],
+                                    tuple(json.loads(source["tags_json"])))
+            proposal, experiment = self._trial_rows(record, body["trial"])
+            if proposal[0] != proposal_id or not self._check_trial(db, proposal, experiment):
+                raise ValueError("Diagnostic proposal integrity mismatch")
+        return {**body, "result": experiment[-1], "independent_evidence_count": 0,
+                "human_review_required": True, "independent_test_verified": False,
+                "strategy_promotion_authorized": False, "weight_change_authorized": False}
+
+    def checkpoint_closed_trials(self, records, trials):
+        if len(records) != len(trials) or len(records) > 1000:
+            raise ValueError("Closed trial batch mismatch or too large")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            added = self._checkpoint_records(db, records)
+            for record, trial in zip(records, trials, strict=True):
+                self._record_trials(db, record, [trial])
+        return added, [self._trial_rows(r, t)[0][0] for r, t in zip(records, trials, strict=True)]
+
+    def record_cohort_use(self, record: LearningRecord, cohort_sha256: str, *, companions=(), trials=()):
         """Commit a research receipt, bounded derived lessons and repeat-use count atomically."""
         if len(companions) > 16:
             raise ValueError("Companion learning batch exceeds budget")
@@ -485,6 +565,7 @@ class LearningStore:
             db.execute("BEGIN IMMEDIATE")
             added = self._checkpoint_records(db, [record])
             self._checkpoint_records(db, companions)
+            self._record_trials(db, record, trials)
             db.execute("""CREATE TABLE IF NOT EXISTS research_cohort_use(
                 cohort_sha256 TEXT NOT NULL, learning_id TEXT NOT NULL REFERENCES learnings(learning_id),
                 runs INTEGER NOT NULL CHECK(runs > 0), PRIMARY KEY(cohort_sha256, learning_id))""")
@@ -547,13 +628,35 @@ class LearningStore:
                 "independent_evidence_count": 0, "human_review_required": True,
                 "weight_change_authorized": False, "strategy_promotion_authorized": False,
                 "paper_order_authorized": False, "live_trading_authorized": False}
+        trials = []
+        benchmark = report.get("frozen_benchmark")
+        if benchmark is not None:
+            if (report["source"] != "SYNTHETIC" or benchmark["source"] != "SYNTHETIC"
+                    or benchmark["independent_market_validation"] is not False
+                    or benchmark["strategy_promotion_authorized"] is not False
+                    or benchmark["weight_change_authorized"] is not False):
+                raise ValueError("Invalid benchmark authority")
+            body["benchmark_sha256"] = _skill_digest(benchmark)
+            body["benchmark_cohort"] = benchmark["cohort_sha256"]
+            for regime, results in sorted(benchmark["regimes"].items()):
+                summary = results["summary"]
+                trials.append({"title": f"Check analyst confirmation in {regime}",
+                               "hypothesis": "Filter opposing moves only on persistent paths and shrink noisy confidence.",
+                               "metric": "opportunity_brier_lower_is_better",
+                               "before": summary["before"]["opportunity_brier"],
+                               "after": summary["after"]["opportunity_brier"],
+                               "samples": summary["after"]["eligible"],
+                               "reasons": results["rejection_reasons"],
+                               "after_cost_delta_paise": summary["after"]["net_paise"] - summary["before"]["net_paise"],
+                               "baseline_commit": benchmark["baseline_commit"]})
         digest = _skill_digest(body)
         identity = "agent-evaluation:" + digest
         record = LearningRecord(identity, "agent-evaluation", _skill_json(body), digest,
                                 _now(), 0.0, "Offline diagnostics for human review.",
                                 ("research-only", "no-promotion", report["source"]))
-        added, prior, _ = self.record_cohort_use(record, body["cohort_sha256"])
+        added, prior, _ = self.record_cohort_use(record, body["cohort_sha256"], trials=trials)
         return {"learning_id": identity, "added": bool(added), "previous_cohort_runs": prior,
+                "trial_ids": [self._trial_rows(record, trial)[0][0] for trial in trials],
                 "independent_evidence_count": 0}
 
     def agent_evaluation_review(self, learning_id: str) -> dict:
@@ -884,6 +987,8 @@ class TitanEvolveEngine:
     def record_experiment(self, proposal_id: str, baseline_metric: float, candidate_metric: float,
                           metric_name: str, sample_size: int, out_of_sample: bool,
                           safety_checks_passed: bool, metric_direction: str = "higher") -> ExperimentResult:
+        if isinstance(proposal_id, str) and proposal_id.startswith("diagnostic-trial:"):
+            raise PermissionError("Diagnostic trials cannot qualify for promotion.")
         for name, value in (("baseline_metric", baseline_metric), ("candidate_metric", candidate_metric)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"{name} must be finite.")
@@ -906,6 +1011,8 @@ class TitanEvolveEngine:
             proposal = db.execute("SELECT status FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
             if not proposal:
                 raise ValueError("Unknown proposal_id.")
+            if proposal["status"] == "RESEARCH_ONLY":
+                raise PermissionError("Diagnostic trials cannot qualify for promotion.")
             if proposal["status"] in {"REJECTED", "PROMOTED"}:
                 raise ValueError("Cannot experiment on a rejected or already promoted proposal.")
             db.execute("INSERT INTO experiments VALUES(?,?,?,?,?,?,?,?,?,?)", (exp.experiment_id, exp.proposal_id,
@@ -920,6 +1027,8 @@ class TitanEvolveEngine:
     def approve_and_promote_skill(self, proposal_id: str, name: str, description: str,
                                   instructions: str, approved_by: str) -> SkillVersion:
         """Promote validated skill metadata only; this method never executes code."""
+        if isinstance(proposal_id, str) and proposal_id.startswith("diagnostic-trial:"):
+            raise PermissionError("Diagnostic trials cannot qualify for promotion.")
         approver = _required_text(approved_by, "approved_by")
         with self.store._connect() as db:
             db.execute("BEGIN IMMEDIATE")

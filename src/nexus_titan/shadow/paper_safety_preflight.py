@@ -37,6 +37,20 @@ class PaperSafetyPreflight:
     production_ready: bool = False
 
 
+def virtual_buy_blockers(virtual: VirtualAccount) -> list[str]:
+    """Shared flat-book requirement for BUY admission and local health."""
+    blockers = []
+    active = {
+        OrderState.NEW, OrderState.PENDING_APPROVAL,
+        OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED,
+    }
+    if any(order.state in active for order in virtual.orders.values()):
+        blockers.append("Virtual account contains unfinished orders")
+    if virtual.positions:
+        blockers.append("Virtual account is not flat; external valuation missing")
+    return blockers
+
+
 def inspect_paper_safety_preflight(
     virtual: VirtualAccount,
     guarded_ledger: DurableResearchShadowLedger,
@@ -64,14 +78,7 @@ def inspect_paper_safety_preflight(
         blockers.append("Authenticated approval callback is not configured")
     if virtual.kill_switched:
         blockers.append("Virtual emergency kill switch active; no new order admission")
-    active = {
-        OrderState.NEW, OrderState.PENDING_APPROVAL,
-        OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED,
-    }
-    if any(order.state in active for order in virtual.orders.values()):
-        blockers.append("Virtual account contains unfinished orders")
-    if virtual.positions:
-        blockers.append("Virtual account is not flat; external valuation missing")
+    blockers.extend(virtual_buy_blockers(virtual))
     try:
         virtual_report = virtual.reconcile()
         reconciled = bool(virtual_report.is_reconciled)
@@ -87,6 +94,8 @@ def inspect_paper_safety_preflight(
         ledger_verified = guarded_ledger.verify_integrity() is True
         status = guarded_ledger.status()
         research_cash = status.cash_balance
+        if status.starting_capital != virtual.initial_capital:
+            blockers.append("Virtual and guarded research starting capital differ")
         if not guarded_ledger.guarded_paper_mode:
             blockers.append("Research ledger is legacy: atomic paper risk gate disabled")
         if status.open_order_count or status.reserved_cash:

@@ -157,3 +157,13 @@ def test_no_matched_scores_before_warmup():
     assert report['frozen_role'] is None and report['overall']['mixture_brier'] is None
     assert all(v['samples'] == 0 for v in report['matched_fixed_lanes'].values())
     assert report['mixture_review'] == report['fixed_lane_review'] == 'INSUFFICIENT_EVIDENCE'
+
+
+def test_regime_comparisons_expose_sparse_and_losing_windows():
+    p = plan(100)
+    for i, event in enumerate(p['events']):
+        event['regime'] = 'RARE' if i >= 95 else 'MAIN'
+    report = evaluate_adaptive_specialists(p)
+    assert report['underpowered_regimes'] == ['RARE']
+    assert report['mixture_regressions'] == ['MAIN']
+    assert report['mixture_review'] == 'REJECT'

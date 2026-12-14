@@ -691,13 +691,15 @@ class EvolutionAgentCoordinator:
                 raise ValueError("Decision lineage requires exactly one archived ID")
             if type(identity) is not str or re.fullmatch(pattern, identity) is None:
                 raise ValueError("Canonical decision lineage ID required")
-        elif operation in ("market_analyst_lineage", "evaluate", "agent_evaluation"):
+        elif operation in ("market_analyst_lineage", "evaluate", "agent_evaluation", "diagnostic_trial"):
             pattern = {"market_analyst_lineage": r"[0-9a-f]{64}",
+                       "diagnostic_trial": r"diagnostic-trial:[0-9a-f]{64}",
                        "evaluate": r"specialist-review:[0-9a-f]{64}",
                        "agent_evaluation": r"agent-evaluation:[0-9a-f]{64}"}[operation]
-            if (set(request) != {"operation", "learning_id"}
-                    or type(request["learning_id"]) is not str
-                    or re.fullmatch(pattern, request["learning_id"]) is None):
+            key = "proposal_id" if operation == "diagnostic_trial" else "learning_id"
+            if (set(request) != {"operation", key}
+                    or type(request[key]) is not str
+                    or re.fullmatch(pattern, request[key]) is None):
                 raise ValueError("Canonical archived learning ID required")
         else:
             raise ValueError("Unsupported specialist review operation")
@@ -738,6 +740,8 @@ class EvolutionAgentCoordinator:
                 result = decision_source_lineage(self.engine.store, request["source_id"])
             else:
                 result = decision_review_lineage(self.engine.store, request["learning_id"])
+        elif operation == "diagnostic_trial":
+            result = self.engine.store.diagnostic_trial_review(request["proposal_id"])
         elif operation == "agent_evaluation":
             result = self.engine.store.agent_evaluation_review(request["learning_id"])
         elif operation == "market_analyst_lineage":
