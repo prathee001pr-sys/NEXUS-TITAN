@@ -1,7 +1,7 @@
 """Stage 19: isolated SQLite research-only shadow reservation and replay ledger.
 
-NOT connected to VirtualAccount, authoritative risk, brokers, order routing,
-strategy promotion or live trading. BUY-only option-premium projections.
+Guarded paper deployment pairs serialize admissions with their virtual account.
+No broker, strategy promotion or live trading. BUY-only option-premium projections.
 Persisting caller-supplied research events does NOT authenticate market fills.
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -144,10 +144,11 @@ class DurableResearchShadowLedger:
         self.db_path = Path(db_path)
         if str(self.db_path) == ":memory:":
             raise ResearchLedgerError("Durability requires a file-backed SQLite path")
+        self.db_path = self.db_path.absolute()
         self.account_id = _valid_id(account_id, "account_id")
         initial_cents = _money_cents(starting_capital, "starting_capital", allow_zero=False)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._transaction() as con:
+        with self._transaction(initialize=True) as con:
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS accounts (
                     account_id TEXT PRIMARY KEY,
@@ -190,11 +191,16 @@ class DurableResearchShadowLedger:
                     payload_json TEXT NOT NULL,
                     record_hash TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS virtual_peers (
+                    account_id TEXT PRIMARY KEY, virtual_path TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS account_safety (
                     account_id TEXT PRIMARY KEY,
                     mode TEXT NOT NULL CHECK(mode IN ('GUARDED_PAPER'))
                 );
             """)
+            # executescript commits the transaction opened by _transaction.
+            con.execute("BEGIN IMMEDIATE")
             account = con.execute(
                 "SELECT initial_cents FROM accounts WHERE account_id=?", (self.account_id,)
             ).fetchone()
@@ -216,8 +222,9 @@ class DurableResearchShadowLedger:
                 raise ResearchLedgerError("Existing legacy research ledger requires explicit guarded-mode migration")
 
     @contextmanager
-    def _transaction(self):
-        con = sqlite3.connect(self.db_path, timeout=10.0)
+    def _transaction(self, *, initialize=False):
+        mode = "rwc" if initialize else "rw"
+        con = sqlite3.connect(self.db_path.as_uri() + "?mode=" + mode, uri=True, timeout=10.0)
         con.row_factory = sqlite3.Row
         try:
             con.execute("PRAGMA busy_timeout=10000")
@@ -230,6 +237,78 @@ class DurableResearchShadowLedger:
             raise
         finally:
             con.close()
+
+    def _peer(self, con):
+        row = con.execute("SELECT virtual_path FROM virtual_peers WHERE account_id=?",
+                          (self.account_id,)).fetchone()
+        return row[0] if row else None
+
+    def pair_virtual(self, store):
+        """One-way deployment binding. Lock research before virtual on every path."""
+        path = str(store.db_path)
+        with self._transaction() as con:
+            self._verify(con)
+            previous = self._peer(con)
+            if not self._guarded_mode(con) or previous not in (None, path):
+                raise ResearchLedgerError("Research ledger already paired or unguarded")
+            with store._connect() as virtual:
+                virtual.execute("BEGIN IMMEDIATE")
+                reverse = store.research_path(virtual, self.account_id)
+                if reverse not in (None, str(self.db_path)) or (previous and not reverse):
+                    raise ResearchLedgerError("Conflicting or incomplete ledger pairing")
+                if reverse is None:
+                    virtual.execute("INSERT INTO research_peers VALUES (?,?)",
+                                    (self.account_id, str(self.db_path)))
+            # A crash between commits leaves a blocked virtual account. Opening
+            # the same pair can finish the binding without crediting any cash.
+            if not previous:
+                con.execute("INSERT INTO virtual_peers VALUES (?,?)", (self.account_id, path))
+                self._audit(con, {"type": "PAIR_VIRTUAL"})
+
+    @classmethod
+    @contextmanager
+    def guard_virtual_write(cls, path, account_id, virtual_path):
+        """Open an existing peer without creating schema or provisioning capital."""
+        ledger = cls.__new__(cls)
+        ledger.db_path, ledger.account_id = Path(path), account_id
+        with ledger._transaction() as con:
+            status = ledger._status_from_connection(con)
+            if (ledger._peer(con) != str(virtual_path) or not ledger._guarded_mode(con)
+                    or status.reserved_cash or status.open_order_count or status.option_inventory):
+                raise PermissionError("Paired research account unavailable or committed")
+            yield
+
+    def _check_virtual_peer(self, con):
+        path = self._peer(con)
+        if path is None:
+            return
+        # The research write lock excludes virtual BUYs and withdrawals until
+        # commit. Read the durable snapshot, never a cached session handle.
+        from nexus_titan.virtual.durable_store import DurableAccountStore
+        from nexus_titan.virtual.order_manager import VirtualOrder, OrderState
+        peer = Path(path)
+        if peer.is_symlink() or not peer.is_file() or peer.stat().st_nlink != 1:
+            raise ResearchLedgerError("Paired virtual ledger unavailable")
+        with closing(sqlite3.connect(peer.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            args = (self.account_id,)
+            row = db.execute("SELECT * FROM account_state WHERE account_id=?", args).fetchone()
+            if (not row or DurableAccountStore.research_path(db, self.account_id) != str(self.db_path)
+                    or row["strict_paper_mode"] != 1 or row["gateway_only_mode"] != 1
+                    or row["require_pretrade_risk_check"] != 1 or row["trading_mode"] != "MANUAL_APPROVAL"
+                    or row["kill_switched"] != 0 or row["blocked_margin"] != 0
+                    or not math.isfinite(row["cash_balance"]) or row["cash_balance"] < row["initial_capital"]
+                    or row["initial_capital"] != self._initial_cents(con) / 100
+                    or db.execute("SELECT 1 FROM positions WHERE account_id=? LIMIT 1", args).fetchone()):
+                raise ResearchLedgerError("Paired virtual account is unsafe, depleted or not flat")
+            for order in db.execute("SELECT order_json FROM orders WHERE account_id=?", args):
+                state = VirtualOrder.from_dict(json.loads(order[0])).state
+                if state not in (OrderState.CANCELLED, OrderState.REJECTED, OrderState.FILLED, OrderState.EXPIRED):
+                    raise ResearchLedgerError("Paired virtual account has unfinished orders")
+
+    def _initial_cents(self, con):
+        return con.execute("SELECT initial_cents FROM accounts WHERE account_id=?", (self.account_id,)).fetchone()[0]
 
     def _state_digest(self, con) -> str:
         ac = con.execute(
@@ -256,6 +335,9 @@ class DurableResearchShadowLedger:
         # enabled the persistent policy becomes hash-bound to every new state.
         if self._guarded_mode(con):
             state["safety_mode"] = "GUARDED_PAPER"
+        peer = self._peer(con)
+        if peer:
+            state["virtual_peer"] = peer
         blob = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -487,6 +569,7 @@ class DurableResearchShadowLedger:
                 (self.account_id,),
             ).fetchone()
             if self._guarded_mode(con):
+                self._check_virtual_peer(con)
                 self._check_atomic_guarded_buy(
                     con, contract=contract, strike=strike, option_type=option_type,
                     lots=lots, max_unit_premium=max_unit_premium,
@@ -561,6 +644,7 @@ class DurableResearchShadowLedger:
             ).fetchone()
             if row is None or row["status"] != "OPEN":
                 raise ResearchLedgerError("Only OPEN research orders can be settled")
+            self._check_virtual_peer(con)
             as_of = datetime.fromisoformat(row["as_of_utc"])
             _valid_contract(contract, as_of)
             key = _instrument_key(contract, strike, option_type)
@@ -587,9 +671,9 @@ class DurableResearchShadowLedger:
             )
             if report.live_orders_transmitted != 0 or report.approved_for_strategy_promotion:
                 raise ResearchLedgerError("Real order or promotion boundary violated")
-            if report.average_fill_price is not None and (
-                Decimal(str(report.average_fill_price)) > Decimal(row["max_price_cents"]) / 100
-            ):
+            if any(event.fragment.execution_price is not None and
+                   Decimal(str(event.fragment.execution_price)) * 100 > row["max_price_cents"]
+                   for event in events):
                 raise ResearchLedgerError("Simulated fill exceeds reserved maximum premium")
             debit = _money_cents(
                 report.filled_notional + report.conservative_fee_reserve, "total_debit",

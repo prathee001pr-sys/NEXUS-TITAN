@@ -307,6 +307,10 @@ def open_paper_only_deployment(
         ) from exc
     if not existing:
         virtual.enable_gateway_only_mode(research)
+    try:
+        research.pair_virtual(virtual.durable_store)
+    except (ResearchLedgerError, sqlite3.Error) as exc:
+        raise PaperDeploymentBlocked("Paper ledger pairing failed; recovery required") from exc
     # Restart is permitted with open virtual orders, positions or emergency
     # lock. Session status decides whether *new* paper intents are allowed.
     result = PaperOnlyDeployment(config, virtual, research)

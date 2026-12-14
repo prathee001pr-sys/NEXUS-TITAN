@@ -93,6 +93,9 @@ class DurableAccountStore:
                     trading_mode TEXT NOT NULL, kill_switched INTEGER NOT NULL,
                     kill_metadata_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS research_peers (
+                    account_id TEXT PRIMARY KEY, research_path TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS orders (
                     order_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, order_json TEXT NOT NULL
                 );
@@ -122,6 +125,32 @@ class DurableAccountStore:
             for column, definition in migrations.items():
                 if column not in columns:
                     conn.execute(f"ALTER TABLE account_state ADD COLUMN {column} {definition}")
+
+    @staticmethod
+    def research_path(conn, account_id):
+        row = conn.execute("SELECT research_path FROM research_peers WHERE account_id=?",
+                           (account_id,)).fetchone()
+        return row[0] if row else None
+
+    @contextmanager
+    def _capital_interlock(self, account_id, withdrawn_capital, orders, gateway_only):
+        """Hold the peer's reservation lock through the local snapshot commit."""
+        if not gateway_only:
+            yield None
+            return
+        with self._connect(read_only=True) as db:
+            path = self.research_path(db, account_id)
+            prior = db.execute("SELECT withdrawn_capital FROM account_state WHERE account_id=?",
+                               (account_id,)).fetchone()
+        if path is not None and (not prior or withdrawn_capital > prior[0] or any(
+                order["side"] == "BUY" and order["state"] in
+                ("NEW", "PENDING_APPROVAL", "ACCEPTED", "PARTIALLY_FILLED")
+                for order in orders.values())):
+            from nexus_titan.shadow.research_reservation_ledger import DurableResearchShadowLedger
+            with DurableResearchShadowLedger.guard_virtual_write(path, account_id, self.db_path):
+                yield path
+        else:
+            yield path
 
     def save_snapshot(
         self, account_id: str, initial_capital: float, added_capital: float,
@@ -156,8 +185,11 @@ class DurableAccountStore:
             trading_mode != "MANUAL_APPROVAL" or require_pretrade_risk_check is not True
         ):
             raise PermissionError("Strict paper account requires MANUAL_APPROVAL and risk checks")
-        with self._connect() as conn:
+        with self._capital_interlock(account_id, withdrawn_capital, orders_dict, gateway_only_mode) as peer, \
+                self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
+            if self.research_path(conn, account_id) != peer:
+                raise StaleAccountSnapshotError("Ledger pairing changed during admission")
             old = conn.execute(
                 "SELECT strict_paper_mode,gateway_only_mode,revision FROM account_state WHERE account_id=?",
                 (account_id,),
