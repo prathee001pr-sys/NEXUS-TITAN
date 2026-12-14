@@ -390,3 +390,35 @@ def test_cli_reuses_equivalent_cohort_and_preserves_last_good_output(tmp_path, m
     monkeypatch.setattr(sys, 'argv', cmd + [str(db) + '-wal'])
     with pytest.raises(SystemExit):
         main()
+
+
+def test_frozen_benchmark_recomputes_pins_and_cost_gates(monkeypatch):
+    from scripts import run_agent_evaluation_v2 as runner
+    report = runner.frozen_benchmark()
+    assert set(runner.BENCHMARK_SEEDS).isdisjoint(SEEDS + runner.AUDIT_SEEDS + runner.CHALLENGE_SEEDS)
+    assert report['cohort_sha256'] == runner.BENCHMARK_PIN
+    assert report['verdict'] == 'REJECT'
+    up = report['regimes']['UP']['summary']
+    assert up['after']['hit_rate'] == 1
+    assert up['after']['net_paise'] < 0 and up['after']['fees_paise'] > 0
+    assert 'NO_POSITIVE_NET_AFTER_COSTS' in up['rejection_reasons']
+    reversal = report['regimes']['REVERSAL']['summary']
+    assert reversal['after']['net_correct'] > reversal['before']['net_correct']
+    assert 'MATCHED_CALIBRATION_REGRESSION' in reversal['rejection_reasons']
+    for regime in ('HIGH_VOL', 'RANDOM'):
+        group = report['regimes'][regime]
+        assert group['summary']['before']['coverage'] == group['summary']['after']['coverage']
+        assert 'BRIER_REGRESSION' in group['rejection_reasons']
+    monkeypatch.setattr(runner, 'BENCHMARK_PIN', '0'*64)
+    with pytest.raises(ValueError, match='Frozen inputs'):
+        runner.frozen_benchmark()
+
+
+def test_confirmation_is_causal_and_never_inverts_a_call():
+    from scripts.run_agent_evaluation_v2 import _frozen_bars, BENCHMARK_SEEDS
+    rows = _frozen_bars(BENCHMARK_SEEDS[0], 'REVERSAL')
+    events = replay(rows)
+    assert all(e['confirmation'] in (e['challenger'], 'HOLD') for e in events)
+    rows[80]['close'] = rows[80]['low']
+    assert replay(rows)[60]['confirmation_score'] == events[60]['confirmation_score']
+    assert replay(rows)[60]['confirmation'] == events[60]['confirmation']

@@ -84,6 +84,17 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
     groups = {}
     for row in rows:
         groups.setdefault(row['regime'], []).append(row)
+    by_regime = {k: metrics(v) for k, v in sorted(groups.items())}
+    # A pooled win can hide a reversal after a regime shift. Compare only
+    # matched, post-warmup forecasts and require support in every observed regime.
+    regressions = []
+    sparse = []
+    for regime, group in by_regime.items():
+        if group['samples'] < _MIN_HISTORY:
+            sparse.append(regime)
+        elif group['mixture_brier'] > min(group['adaptive_brier'], group['equal_brier'],
+                                         group['neutral_brier'], group['frozen_brier']):
+            regressions.append(regime)
     status = 'INSUFFICIENT_EVIDENCE'
     if overall['samples'] >= _MIN_HISTORY:
         status = ('HISTORICAL_GAIN_FOR_REVIEW' if overall['gain_vs_equal'] >= _MIN_GAIN
@@ -101,8 +112,10 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
         fixed_review = ('DESCRIPTIVE_GAIN_ONLY' if status == 'HISTORICAL_GAIN_FOR_REVIEW'
                         and overall['gain_vs_best_fixed_lane'] >= _MIN_GAIN else 'REJECT')
         control = min(best, overall['equal_brier'], overall['adaptive_brier'], .25)
-        mixture_review = ('DESCRIPTIVE_GAIN_ONLY' if control - overall['mixture_brier'] >= _MIN_GAIN
-                          else 'REJECT')
+        if regressions or control - overall['mixture_brier'] < _MIN_GAIN:
+            mixture_review = 'REJECT'
+        elif not sparse:
+            mixture_review = 'DESCRIPTIVE_GAIN_ONLY'
     return {'schema': 'titan.adaptive-specialists.v1', 'event_definition': definition,
             'input_sha256': digest, 'roles': roles, 'policy': {'min_history': _MIN_HISTORY,
             'window': _WINDOW, 'uniform_shrinkage': _SHRINKAGE, 'loss_smoothing': _SMOOTHING,
@@ -110,7 +123,8 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
             'warmup_events': len(events)-len(rows), 'overall': overall,
             'frozen_role': frozen_role, 'matched_fixed_lanes': lanes,
             'fixed_lane_review': fixed_review, 'mixture_review': mixture_review,
-            'by_regime': {k: metrics(v) for k,v in sorted(groups.items())}, 'evaluated_events': rows,
+            'by_regime': by_regime, 'evaluated_events': rows,
+            'mixture_regressions': regressions, 'underpowered_regimes': sparse,
             'independent_source_verified': False, 'weight_change_authorized': False,
             'strategy_promotion_authorized': False, 'live_trading_authorized': False,
             'limitations': ['Frozen role selected on warm-up only. Best fixed lane selected retrospectively.',
