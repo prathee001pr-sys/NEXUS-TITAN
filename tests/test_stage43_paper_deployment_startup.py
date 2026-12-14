@@ -296,3 +296,71 @@ def test_stage43_cli_smoke_outputs_only_bounded_synthetic_evidence():
     assert report["production_ready"] is False
     assert report["cross_ledger_atomicity_verified"] is False
     assert report["externally_authenticated_identity"] is False
+
+
+def test_health_distinguishes_flat_buy_gate_from_owned_exit_and_tracks_holds(tmp_path):
+    cfg = _cfg(tmp_path, enabled=True)
+    session = _open(cfg)
+    before = session.status()
+    assert before.new_buy_ready and not before.buy_blockers
+    buy = session.request_buy(symbol="ABC", quantity=2, entry_price=100, stop_price=95)
+    pending = session.status()
+    assert not pending.new_buy_ready and pending.paper_intents_enabled
+    assert "unfinished orders" in pending.buy_blockers[0]
+    assert pending.pending_notional == 200 and pending.pending_cash_and_margin >= 200
+    assert pending.uncommitted_cash == 50000 - pending.pending_cash_and_margin
+    assert pending.account_revision > before.account_revision
+    session = _open(cfg)
+    assert pending == session.status()
+    v = session.virtual_account
+    v.approve_order(buy.order_id, "OWNER")
+    v.execute_fill(buy.order_id, 100, fill_qty=1)
+    partial = session.status()
+    assert partial.pending_notional == 100 and not partial.new_buy_ready
+    assert partial.uncommitted_cash == v.cash_balance - partial.pending_cash_and_margin
+    v.execute_fill(buy.order_id, 100)
+    owned = session.status()
+    assert not owned.new_buy_ready and "not flat" in owned.buy_blockers[0]
+    assert owned.pending_cash_and_margin == 0
+    sell = session.request_sell_to_close(symbol="ABC", quantity=2)
+    v.approve_order(sell.order_id, "OWNER")
+    v.execute_fill(sell.order_id, 100)
+    assert session.status().new_buy_ready
+
+
+def test_gateway_rechecks_starting_capital_even_with_matching_account_id(tmp_path):
+    session = _open(_cfg(tmp_path, enabled=True))
+    other = DurableResearchShadowLedger(tmp_path / "other.db", account_id="S43",
+                                        starting_capital=50100, guarded_paper_mode=True)
+    v = session.virtual_account
+    with pytest.raises(PermissionError, match="preflight"):
+        v._submit_guarded_paper_intent(other, paper_trading_enabled=True, symbol="ABC",
+                                       side="BUY", quantity=1, entry_price=100, stop_price=95)
+    assert not v.orders and v.paper_commitments()["pending_notional"] == 0
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_sqlite_sidecars_cannot_become_research_databases(tmp_path, suffix):
+    path = tmp_path / "virtual" / ("S43_durable.db" + suffix)
+    with pytest.raises(PaperDeploymentBlocked, match="Overlapping"):
+        _open(_cfg(tmp_path, research_db_path=path))
+    assert not path.parent.exists()
+    path.parent.mkdir()
+    path.write_bytes(b"unrecovered")
+    with pytest.raises(PaperDeploymentBlocked, match="Orphaned"):
+        _open(_cfg(tmp_path))
+    assert path.read_bytes() == b"unrecovered"
+
+
+def test_missing_or_linked_database_blocks_health_without_recreating_file(tmp_path):
+    cfg = _cfg(tmp_path, enabled=True)
+    d = _open(cfg)
+    alias = tmp_path / "alias.db"
+    alias.hardlink_to(cfg.research_db_path)
+    with pytest.raises(PaperDeploymentBlocked, match="aliased"):
+        _open(cfg)
+    assert d.status().read_only
+    cfg.research_db_path.unlink()
+    status = d.status()
+    assert status.read_only and not status.new_buy_ready and status.uncommitted_cash is None
+    assert not cfg.research_db_path.exists()

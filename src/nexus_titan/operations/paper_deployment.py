@@ -18,6 +18,7 @@ import math
 import sqlite3
 from contextlib import closing
 
+from nexus_titan.shadow.paper_safety_preflight import virtual_buy_blockers
 from nexus_titan.shadow.paper_intent_gateway import (
     PaperIntentDenied, PaperIntentGateway, PaperIntentResult,
 )
@@ -60,6 +61,30 @@ class PaperDeploymentStatus:
     global_legacy_apis_disabled: bool = False
     approved_for_strategy_promotion: bool = False
     production_ready: bool = False
+    # A green configuration still needs instrument risk checks and manual approval.
+    new_buy_ready: bool = False
+    buy_blockers: tuple[str, ...] = ()
+    pending_notional: float | None = None
+    pending_cash_and_margin: float | None = None
+    uncommitted_cash: float | None = None
+    account_revision: int | None = None
+
+
+def _check_sqlite_pair(virtual: Path, research: Path, *, required: bool) -> None:
+    """Protect both databases and SQLite-owned files before either is opened."""
+    seen = set()
+    for base in (virtual, research):
+        exists = base.is_file()
+        if required and not exists:
+            raise PaperDeploymentBlocked("Missing paper database")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = base.with_name(base.name + suffix)
+            name = path.resolve()
+            if name in seen or path.is_symlink():
+                raise PaperDeploymentBlocked("Overlapping or linked SQLite paths")
+            seen.add(name)
+            if path.exists() and (not exists or not path.is_file() or path.stat().st_nlink != 1):
+                raise PaperDeploymentBlocked("Orphaned or aliased SQLite state requires recovery")
 
 
 def _validate_config(config: PaperDeploymentConfig, callback: object) -> tuple[Path, Path]:
@@ -96,6 +121,7 @@ def _validate_config(config: PaperDeploymentConfig, callback: object) -> tuple[P
     if (state_dir.is_symlink() or research_path.is_symlink() or
             durable_path.is_symlink()):
         raise PaperDeploymentBlocked("Symbolic-linked account state paths are not supported")
+    _check_sqlite_pair(durable_path, research_path, required=False)
     return durable_path, research_path
 
 
@@ -144,23 +170,49 @@ class PaperOnlyDeployment:
         blockers: list[str] = []
         reconciled = False
         audited = False
+        buy_only = []
+        commitments = {}
         try:
-            v._assert_strict_paper_policy()
-            if (not v.strict_paper_mode or not v.gateway_only_mode
-                    or not v.durable_store or v.trading_mode is not TradingMode.MANUAL_APPROVAL
-                    or v.require_pretrade_risk_check is not True
-                    or not callable(v.approval_authorizer)):
-                blockers.append("Strict manual gateway-only paper policy unavailable")
-            reconciled = v.reconcile().is_reconciled
-            if not reconciled:
-                blockers.append("Virtual account internal reconciliation failed")
+            _check_sqlite_pair(self.config.virtual_state_dir / f"{self.config.account_id}_durable.db",
+                               self.config.research_db_path, required=True)
+        except (OSError, RuntimeError, PaperDeploymentBlocked):
+            # Do not let a new SQLite connection recreate a missing ledger.
+            return PaperDeploymentStatus(
+                account_id=v.account_id, research_profile=self.config.deployment_profile,
+                blockers=("Paper database pair unavailable or unsafe",),
+                buy_blockers=("Paper database pair unavailable or unsafe",),
+                read_only=True, paper_intents_enabled=False, strict_paper_mode=v.strict_paper_mode,
+                gateway_only_mode=v.gateway_only_mode, virtual_reconciled=False,
+                research_ledger_verified=False)
+        try:
+            with v._state_lock:
+                v._assert_strict_paper_policy()
+                if (not v.strict_paper_mode or not v.gateway_only_mode
+                        or not v.durable_store or v.trading_mode is not TradingMode.MANUAL_APPROVAL
+                        or v.require_pretrade_risk_check is not True
+                        or not callable(v.approval_authorizer)):
+                    blockers.append("Strict manual gateway-only paper policy unavailable")
+                reconciled = v.reconcile().is_reconciled
+                if not reconciled:
+                    blockers.append("Virtual account internal reconciliation failed")
+                buy_only = virtual_buy_blockers(v)
+                data = v.paper_commitments()
+                if (data.get("status") != "DURABLE_STRICT_PAPER"
+                        or type(data["account_revision"]) is not int or data["account_revision"] < 0
+                        or any(type(data[k]) not in (int, float) or not math.isfinite(data[k])
+                               or data[k] < 0 for k in ("pending_notional", "pending_cash_and_margin",
+                                                        "uncommitted_cash"))):
+                    blockers.append("Virtual reservations unavailable or underfunded")
+                elif reconciled:
+                    commitments = data
         except Exception:
             blockers.append("Virtual account state is stale, corrupted or untrusted")
         try:
             audited = r.guarded_paper_mode and r.verify_integrity()
             st = r.status()
             if (not audited or st.account_id != v.account_id
-                    or abs(st.starting_capital - v.initial_capital) > 0.000001):
+                    or st.starting_capital != v.initial_capital
+                    or v.initial_capital != self.config.starting_capital):
                 blockers.append("Guarded research ledger policy or account identity mismatch")
             if st.open_order_count or st.reserved_cash or st.option_inventory:
                 blockers.append("Independent research ledger has outstanding reservations/inventory")
@@ -184,6 +236,12 @@ class PaperOnlyDeployment:
             gateway_only_mode=v.gateway_only_mode,
             virtual_reconciled=reconciled,
             research_ledger_verified=audited,
+            new_buy_ready=not (blockers or buy_only),
+            buy_blockers=tuple(blockers + buy_only),
+            pending_notional=commitments.get("pending_notional"),
+            pending_cash_and_margin=commitments.get("pending_cash_and_margin"),
+            uncommitted_cash=commitments.get("uncommitted_cash"),
+            account_revision=commitments.get("account_revision"),
         )
 
     def _require_enabled(self) -> None:
