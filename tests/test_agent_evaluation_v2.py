@@ -113,10 +113,27 @@ def _verify_trial_recovery(tmp_path, report):
         assert body["learning_id"] == receipt["learning_id"]
         assert body["result"] == "REJECT" and body["trial"]["samples"] == 880
         assert body["independent_evidence_count"] == 0 and not body["weight_change_authorized"]
+    from scripts.run_agent_evaluation_v2 import follow_up
+    from nexus_titan.self_improvement.agents import LearningMemoryAgent, EvolutionAgentContext
+    with pytest.raises(ValueError, match="distinct"):
+        follow_up(path, [trial_id, trial_id])
+    result = follow_up(path, [trial_id])
+    child, = result['proposals']
+    assert child['added'] and child['result'] == 'REJECT'
+    assert result['decision_latency_ns']['samples'] == 1980
+    assert not store.checkpoint_calibration_trials(result['comparisons'])[0]['added']
+    context = EvolutionAgentContext(engine, {'memory_lineage_id': child['proposal_id']})
+    lineage = LearningMemoryAgent().run(context).artifacts['research_lineage']
+    assert lineage['trial']['parent_proposal_id'] == trial_id and not context.shared['memory_references']
+    assert lineage['trial']['samples'] == 1100 and lineage['independent_evidence_count'] == 0
+    with pytest.raises(ValueError, match="unique frozen"):
+        follow_up(path, [child['proposal_id']])
     with store._connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM experiments").fetchone()[0] == 5
+        assert db.execute("SELECT COUNT(*) FROM experiments").fetchone()[0] == 6
         assert db.execute("SELECT COUNT(*) FROM skills").fetchone()[0] == 0
         db.execute("UPDATE experiments SET out_of_sample=1 WHERE proposal_id=?", (trial_id,))
+    with pytest.raises(ValueError, match="evidence changed"):
+        store.diagnostic_trial_review(child['proposal_id'])
     with pytest.raises(ValueError, match="evidence changed"):
         coordinator.run_improvement_review(plan)
     with pytest.raises(ValueError, match="evidence changed"):
@@ -464,3 +481,38 @@ def test_confirmation_is_causal_and_never_inverts_a_call():
     rows[80]['close'] = rows[80]['low']
     assert replay(rows)[60]['confirmation_score'] == events[60]['confirmation_score']
     assert replay(rows)[60]['confirmation'] == events[60]['confirmation']
+
+
+def test_disjoint_stress_score_preserves_coverage_and_reports_regression(monkeypatch):
+    from scripts import run_agent_evaluation_v2 as runner
+    reversal = runner.evaluate_followup('REVERSAL')
+    stress = reversal['stress']['summary']
+    assert stress['before']['eligible'] == 1100
+    assert stress['before']['coverage'] == stress['after']['coverage']
+    assert stress['after']['net_correct'] == stress['before']['net_correct']
+    assert stress['path_brier_delta_range'][1] < 0
+    assert stress['after']['calibration_error'] < stress['before']['calibration_error']
+    assert stress['worst_path_drawdown_paise'] > 0
+    assert 'NO_POSITIVE_NET_AFTER_COSTS' in reversal['reasons']
+    random = runner.evaluate_followup('RANDOM')
+    assert 'MATCHED_CALIBRATION_REGRESSION' in random['reasons']
+    assert 'NO_NEUTRAL_GAIN' in random['reasons']
+    monkeypatch.setitem(runner.FOLLOWUP_PINS, 'RANDOM', '0'*64)
+    with pytest.raises(ValueError, match='Frozen confirmation'):
+        runner.evaluate_followup('RANDOM')
+    monkeypatch.setattr(runner, 'FOLLOWUP_SEEDS', runner.SEEDS)
+    with pytest.raises(ValueError, match='Overlapping'):
+        runner.evaluate_followup('RANDOM')
+
+
+def test_confirmation_calibration_cannot_see_unresolved_bar_or_previous_session():
+    from scripts import run_agent_evaluation_v2 as runner
+    bars = runner._stress_bars(runner.FOLLOWUP_SEEDS[0], 'REVERSAL')
+    base = replay(bars)
+    changed = deepcopy(bars)
+    changed[72]['close'] = changed[72]['low']
+    assert replay(changed)[52]['calibrated_score'] == base[52]['calibrated_score']
+    assert replay(bars[:72] + bars[80:])[52:] == replay(bars[80:])
+    assert all(e['calibrated'] == e['confirmation'] for e in base)
+    with pytest.raises(ValueError, match='entire decision'):
+        runner._calibration_comparison([dict(base[0], calibrated='INVALID')])

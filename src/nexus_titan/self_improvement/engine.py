@@ -495,7 +495,11 @@ class LearningStore:
         identity = "diagnostic-trial:" + digest
         proposal = (identity, trial["title"], trial["hypothesis"], _skill_json(body),
                     "Independent replication before any change", "MEDIUM", "RESEARCH_ONLY")
-        experiment = ("diagnostic-result:" + digest, identity, trial["before"], trial["after"],
+        # A fixed recipe may record only one result for a given parent.
+        # Changed results cannot appear as a second independent experiment.
+        slot = (_skill_digest([trial["parent_proposal_id"], trial["replay"]["schema"]])
+                if "parent_proposal_id" in trial else digest)
+        experiment = ("diagnostic-result:" + slot, identity, trial["before"], trial["after"],
                       trial["metric"], trial["samples"], 0, 0, "REJECT" if trial["reasons"] else "REVIEW")
         return proposal, experiment
 
@@ -530,22 +534,61 @@ class LearningStore:
         """Read source, proposal and comparison in one SQLite snapshot."""
         with self._connect() as db:
             db.execute("BEGIN")
-            row = db.execute("SELECT rationale FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
-            if row is None or len(row[0]) > 64000:
-                raise ValueError("Diagnostic proposal unavailable")
-            body = json.loads(row[0])
-            source = db.execute("SELECT * FROM learnings WHERE learning_id=?", (body["learning_id"],)).fetchone()
-            if source is None:
-                raise ValueError("Diagnostic source unavailable")
-            record = LearningRecord(source["learning_id"], source["topic"], source["content"], source["source"],
-                                    source["learned_at"], source["confidence"], source["evidence"],
-                                    tuple(json.loads(source["tags_json"])))
-            proposal, experiment = self._trial_rows(record, body["trial"])
-            if proposal[0] != proposal_id or not self._check_trial(db, proposal, experiment):
-                raise ValueError("Diagnostic proposal integrity mismatch")
+            return self._review_trial(db, proposal_id)[0]
+
+    def _review_trial(self, db, proposal_id, *, root_only=False):
+        row = db.execute("SELECT rationale FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
+        if row is None or len(row[0]) > 64000:
+            raise ValueError("Diagnostic proposal unavailable")
+        body = json.loads(row[0])
+        source = db.execute("SELECT * FROM learnings WHERE learning_id=?", (body["learning_id"],)).fetchone()
+        if source is None:
+            raise ValueError("Diagnostic source unavailable")
+        record = LearningRecord(source["learning_id"], source["topic"], source["content"], source["source"],
+                                source["learned_at"], source["confidence"], source["evidence"],
+                                tuple(json.loads(source["tags_json"])))
+        proposal, experiment = self._trial_rows(record, body["trial"])
+        if proposal[0] != proposal_id or not self._check_trial(db, proposal, experiment):
+            raise ValueError("Diagnostic proposal integrity mismatch")
+        if "parent_proposal_id" in body["trial"]:
+            if root_only:
+                raise ValueError("Nested calibration trials are not supported")
+            parent, _ = self._review_trial(db, body["trial"]["parent_proposal_id"], root_only=True)
+            if parent["learning_id"] != record.learning_id:
+                raise ValueError("Mismatched trial source")
         return {**body, "result": experiment[-1], "independent_evidence_count": 0,
                 "human_review_required": True, "independent_test_verified": False,
-                "strategy_promotion_authorized": False, "weight_change_authorized": False}
+                "strategy_promotion_authorized": False, "weight_change_authorized": False}, record
+
+    def checkpoint_calibration_trials(self, comparisons):
+        """Commit a complete bounded replay or none. Always diagnostic, even on a gain."""
+        if not 1 <= len(comparisons) <= 5:
+            raise ValueError("One to five calibration comparisons required")
+        receipts = []
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for parent_id, replay in comparisons.items():
+                parent, record = self._review_trial(db, parent_id, root_only=True)
+                if (record.topic != "agent-evaluation" or parent["result"] != "REJECT"
+                        or parent["trial"]["title"] != "Check analyst confirmation in " + replay["regime"]
+                        or replay["schema"] != "titan.analyst.calibration-replay.v1"
+                        or replay["source"] != "SYNTHETIC" or replay["independent_market_validation"] is not False):
+                    raise ValueError("Calibration parent or simulation boundary mismatch")
+                summary = replay["stress"]["summary"]
+                trial = {"parent_proposal_id": parent_id, "replay": replay,
+                         "title": "Recalibrate confirmed calls in " + replay["regime"],
+                         "hypothesis": "Resolved confirmed calls reduce calibration error at identical coverage.",
+                         "metric": "stress_opportunity_brier_lower_is_better",
+                         "samples": summary["after"]["eligible"],
+                         "before": summary["before"]["opportunity_brier"],
+                         "after": summary["after"]["opportunity_brier"], "reasons": replay["reasons"]}
+                proposal, experiment = self._trial_rows(record, trial)
+                added = not self._check_trial(db, proposal, experiment)
+                if added:
+                    self._record_trials(db, record, [trial])
+                receipts.append({"proposal_id": proposal[0], "parent_id": parent_id,
+                                 "added": added, "result": experiment[-1]})
+        return receipts
 
     def checkpoint_closed_trials(self, records, trials):
         if len(records) != len(trials) or len(records) > 1000:

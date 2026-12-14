@@ -173,6 +173,8 @@ class LearningMemoryAgent(SpecialistAgent):
             lineage = decision_source_lineage(context.engine.store, lineage_id)
         elif isinstance(lineage_id, str) and lineage_id.startswith("fo-decision-review:"):
             lineage = decision_review_lineage(context.engine.store, lineage_id)
+        elif isinstance(lineage_id, str) and lineage_id.startswith("diagnostic-trial:"):
+            lineage = context.engine.store.diagnostic_trial_review(lineage_id)
         elif isinstance(lineage_id, str) and lineage_id.startswith("agent-evaluation:"):
             lineage = context.engine.store.agent_evaluation_review(lineage_id)
         elif lineage_id is not None:

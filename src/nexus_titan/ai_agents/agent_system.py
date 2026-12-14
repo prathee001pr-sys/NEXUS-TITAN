@@ -111,6 +111,23 @@ class MarketAnalystAgent:
         # Keep noisy calls observable while shrinking excess confidence.
         return assessment.decision, .5 + efficiency * (rolling_score - .5)
 
+    @staticmethod
+    def research_calibration(action: str, efficiency: float, resolved: tuple[bool, ...]) -> float:
+        """Offline confidence on confirmed calls only. Never reverse weak signals."""
+        if (action not in ('BUY', 'SELL') or not 0 <= efficiency <= 1 or len(resolved) > 60
+                or any(type(hit) is not bool for hit in resolved)):
+            return .5
+        n = len(resolved)
+        if not n:
+            return .5
+        # Beta(1,1) prediction on coherent paths. Else allow excess confidence
+        # only to the extent that prior successes exceed sampling noise.
+        edge = max(0, 2 * sum(resolved) - n)
+        score = edge / (2 * (n + 2))
+        if efficiency < .75:
+            score *= efficiency * max(0., 1 - n / max(1, edge * edge))
+        return .5 + score
+
 
 class DeterministicRiskVetoAgent:
     """Authoritative deterministic veto agent. An LLM cannot override this veto."""
