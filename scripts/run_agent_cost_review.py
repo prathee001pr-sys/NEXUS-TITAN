@@ -27,6 +27,7 @@ def _groups(bars, events):
     if not 21 <= len(bars) <= 100000 or len(events) > len(bars):
         raise ValueError('Invalid input size')
     lookup = {}
+    sessions = {}
     previous = None
     for bar in bars:
         t = _time(bar['timestamp'])
@@ -34,8 +35,9 @@ def _groups(bars, events):
         if (previous is not None and t <= previous) or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in (o,c)):
             raise ValueError('Invalid market chronology or prices')
         lookup[t] = (o,c)
+        # A day with bars but no usable forecast must break the positive history.
+        sessions.setdefault(t.astimezone(IST).date().isoformat(), [])
         previous = t
-    sessions = {}
     previous = None
     for e in events:
         t, end = _time(e['predicted_at']), _time(e['resolved_at'])
@@ -52,7 +54,7 @@ def _groups(bars, events):
             raise ValueError('Invalid derived return')
         sessions.setdefault(day, []).append((action, gross))
         previous = t
-    if not sessions:
+    if not any(sessions.values()):
         raise ValueError('No matched opportunities')
     return sessions
 
@@ -60,7 +62,7 @@ def _groups(bars, events):
 def _stats(rows, cost):
     values = [gross-cost if action!='HOLD' else 0. for action,gross in rows]
     return dict(calls=sum(action!='HOLD' for action,_ in rows), opportunities=len(rows),
-                net_bps=math.fsum(values), net_bps_per_opportunity=math.fsum(values)/len(rows))
+                net_bps=math.fsum(values), net_bps_per_opportunity=math.fsum(values)/len(rows) if rows else None)
 
 
 def cost_guard_review(bars, events, *, source):
@@ -97,17 +99,20 @@ def cost_guard_review(bars, events, *, source):
                            negative_candidate_sessions=sum(r['candidate'][key]['net_bps']<0 for r in evaluated))
         if after<=max(before,0.):
             reasons.append('NO_GAIN_VS_ORIGINAL_AND_CASH_AT_'+key+'BPS')
-    if len(evaluated)<20:
+    if sum(bool(r['original']['10']['opportunities']) for r in evaluated)<20:
         reasons.append('INSUFFICIENT_EVALUATED_SESSIONS')
-    return dict(schema='titan.agent.cost-guard-review.v1',source=source,policy=dict(prior_sessions=WINDOW,
+    return dict(schema='titan.agent.cost-guard-review.v2',source=source,policy=dict(prior_sessions=WINDOW,
                 minimum_calls_per_prior_session=MIN_CALLS,roundtrip_cost_bps=COSTS,stress_cost_bps=max(COSTS)),
-                total_sessions=len(groups),evaluated_sessions=len(evaluated),warmup_sessions=min(WINDOW,len(groups)),
+                total_sessions=len(groups),evaluated_sessions=len(evaluated),
+                zero_opportunity_sessions=sum(not rows for rows in groups.values()),
+                scored_sessions=sum(bool(r['original']['10']['opportunities']) for r in evaluated),warmup_sessions=min(WINDOW,len(groups)),
                 evaluated=evaluated,summary=summaries,reasons=reasons,
                 verdict='REJECT_OR_MORE_EVIDENCE' if reasons else 'DESCRIPTIVE_REVIEW_ONLY',
                 independent_market_validation=False,operational_acceptance=False,strategy_promotion_authorized=False,
                 weight_change_authorized=False,paper_order_authorized=False,live_trading_authorized=False,
                 broker_orders_transmitted=0,limitations=['Equal-notional independent next-open to close proxy trials; sums are not portfolio returns.',
                     'Fixed round-trip basis point assumptions; no exchange-verified costs, margin, order book or fills.',
+                    'Observed sessions with no matched forecasts break the prior positive streak. Entirely missing market days cannot be inferred.',
                     'No inference of statistical independence or profitability.'])
 
 
