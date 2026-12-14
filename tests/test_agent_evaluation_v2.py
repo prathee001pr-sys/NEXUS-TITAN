@@ -163,3 +163,126 @@ def test_csv_with_no_contiguous_window_cannot_report_success(tmp_path):
         writer.writerows(rows)
     with pytest.raises(ValueError, match='continuous'):
         run(path)
+
+
+def test_uncertainty_gate_counts_abstentions_and_resets_after_gap():
+    from scripts.run_agent_evaluation_v2 import uncertainty_review
+    rows = synthetic(SEEDS[0], 'UP')
+    for bar in rows[100:]:
+        bar['timestamp'] = (datetime.fromisoformat(bar['timestamp']) + timedelta(days=1)).isoformat()
+    events = replay(rows)
+    assert all(e['guarded'] == 'HOLD' for e in events[:30] + events[80:110])
+    assert events[30]['guarded'] == events[110]['guarded'] == 'BUY'
+    report = uncertainty_review(events)
+    assert report['directional']['scored'] == len(events) - 60
+    expected = sum(.25 if e['guarded'] == 'HOLD' else (1-e['reliability'])**2 for e in events)
+    assert report['guarded_brier'] == pytest.approx(expected / len(events))
+    assert report['verdict'] == 'REJECT'  # losing coverage must be visible in the loss
+
+
+def test_uncertainty_gate_cannot_claim_success_from_silence():
+    from scripts.run_agent_evaluation_v2 import uncertainty_review
+    events = replay(synthetic(SEEDS[0], 'RANGE'))
+    report = uncertainty_review(events)
+    assert report['verdict'] == 'INSUFFICIENT_EVIDENCE'
+    assert report['guarded_brier'] == .25
+    assert report['directional']['hit_rate'] is None
+    assert uncertainty_review([])['guarded_brier'] is None
+
+
+def _archive_fixture(tmp_path):
+    from hashlib import sha256
+    from scripts.run_agent_evaluation_v2 import SPECIALIST_ROLES
+    bars = synthetic(93, 'UP')[:100]
+    market = tmp_path / 'bars.csv'
+    with market.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(bars[0]))
+        writer.writeheader()
+        writer.writerows(bars)
+    digest = sha256(market.read_bytes()).hexdigest()
+    rows = [dict(market_sha256=digest, predicted_at=bar['timestamp'], issued_at=bar['timestamp'],
+                 role=role, evidence_sha256=sha256(f'{i}-{role}'.encode()).hexdigest(),
+                 probability_up=.6)
+            for i, bar in enumerate(bars[19:89]) for role in SPECIALIST_ROLES]
+    return market, rows
+
+
+def _write_forecasts(tmp_path, rows):
+    path = tmp_path / 'archive.csv'
+    with path.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def test_archive_joins_canonical_times_and_derives_labels_from_market(tmp_path):
+    market, rows = _archive_fixture(tmp_path)
+    rows[0]['predicted_at'] = rows[0]['predicted_at'].replace('+00:00', 'Z')
+    result = run(market, _write_forecasts(tmp_path, rows[::-1]))
+    archive = result['archived_forecasts']
+    assert archive['coverage'] == 70/80
+    assert archive['performance']['matched_events'] == 70
+    assert archive['adaptive']['overall']['samples'] == 40
+    assert archive['adaptive']['overall']['equal_brier'] == pytest.approx(.16)
+    assert archive['performance']['input_sha256'] == archive['adaptive']['input_sha256']
+    assert not archive['issuance_verified'] and not archive['independent_forecasts_verified']
+    assert not result['real_market_data_verified'] and result['synthetic_weight_audit'] is None
+
+
+@pytest.mark.parametrize('fault', ['digest', 'future', 'replay', 'missing', 'extra', 'duplicate',
+                                   'nan', 'unmatched', 'naive', 'labels'])
+def test_archive_blocks_leakage_and_invalid_evidence(tmp_path, fault):
+    market, rows = _archive_fixture(tmp_path)
+    if fault == 'digest':
+        rows[0]['market_sha256'] = '0'*64
+    if fault == 'future':
+        rows[0]['issued_at'] = rows[8]['predicted_at']
+    if fault == 'replay':
+        rows[8]['evidence_sha256'] = rows[0]['evidence_sha256']
+    if fault == 'missing':
+        rows.pop()
+    if fault == 'extra':
+        rows[0]['role'] = 'UNDECLARED'
+    if fault == 'duplicate':
+        rows[0]['role'] = rows[1]['role']
+    if fault == 'nan':
+        rows[0]['probability_up'] = 'NaN'
+    if fault == 'unmatched':
+        rows[0]['predicted_at'] = '2030-01-01T13:00:00Z'
+    if fault == 'naive':
+        rows[0]['issued_at'] = rows[0]['issued_at'][:19]
+    if fault == 'labels':
+        rows[0]['outcome'] = True
+    with pytest.raises(ValueError):
+        run(market, _write_forecasts(tmp_path, rows))
+
+
+def test_regime_ablation_uses_identical_forecasts_and_outcomes():
+    from scripts.run_agent_evaluation_v2 import AUDIT_SEEDS, synthetic_weight_audit
+    audit = synthetic_weight_audit()
+    assert set(audit) == set(map(str, AUDIT_SEEDS))
+    for path in audit.values():
+        labelled, blind = path['labelled']['scores'], path['blind']['scores']
+        for metric in ('samples', 'equal_brier', 'frozen_brier', 'neutral_brier'):
+            assert labelled[metric] == blind[metric]
+        assert labelled['mixture_brier'] != blind['mixture_brier']
+
+
+def test_forecast_cli_protects_source_and_reports_coverage(tmp_path, monkeypatch):
+    import sys
+    from scripts.run_agent_evaluation_v2 import main
+    market, rows = _archive_fixture(tmp_path)
+    archive = _write_forecasts(tmp_path, rows)
+    alias = tmp_path / 'alias.csv'
+    alias.hardlink_to(archive)
+    args = ['eval', '--csv', str(market), '--forecast-archive', str(archive), '--output']
+    monkeypatch.setattr(sys, 'argv', args + [str(alias)])
+    with pytest.raises(SystemExit):
+        main()
+    output = tmp_path / 'report.json'
+    monkeypatch.setattr(sys, 'argv', args + [str(output)])
+    assert main() == 0
+    result = json.loads(output.read_text())
+    assert result['archived_forecasts']['covered'] == 70
+    assert not result['weight_change_authorized']

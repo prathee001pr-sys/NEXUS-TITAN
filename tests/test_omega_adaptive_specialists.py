@@ -129,3 +129,31 @@ def test_coordinator_runs_existing_roster_without_promotion(tmp_path):
     assert result.status == 'RESEARCH_ONLY'
     assert result.artifacts == evaluate_adaptive_specialists(plan(80))
     assert next(o for o in outcomes if o.agent_id == 'VALIDATION_PROMOTION').status == 'BLOCKED'
+
+
+def test_frozen_role_and_mixture_use_only_resolved_history():
+    p = plan(130)
+    for i, event in enumerate(p['events']):
+        event['regime'] = 'OLD' if i < 65 else 'NEW'
+        if i >= 30:
+            event['probabilities'][A], event['probabilities'][B] = .5, event['probabilities'][A]
+    result = evaluate_adaptive_specialists(p)
+    assert result['frozen_role'] == A
+    assert result['overall']['frozen_brier'] == .25
+    assert result['matched_fixed_lanes'][B]['brier_score'] == pytest.approx(.01)
+    assert result['mixture_review'] == 'REJECT'
+    start = result['evaluated_events'][35]
+    assert start['mixture_history_count'] == 0
+    assert start['mixture_probability'] == pytest.approx((.5 + .1 + .5) / 3)
+    p['events'][65]['outcome'] = not p['events'][65]['outcome']
+    changed = evaluate_adaptive_specialists(p)
+    assert changed['frozen_role'] == A
+    assert changed['evaluated_events'][35]['mixture_probability'] == start['mixture_probability']
+    assert changed['evaluated_events'][36]['mixture_probability'] != result['evaluated_events'][36]['mixture_probability']
+
+
+def test_no_matched_scores_before_warmup():
+    report = evaluate_adaptive_specialists(plan(30))
+    assert report['frozen_role'] is None and report['overall']['mixture_brier'] is None
+    assert all(v['samples'] == 0 for v in report['matched_fixed_lanes'].values())
+    assert report['mixture_review'] == report['fixed_lane_review'] == 'INSUFFICIENT_EVIDENCE'
