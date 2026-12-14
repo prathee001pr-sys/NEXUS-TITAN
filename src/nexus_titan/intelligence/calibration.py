@@ -129,7 +129,7 @@ class ProbabilityCalibrator:
             lower = index / self.bin_count
             upper = (index + 1) / self.bin_count
             if bucket:
-                mean_probability = fsum(float(x.probability) for x in bucket) / len(bucket)
+                mean_probability = sum(float(x.probability) for x in bucket) / len(bucket)
                 observed_frequency = sum(int(x.outcome) for x in bucket) / len(bucket)
                 # Wilson score interval for a binomial frequency (95%, z=1.96).
                 z = 1.96

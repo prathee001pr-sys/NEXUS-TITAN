@@ -489,6 +489,11 @@ def _calibration_comparison(events):
     # belong to exactly the same calls. No skipping flat or costly calls.
     before = _benchmark_metrics(events, 'confirmation', {})
     after = _benchmark_metrics(events, 'calibrated', {})
+    # Python 3.12 changed float summation. Keep the pinned calibrator intact
+    # and canonicalize only the experiment's reported ECE for durable replay.
+    for report in (before, after):
+        if report['calibration_error'] is not None:
+            report['calibration_error'] = round(report['calibration_error'], 10)
     if any(e['confirmation'] != e['calibrated'] for e in events):
         raise ValueError('Calibration must preserve the entire decision cohort')
     reasons = []
