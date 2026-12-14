@@ -371,3 +371,23 @@ def test_production_blocks_research_reservation_and_settlement_but_allows_releas
     assert ledger.status() == before
     ledger.cancel("ONE")
     assert ledger.status().reserved_cash == 0 and ledger.status().cash_balance == before.cash_balance
+
+
+def test_average_price_cannot_hide_an_over_limit_fragment(tmp_path):
+    from nexus_titan.cost.charges import calculate_indian_trade_costs
+
+    ledger = _db(tmp_path)
+    _reserve(ledger, premium=6.0, fee_buffer=100)
+    first = _fragment()
+    second = _fragment(lots=2, depth_ask=400)
+    price = 6.05
+    fees = calculate_indian_trade_costs("BUY", price, second.filled_quantity, "OPTIONS")
+    second = replace(second, execution_price=price, notional=round(price * second.filled_quantity, 2),
+                     estimated_fees=fees.total_charges, fees_breakdown=fees,
+                     total_estimated_friction=round(fees.total_charges + second.execution_shortfall_vs_mid, 2))
+    assert (first.execution_price + price) / 2 < 6
+    before = ledger.status()
+    with pytest.raises(ResearchLedgerError, match="maximum premium"):
+        _settle(ledger, events=[_evt("A", first), _evt("B", second, OBS + timedelta(seconds=1))])
+    assert _db(tmp_path).status() == before
+    assert _settle(ledger, events=[_evt("A", first)]).status == "PARTIAL"

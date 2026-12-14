@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 import random
 import re
 import sys
+from time import perf_counter_ns
 from collections import Counter, deque
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -81,7 +82,7 @@ def load_csv(path):
     return rows, hashlib.sha256(raw).hexdigest()
 
 
-def replay(rows):
+def replay(rows, *, timings=None):
     """Replay the original, legacy abstention and rolling-reliability challenger.
 
     No fitting or runtime mutation. Score candidates on their own coverage AND
@@ -91,14 +92,17 @@ def replay(rows):
     history, events = [], []
     # Reliability is conditional on observed path efficiency, never generator labels.
     resolved = {False: deque(maxlen=60), True: deque(maxlen=60)}
+    confirmed = {False: deque(maxlen=60), True: deque(maxlen=60)}
     last = None
     for bar in rows:
         t = datetime.fromisoformat(bar['timestamp'])
         if last is not None and t-last != MINUTE:
             history = []
-            for bucket in resolved.values():
+            for bucket in (*resolved.values(), *confirmed.values()):
                 bucket.clear()
         if len(history) == 20:
+            if timings is not None:
+                started = perf_counter_ns()
             a = agent.analyze(history)
             recent = history[-1]['close']-history[-6]['close']
             direction = a.decision
@@ -131,24 +135,32 @@ def replay(rows):
             efficiency = a.directional_efficiency or 0.
             selective_score = .5 + (reliability - .5) * efficiency
             confirmation, confirmation_score = agent.research_confirmation(a, previous, reliability)
+            calibrated = agent.research_calibration(confirmation, efficiency, tuple(confirmed[persistent]))
+            if timings is not None:
+                timings.append(perf_counter_ns() - started)
             delta = bar['close']-history[-1]['close']
             events.append(dict(predicted_at=history[-1]['timestamp'],resolved_at=bar['timestamp'],
                                baseline=direction,candidate=candidate,score=a.confidence,
                                challenger=challenger, reliability=reliability, prior_calls=len(prior),
                                selective=selective, selective_score=selective_score,
                                confirmation=confirmation, confirmation_score=confirmation_score,
+                               calibrated=confirmation, calibrated_score=calibrated,
                                guarded=guarded, observed_regime=a.regime or 'UNKNOWN',
                                up=None if delta == 0 else delta > 0,
                                last_move=None if previous == 0 else previous > 0))
             # Update the underlying analyst even when the challenger abstains.
             if direction in ('BUY', 'SELL') and delta != 0:
                 prior.append(sign * delta > 0)
+                if confirmation != 'HOLD':
+                    confirmed[persistent].append(sign * delta > 0)
         history = (history+[bar])[-20:]
         last = t
     return events
 
 
 def _score_key(key):
+    if key == 'calibrated':
+        return 'calibrated_score'
     if key == 'confirmation':
         return 'confirmation_score'
     if key == 'selective':
@@ -325,9 +337,10 @@ def _pin_path(hasher, bars, events):
                              allow_nan=False).encode())
 
 
-def _costed_calls(events, bars, key):
+def _costed_calls(events, bars, key, *, risk=False):
     """One synthetic futures lot, next open to close, one adverse tick per side."""
-    net = fees = 0
+    net = fees = peak = drawdown = false_signals = repeated = 0
+    prior_error = False
     for event, bar in zip(events, bars[20:], strict=True):
         if event[key] == 'HOLD':
             continue
@@ -337,7 +350,19 @@ def _costed_calls(events, bars, key):
                       for side, price in (('BUY', buy_paise), ('SELL', sell_paise)))
         fees += charges
         net += (sell_paise - buy_paise) * 25 - charges
-    return {'fees_paise': fees, 'net_paise': net}
+        if risk:
+            peak = max(peak, net)
+            drawdown = max(drawdown, peak - net)
+            if event['up'] is not None:
+                error = (event[key] == 'BUY') != event['up']
+                false_signals += error
+                repeated += error and prior_error
+                prior_error = error
+    result = {'fees_paise': fees, 'net_paise': net}
+    if risk:
+        result.update(drawdown_paise=drawdown, false_signals=false_signals,
+                      consecutive_wrong_pairs=repeated)
+    return result
 
 
 def _benchmark_metrics(events, key, costs):
@@ -410,6 +435,148 @@ def frozen_benchmark():
                 verdict='REJECT' if rejected else 'HUMAN_REVIEW_ONLY',
                 independent_market_validation=False, operational_acceptance=False,
                 strategy_promotion_authorized=False, weight_change_authorized=False)
+
+
+# Disjoint path families. No fitting on validation labels across seeds or regimes.
+FOLLOWUP_SEEDS = (52009, 52021, 52027, 52051, 52057)
+FOLLOWUP_BASE = 'e03f4c554664ece03e69f06ce5a1ec493d06a0b7'
+
+
+def _stress_bars(seed, regime):
+    """A different synthetic process with blocks of noise and volatility shocks."""
+    rng = random.Random(f'{regime}-{seed}')
+    price = 20000
+    turn = rng.randint(80, 155)
+    start = datetime(2026, 6, 2, 3, 45, tzinfo=timezone.utc)
+    bars = []
+    for i in range(240):
+        if i % 20 == 0:
+            scale = rng.choice((1, 2, 4))
+        drift = {'UP': 12, 'DOWN': -12, 'REVERSAL': 14 if i < turn else -14,
+                 'RANDOM': 0, 'HIGH_VOL': 5}[regime]
+        # Two independent innovations per bar give a triangular distribution.
+        size = 48 if regime == 'HIGH_VOL' else 5
+        shock = scale * (rng.randint(-size, size) + rng.randint(-size, size))
+        opening = price
+        price += drift + shock
+        bars.append(dict(timestamp=(start+i*MINUTE).isoformat(), open=opening/20,
+                         high=(max(opening, price)+scale)/20, low=(min(opening, price)-scale)/20,
+                         close=price/20, volume=1000.))
+    return bars
+
+
+def _baseline_digest(bars, events):
+    return _digest([bars, [(e['confirmation'], e['confirmation_score'], e['up']) for e in events]])
+
+
+FOLLOWUP_PINS = {
+    'UP': 'e2d3c3740d38d2b0300d1214361f279f0836f0e77048b9e8c612821ef7bfbb3a',
+    'DOWN': '139eb96b34c55ee491ac1f73cbd3b58e38b82f853003e03ec999693c1e1516e1',
+    'REVERSAL': '8dbe127cdf0a7ee423c1df38f07e42f265669cd79f1f915f5d88031a68e8d2ab',
+    'HIGH_VOL': 'ab3912035a1203a7f7ddd43f3820ab88dbb0fab32a9e09b57e6bfc62db54d49f',
+    'RANDOM': 'eeef0181207be9e07f5fa9b7082a8fc3626e667143a4a54d89cfbc9d8fdf7143',
+}
+# PR245 used built-in sum before Python 3.12 improved float summation.
+# Both archived digests refer to the same input and action pin.
+PARENT_BENCHMARKS = {
+    '91de9540faeaf14f75ea78df7bdab7de20c5b7a360b3ee4dc1264fe62dd1dd14',
+    '10d430e8a9f55378d4e4d084722c90d4788c4be59e6b2a8294be4dc2e749020a',
+}
+
+
+def _calibration_comparison(events):
+    # The new policy may update probabilities only. Fills, costs and errors
+    # belong to exactly the same calls. No skipping flat or costly calls.
+    before = _benchmark_metrics(events, 'confirmation', {})
+    after = _benchmark_metrics(events, 'calibrated', {})
+    # Python 3.12 changed float summation. Keep the pinned calibrator intact
+    # and canonicalize only the experiment's reported ECE for durable replay.
+    for report in (before, after):
+        if report['calibration_error'] is not None:
+            report['calibration_error'] = round(report['calibration_error'], 10)
+    if any(e['confirmation'] != e['calibrated'] for e in events):
+        raise ValueError('Calibration must preserve the entire decision cohort')
+    reasons = []
+    if after['calls'] < 30:
+        reasons.append('SPARSE')
+    else:
+        if after['opportunity_brier'] >= .25:
+            reasons.append('NO_NEUTRAL_GAIN')
+        if after['opportunity_brier'] > before['opportunity_brier'] + 1e-12:
+            reasons.append('BRIER_REGRESSION')
+        if after['calibration_error'] > before['calibration_error'] + 1e-12:
+            reasons.append('MATCHED_CALIBRATION_REGRESSION')
+    return dict(before=before, after=after, reasons=reasons)
+
+
+def evaluate_followup(regime, *, timings=None):
+    """Execute the fixed challenger on the original and untouched stress cohorts."""
+    if _digest(asdict(IndianCostConfig())) != COST_PIN or regime not in FOLLOWUP_PINS:
+        raise ValueError('Unknown calibration recipe or changed charge schedule')
+    if set(FOLLOWUP_SEEDS).intersection(SEEDS + AUDIT_SEEDS + CHALLENGE_SEEDS + BENCHMARK_SEEDS):
+        raise ValueError('Overlapping validation seeds')
+    result = {}
+    pins = []
+    reasons = set()
+    for split, seeds, generate in [('development', BENCHMARK_SEEDS, _frozen_bars),
+                                   ('stress', FOLLOWUP_SEEDS, _stress_bars)]:
+        paths, pooled = {}, []
+        for seed in seeds:
+            bars = generate(seed, regime)
+            events = replay(bars, timings=timings)
+            pins.append(_baseline_digest(bars, events))
+            path = _calibration_comparison(events)
+            path['execution'] = _costed_calls(events, bars, 'confirmation', risk=True)
+            reasons.update(path['reasons'])
+            paths[str(seed)] = path
+            pooled.extend(events)
+        summary = _calibration_comparison(pooled)
+        reasons.update(summary['reasons'])
+        summary['net_paise'] = sum(p['execution']['net_paise'] for p in paths.values())
+        summary['worst_path_drawdown_paise'] = max(p['execution']['drawdown_paise'] for p in paths.values())
+        if any(p['execution']['net_paise'] <= 0 for p in paths.values()):
+            reasons.add('NO_POSITIVE_NET_AFTER_COSTS')
+        changes = [p['after']['opportunity_brier'] - p['before']['opportunity_brier'] for p in paths.values()]
+        summary['path_brier_delta_range'] = [min(changes), max(changes)]
+        result[split] = dict(summary=summary, paths=paths)
+    if _digest(pins) != FOLLOWUP_PINS[regime]:
+        raise ValueError('Frozen confirmation policy or inputs changed')
+    return dict(schema='titan.analyst.calibration-replay.v1', regime=regime, source='SYNTHETIC',
+                baseline_commit=FOLLOWUP_BASE, rollback_policy='PR245_RESEARCH_CONFIRMATION',
+                cohort_sha256=FOLLOWUP_PINS[regime], cost_sha256=COST_PIN,
+                execution='SAME_CALLS_NEXT_OPEN_TO_CLOSE_25_UNITS_ONE_ADVERSE_TICK_PER_SIDE',
+                reasons=sorted(reasons), independent_market_validation=False, **result)
+
+
+def follow_up(db, parents):
+    """Execute only pinned recipes selected by existing, rejected diagnoses."""
+    if not 1 <= len(parents) <= 5 or len(set(parents)) != len(parents):
+        raise ValueError('Expected one to five distinct parent proposals')
+    store = LearningStore(db, read_only=True)
+    selected = {}
+    titles = {f'Check analyst confirmation in {regime}': regime for regime in BENCHMARK_REGIMES}
+    for identity in parents:
+        if not re.fullmatch(r'diagnostic-trial:[0-9a-f]{64}', identity):
+            raise ValueError('Canonical proposal ID required')
+        review = store.diagnostic_trial_review(identity)
+        source = store.agent_evaluation_review(review['learning_id'])
+        regime = titles.get(review['trial']['title'])
+        if (source.get('benchmark_sha256') not in PARENT_BENCHMARKS or source.get('benchmark_cohort') != BENCHMARK_PIN
+                or source['source'] != 'SYNTHETIC' or review['result'] != 'REJECT'
+                or not regime or regime in selected.values()):
+            raise ValueError('Expected a unique frozen analyst diagnosis per regime')
+        selected[identity] = regime
+    timings = []
+    results = {identity: evaluate_followup(regime, timings=timings) for identity, regime in selected.items()}
+    timings.sort()
+    # Host-specific latency never enters a proposal identity or an experiment.
+    receipts = LearningStore(db).checkpoint_calibration_trials(results)
+    return dict(schema='titan.evolve.analyst-followup.v1', source='SYNTHETIC', proposals=receipts,
+                comparisons=results, independent_evidence_count=0, independent_market_validation=False,
+                decision_latency_ns=dict(samples=len(timings), median=timings[len(timings)//2],
+                                         p95=timings[math.ceil(.95 * len(timings))-1]),
+                operational_acceptance=False, strategy_promotion_authorized=False, weight_change_authorized=False,
+                human_review_required=True, live_trading_authorized=False, broker_orders_transmitted=0)
 
 
 def consensus_matrix():
@@ -492,7 +659,8 @@ def synthetic_weight_audit():
                     event['regime'] = 'UNKNOWN'
             report = evaluate_adaptive_specialists(probe)
             paths[str(seed)][condition] = dict(scores=report['overall'],
-                                               review=report['mixture_review'])
+                                               review=report['mixture_review'],
+                                               local_review=report['local_review'])
     return paths
 
 
@@ -508,6 +676,8 @@ def _archived_consensus(matched, bars, evidence, digest):
     decisions = Counter()
     votes = Counter()
     hits = calls = stale = 0
+    majority_calls = majority_correct = unsafe_actions = 0
+    lane_health = {role: Counter() for role in SPECIALIST_ROLES}
     builder = MarketStateBuilder()
     consensus = ConsensusEngine()
     for event in matched:
@@ -524,10 +694,14 @@ def _archived_consensus(matched, bars, evidence, digest):
             action = 'HOLD'
             if stamp - issued >= MINUTE:
                 stale += 1
+                lane_health[role]['stale'] += 1
             elif probability > .55:
                 action = 'BUY'
             elif probability < .45:
                 action = 'SELL'
+            if action != 'HOLD':
+                lane_health[role]['calls'] += 1
+                lane_health[role]['wrong'] += (action == 'BUY') != event['outcome']
             lanes.append(SpecialistEvidence(role, action, 'Archived next-bar probability', identity,
                                             'Withhold stale or uncertain evidence'))
         result = consensus.evaluate(state, adapt_specialist_evidence(lanes), expected_roles=SPECIALIST_ROLES)
@@ -537,10 +711,22 @@ def _archived_consensus(matched, bars, evidence, digest):
             votes['conflicting_events'] += 1
         if 'HOLD' in sides:
             votes['withheld_events'] += 1
+        counts = Counter(lane.action for lane in lanes)
+        for side in ('BUY', 'SELL'):
+            if counts[side] > len(lanes)//2:
+                majority_calls += 1
+                majority_correct += (side == 'BUY') == event['outcome']
         if result.action is not None:
+            unsafe_actions += sides != {result.action}
             calls += 1
             hits += (result.action == 'BUY') == event['outcome']
+    if unsafe_actions:
+        raise ValueError('Consensus admitted conflicting, uncertain or stale evidence')
     return dict(decisions=dict(decisions), matched=len(matched), directional_calls=calls,
+                net_correct=2*hits-calls, false_signals=calls-hits, unsafe_actions=unsafe_actions,
+                majority_calls=majority_calls, majority_net_correct=2*majority_correct-majority_calls,
+                lane_health={role: {k: counts[k] for k in ('stale', 'calls', 'wrong')}
+                             for role, counts in lane_health.items()},
                 hit_rate=hits / calls if calls else None, coverage=calls / len(matched),
                 conflicting_events=votes['conflicting_events'], withheld_events=votes['withheld_events'],
                 stale_lane_count=stale, neutral_band=[.45, .55], paper_order_authorized=False,
@@ -600,6 +786,7 @@ def archived_forecasts(path, digest, events, rows):
         raise ValueError('No non-flat matched forecasts')
     bars = {bar['timestamp']: bar for bar in rows}
     consensus = _archived_consensus(matched, bars, evidence, digest)
+    consensus['coverage_all_eligible'] = consensus['directional_calls'] / len(events)
     # A stale lane withholds consensus and excludes the entire target from
     # model fitting and scoring, including the adaptive warm-up.
     fresh = [event for event in matched if all(
@@ -693,6 +880,7 @@ def main():
                         help='Optional eight-lane CSV bound to --csv. Columns: market_sha256, '
                              'predicted_at, issued_at, role, evidence_sha256, probability_up')
     parser.add_argument('--learning-db', type=Path, help='Save a deduplicated EVOLVE diagnostic for human review')
+    parser.add_argument('--follow-up', nargs='+', help='Replay rejected synthetic analyst proposal IDs')
     parser.add_argument('--output',type=Path,required=True)
     args = parser.parse_args()
     inputs = [path for path in (args.csv, args.forecast_archive) if path is not None]
@@ -703,6 +891,11 @@ def main():
         protected = [db, *(Path(str(db)+suffix) for suffix in ('-wal', '-shm', '-journal'))]
         if any(_same_path(path, source) for path in protected for source in [args.output, *inputs]):
             parser.error('Learning database must be separate from inputs and output')
+    if args.follow_up:
+        if inputs or not args.learning_db:
+            parser.error('--follow-up requires an existing learning DB and no external data')
+        _publish(follow_up(db, args.follow_up), args.output)
+        return 0
     result = run(args.csv, args.forecast_archive)
     passed = (all(r['passed'] for r in result['risk'] + result['consensus'])
               and result['evolve']['status'] == 'FIXED_SYNTHETIC_CYCLE_PASSED')

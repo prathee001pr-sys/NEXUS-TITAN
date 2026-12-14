@@ -247,26 +247,7 @@ def test_research_outstanding_reservation_blocks_new_intents(tmp_path):
     # A valid, synthetic guarded options reservation blocks new deployment
     # requests even when VirtualAccount's balance itself looks reconciled.
     d=_open(_cfg(tmp_path,enabled=True))
-    contract=PointInTimeContractSpec(
-        symbol="NIFTYOPT",underlying="NIFTY",exchange="NSE",segment="OPTIONS",
-        lot_size=25,tick_size=0.05,freeze_quantity=1000,max_lots_per_trade=10,
-        strike_step=50.0,expiry_date=date(2026,11,5),
-        effective_from=date(2026,11,1),effective_to=date(2026,11,5),
-        source_reference="synthetic/not-licensed-real-data",source_verified=True,
-    )
-    d.research_ledger.reserve_buy_guarded(
-        order_id="S43-PENDING",contract=contract,strike=100.0,
-        option_type="CE",lots=2,
-        as_of=datetime.fromisoformat("2026-11-03T09:16:00+05:30"),
-        max_unit_premium=6.0,fee_buffer=25.0,
-        admission=GuardedBuyAdmission(
-            paper_trading_enabled=True,risk_config=PortfolioRiskConfig(),
-            stop_price=5.0,bid=5.0,ask=5.5,ask_quantity=400,
-            expected_edge_bps=2000.0,slippage_bps=1.0,
-            realized_daily_loss_pct=0.0,consecutive_losses=0,
-            current_drawdown_pct=0.0,
-        ),
-    )
+    _reserve_research(d.research_ledger)
     assert d.research_ledger.status().open_order_count==1
     assert d.research_ledger.verify_integrity()
     assert d.status().read_only
@@ -364,3 +345,113 @@ def test_missing_or_linked_database_blocks_health_without_recreating_file(tmp_pa
     status = d.status()
     assert status.read_only and not status.new_buy_ready and status.uncommitted_cash is None
     assert not cfg.research_db_path.exists()
+
+
+def _reserve_research(ledger):
+    contract=PointInTimeContractSpec(
+        symbol="NIFTYOPT",underlying="NIFTY",exchange="NSE",segment="OPTIONS",
+        lot_size=25,tick_size=0.05,freeze_quantity=1000,max_lots_per_trade=10,
+        strike_step=50.0,expiry_date=date(2026,11,5),
+        effective_from=date(2026,11,1),effective_to=date(2026,11,5),
+        source_reference="synthetic/not-licensed-real-data",source_verified=True,
+    )
+    ledger.reserve_buy_guarded(
+        order_id="S43-PENDING",contract=contract,strike=100.0,
+        option_type="CE",lots=2,
+        as_of=datetime.fromisoformat("2026-11-03T09:16:00+05:30"),
+        max_unit_premium=6.0,fee_buffer=25.0,
+        admission=GuardedBuyAdmission(
+            paper_trading_enabled=True,risk_config=PortfolioRiskConfig(),
+            stop_price=5.0,bid=5.0,ask=5.5,ask_quantity=400,
+            expected_edge_bps=2000.0,slippage_bps=1.0,
+            realized_daily_loss_pct=0.0,consecutive_losses=0,
+            current_drawdown_pct=0.0,
+        ),
+    )
+
+
+def test_paired_legacy_handle_observes_virtual_holds_and_release(tmp_path):
+    cfg = _cfg(tmp_path, enabled=True)
+    d = _open(cfg)
+    other = DurableResearchShadowLedger(cfg.research_db_path, account_id="S43", starting_capital=50000)
+    buy = d.request_buy(symbol="ABC", quantity=2, entry_price=100, stop_price=95)
+    with pytest.raises(ResearchLedgerError, match="unfinished"):
+        _reserve_research(other)
+    d = _open(cfg)
+    d.virtual_account.approve_order(buy.order_id, "OWNER")
+    d.virtual_account.execute_fill(buy.order_id, 100, fill_qty=1)
+    with pytest.raises(ResearchLedgerError, match="not flat"):
+        _reserve_research(other)
+    assert other.status().reserved_cash == 0
+
+
+def test_paired_reservation_blocks_withdrawal_and_survives_rejected_write(tmp_path):
+    cfg = _cfg(tmp_path, enabled=True)
+    d = _open(cfg)
+    pending = d.request_buy(symbol="ABC", quantity=1, entry_price=100, stop_price=95)
+    d.virtual_account.cancel_order(pending.order_id)
+    _reserve_research(d.research_ledger)
+    with pytest.raises(PermissionError, match="committed"):
+        d.virtual_account.adjust_capital(100, "WITHDRAWAL")
+    reopened = _open(cfg)
+    assert reopened.virtual_account.cash_balance == 50000 and reopened.status().read_only
+    reopened.research_ledger.cancel("S43-PENDING")
+    assert reopened.status().new_buy_ready
+    reopened.virtual_account.adjust_capital(100, "WITHDRAWAL")
+    with pytest.raises(ResearchLedgerError, match="depleted"):
+        _reserve_research(reopened.research_ledger)
+
+
+def test_research_and_virtual_compete_after_both_pass_initial_checks(tmp_path, monkeypatch):
+    from threading import Barrier
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = _cfg(tmp_path, enabled=True)
+    d = _open(cfg)
+    competing = _open(cfg)
+    gate = Barrier(2, timeout=5)
+    store = d.virtual_account.durable_store
+    original = store.save_snapshot
+
+    def delayed(**kwargs):
+        gate.wait()
+        return original(**kwargs)
+
+    monkeypatch.setattr(store, "save_snapshot", delayed)
+
+    def virtual():
+        try:
+            d.request_buy(symbol="ABC", quantity=1, entry_price=100, stop_price=95)
+            return True
+        except PermissionError as exc:
+            assert "committed" in str(exc)
+            return False
+
+    def research():
+        gate.wait()
+        try:
+            _reserve_research(competing.research_ledger)
+            return True
+        except ResearchLedgerError as exc:
+            assert "unfinished" in str(exc)
+            return False
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(fn) for fn in (virtual, research)]
+        results = [f.result(timeout=15) for f in futures]
+    assert sum(results) == 1
+    restored = _open(cfg)
+    assert [bool(restored.status().pending_notional),
+            bool(restored.research_ledger.status().reserved_cash)] == results
+    assert not restored.status().new_buy_ready
+
+
+def test_pair_tamper_rejects_restart_and_research_reservation(tmp_path):
+    cfg = _cfg(tmp_path, enabled=True)
+    d = _open(cfg)
+    with sqlite3.connect(cfg.research_db_path) as con:
+        con.execute("DELETE FROM virtual_peers")
+    with pytest.raises(ResearchLedgerError, match="audit"):
+        _reserve_research(d.research_ledger)
+    with pytest.raises(PaperDeploymentBlocked, match="integrity"):
+        _open(cfg)

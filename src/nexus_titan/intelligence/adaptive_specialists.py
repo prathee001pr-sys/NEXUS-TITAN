@@ -49,6 +49,12 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
             neutral = exp(-.25 * len(local))
             denominator = fsum(strengths.values()) + neutral
             mixture = (fsum(strengths[r] * forecasts[r] for r in roles) + .5 * neutral) / denominator
+            # Offline challenger. Only specialize after a full local warm-up.
+            # Average near-ties so ordering the roster cannot change the vote.
+            leaders = []
+            if scope == 'REGIME' and min(losses.values()) <= .25 - _MIN_GAIN:
+                leaders = [r for r in roles if losses[r] <= min(losses.values()) + _MIN_GAIN]
+            specialist = fsum(forecasts[r] for r in leaders)/len(leaders) if leaders else mixture
             adaptive = min(1.0, max(0.0, fsum(weights[r]*forecasts[r] for r in roles)))
             equal = fsum(forecasts.values())/len(roles)
             rows.append({'event_id': event['event_id'], 'regime': event['regime'],
@@ -56,6 +62,7 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
                          'history_count': len(history), 'history_scope': scope, 'weights': weights,
                          'adaptive_probability': adaptive, 'equal_probability': equal,
                          'frozen_probability': forecasts[frozen_role],
+                         'local_leaders': leaders, 'local_probability': specialist,
                          'mixture_probability': mixture, 'mixture_history_count': len(local),
                          'outcome': event['outcome']})
         # Update only AFTER forming this event's forecast; canonical validator
@@ -64,6 +71,10 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
                   'losses': {r: (event['probabilities'][r]-int(event['outcome']))**2 for r in roles}}
         local.append(record)
         global_history.append(record)
+
+    # Match comparator losses to the same scored events in every regime.
+    # These retrospective scores must never feed the causal loop above.
+    targets = {event['event_id']: event for event in events}
 
     def metrics(items):
         n = len(items)
@@ -75,7 +86,12 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
 
         adaptive = loss('adaptive_probability')
         equal = loss('equal_probability')
-        return {'samples': n, 'adaptive_brier': adaptive, 'equal_brier': equal,
+        fixed = {r: fsum((targets[row['event_id']]['probabilities'][r] - int(row['outcome']))**2
+                         for row in items)/n for r in roles} if n else {}
+        return {'samples': n, 'local_brier': loss('local_probability'),
+                'local_leader_events': sum(bool(row['local_leaders']) for row in items),
+                'best_fixed_brier': min(fixed.values(), default=None),
+                'adaptive_brier': adaptive, 'equal_brier': equal,
                 'frozen_brier': loss('frozen_probability'), 'mixture_brier': loss('mixture_probability'),
                 'neutral_brier': .25 if n else None, 'gain_vs_equal': equal-adaptive if n else None,
                 'gain_vs_neutral': .25-adaptive if n else None}
@@ -88,13 +104,18 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
     # A pooled win can hide a reversal after a regime shift. Compare only
     # matched, post-warmup forecasts and require support in every observed regime.
     regressions = []
+    local_regressions = []
     sparse = []
     for regime, group in by_regime.items():
         if group['samples'] < _MIN_HISTORY:
             sparse.append(regime)
-        elif group['mixture_brier'] > min(group['adaptive_brier'], group['equal_brier'],
-                                         group['neutral_brier'], group['frozen_brier']):
+            continue
+        best = min(group['adaptive_brier'], group['equal_brier'], group['neutral_brier'],
+                   group['frozen_brier'], group['best_fixed_brier'])
+        if group['mixture_brier'] > best + 1e-12:
             regressions.append(regime)
+        if group['local_brier'] > min(best, group['mixture_brier']) + 1e-12:
+            local_regressions.append(regime)
     status = 'INSUFFICIENT_EVIDENCE'
     if overall['samples'] >= _MIN_HISTORY:
         status = ('HISTORICAL_GAIN_FOR_REVIEW' if overall['gain_vs_equal'] >= _MIN_GAIN
@@ -103,7 +124,7 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
     # suffix. The best retrospective role is a diagnostic, never a forecast.
     matched = events[len(events) - len(rows):]
     lanes = {role: score_specialist(matched, role) for role in roles}
-    fixed_review = mixture_review = 'INSUFFICIENT_EVIDENCE'
+    fixed_review = mixture_review = local_review = 'INSUFFICIENT_EVIDENCE'
     if rows:
         best = min(lane['brier_score'] for lane in lanes.values())
         overall['gain_vs_best_fixed_lane'] = best - overall['adaptive_brier']
@@ -112,6 +133,10 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
         fixed_review = ('DESCRIPTIVE_GAIN_ONLY' if status == 'HISTORICAL_GAIN_FOR_REVIEW'
                         and overall['gain_vs_best_fixed_lane'] >= _MIN_GAIN else 'REJECT')
         control = min(best, overall['equal_brier'], overall['adaptive_brier'], .25)
+        if local_regressions or min(control, overall['mixture_brier']) - overall['local_brier'] < _MIN_GAIN:
+            local_review = 'REJECT'
+        elif not sparse:
+            local_review = 'DESCRIPTIVE_GAIN_ONLY'
         if regressions or control - overall['mixture_brier'] < _MIN_GAIN:
             mixture_review = 'REJECT'
         elif not sparse:
@@ -124,6 +149,7 @@ def evaluate_adaptive_specialists(plan: dict) -> dict:
             'frozen_role': frozen_role, 'matched_fixed_lanes': lanes,
             'fixed_lane_review': fixed_review, 'mixture_review': mixture_review,
             'by_regime': by_regime, 'evaluated_events': rows,
+            'local_review': local_review, 'local_regressions': local_regressions,
             'mixture_regressions': regressions, 'underpowered_regimes': sparse,
             'independent_source_verified': False, 'weight_change_authorized': False,
             'strategy_promotion_authorized': False, 'live_trading_authorized': False,
