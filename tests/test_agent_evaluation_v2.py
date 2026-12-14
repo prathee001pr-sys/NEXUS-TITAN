@@ -328,3 +328,65 @@ def test_noise_does_not_qualify_by_removing_calls():
         report = challenge_paths(regime)
         assert 'COVERAGE_LOSS' in report['reasons']
         assert report['paths_passing'] == 0
+
+
+def test_review_checkpoint_is_durable_deduplicated_and_isolated(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from nexus_titan.self_improvement import LearningStore, TitanEvolveEngine, EvolutionAgentCoordinator
+    from nexus_titan.self_improvement.agents import LearningMemoryAgent, EvolutionAgentContext
+
+    market, rows = _archive_fixture(tmp_path)
+    report = run(market, _write_forecasts(tmp_path, rows))
+    db = tmp_path / 'memory.sqlite'
+    store = LearningStore(db)
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(store.checkpoint_agent_evaluation, [report, report]))
+    assert sorted(r['previous_cohort_runs'] for r in results) == [0, 1]
+    assert sum(r['added'] for r in results) == 1
+    identity = results[0]['learning_id']
+    engine = TitanEvolveEngine(LearningStore(db, read_only=True))
+    coordinator = EvolutionAgentCoordinator(engine, llm_enabled=False)
+    request = {'operation': 'agent_evaluation', 'learning_id': identity}
+    response = coordinator.run_improvement_review(request)
+    assert response['provider_requests'] == 0 and not response['agent_cycle_executed']
+    body = response['result']
+    assert body['consensus']['matched'] == 70 and body['independent_evidence_count'] == 0
+    assert body['human_review_required'] and not body['strategy_promotion_authorized']
+    context = EvolutionAgentContext(engine, {'memory_lineage_id': identity, 'memory_query': 'agent-evaluation'})
+    assert LearningMemoryAgent().run(context).artifacts['research_lineage'] == body
+    assert not context.shared['memory_references']
+    with pytest.raises(ValueError, match='Diagnostic'):
+        TitanEvolveEngine(store).propose_skill_draft('idea', 'description', 'review', 'reason', [identity])
+    with store._connect() as conn:
+        conn.execute("UPDATE learnings SET content='{}' WHERE learning_id=?", (identity,))
+    with pytest.raises(ValueError, match='integrity'):
+        coordinator.run_improvement_review(request)
+    with pytest.raises(ValueError, match='different evidence'):
+        store.checkpoint_agent_evaluation(report)
+
+
+def test_cli_reuses_equivalent_cohort_and_preserves_last_good_output(tmp_path, monkeypatch):
+    import sys
+    from scripts.run_agent_evaluation_v2 import main
+    market, _ = _archive_fixture(tmp_path)
+    db, output = tmp_path / 'review.sqlite', tmp_path / 'report.json'
+    cmd = ['eval', '--csv', str(market), '--learning-db', str(db), '--output']
+    monkeypatch.setattr(sys, 'argv', cmd + [str(output)])
+    assert main() == 0
+    first = json.loads(output.read_text())
+    market.write_text(market.read_text().replace('+00:00', 'Z'))
+    assert main() == 0
+    second = json.loads(output.read_text())
+    assert first['source_sha256'] != second['source_sha256']
+    assert first['checkpoint']['learning_id'] == second['checkpoint']['learning_id']
+    assert not second['checkpoint']['added']
+    assert second['checkpoint']['previous_cohort_runs'] == 1
+    before = output.read_bytes()
+    monkeypatch.setattr('scripts.run_agent_evaluation_v2.os.replace',
+                        lambda *_: (_ for _ in ()).throw(OSError('write interrupted')))
+    with pytest.raises(OSError, match='interrupted'):
+        main()
+    assert output.read_bytes() == before
+    monkeypatch.setattr(sys, 'argv', cmd + [str(db) + '-wal'])
+    with pytest.raises(SystemExit):
+        main()

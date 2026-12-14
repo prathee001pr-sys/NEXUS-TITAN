@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import math
+import os
+from tempfile import NamedTemporaryFile
 import random
 import re
 import sys
@@ -22,6 +24,7 @@ from nexus_titan.intelligence.specialist_roles import SPECIALIST_ROLES, Speciali
 from nexus_titan.intelligence.adaptive_specialists import evaluate_adaptive_specialists
 from nexus_titan.intelligence.calibration import CalibrationObservation, ProbabilityCalibrator
 from nexus_titan.self_improvement.agents import EvolutionAgentContext, SelfAnalysisAgent
+from nexus_titan.self_improvement.engine import LearningStore
 from scripts.run_evolve_specialist_acceptance import run_acceptance
 
 REGIMES = ('UP', 'DOWN', 'RANGE', 'REVERSAL', 'HIGH_VOL', 'RANDOM')
@@ -499,9 +502,17 @@ def run(csv_path=None, forecast_archive=None):
         raise ValueError('Forecast archive requires a market CSV')
     digest = archive = None
     if csv_path is None:
+        cohort = hashlib.sha256(json.dumps(
+            ['synthetic-v2', REGIMES, SEEDS, AUDIT_SEEDS, CHALLENGE_SEEDS]).encode()).hexdigest()
         groups = {regime:[e for seed in SEEDS for e in replay(synthetic(seed,regime))] for regime in REGIMES}
     else:
         rows,digest = load_csv(csv_path)
+        # Byte-format changes and equivalent timezone offsets represent the
+        # same cohort. Raw input digests remain in the exported report.
+        canonical = hashlib.sha256()
+        for row in rows:
+            canonical.update(json.dumps(row, sort_keys=True, allow_nan=False).encode() + b'\n')
+        cohort = canonical.hexdigest()
         events = replay(rows)
         if not events:
             raise ValueError('No continuous 21-minute window for evaluation')
@@ -512,7 +523,7 @@ def run(csv_path=None, forecast_archive=None):
     performance, adaptive = specialist_benchmarks(probe)
     _, lagged = specialist_benchmarks(adaptive_probe(lagged=True))
     return dict(schema='titan.agent-evaluation.offline.v2',source='SYNTHETIC' if csv_path is None else 'USER_SUPPLIED_UNVERIFIED',source_sha256=digest,
-                market={k:compare(v) for k,v in groups.items()},
+                cohort_sha256=cohort, market={k:compare(v) for k,v in groups.items()},
                 synthetic_challenge={k:challenge_paths(k) for k in REGIMES} if csv_path is None else None,
                 synthetic_audit={k:audit_paths(k) for k in REGIMES} if csv_path is None else None,
                 consensus=consensus_matrix(),risk=risk_matrix(),evolve=run_acceptance(),
@@ -526,21 +537,50 @@ def run(csv_path=None, forecast_archive=None):
                 real_market_data_verified=False,weight_change_authorized=False,strategy_promotion_authorized=False,paper_order_authorized=False,live_trading_authorized=False,broker_orders_transmitted=0)
 
 
+def _publish(report, output):
+    """Render first and replace atomically so readers never see partial JSON."""
+    rendered = json.dumps(report, indent=2, allow_nan=False) + '\n'
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=output.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(rendered)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(pending, output)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def _same_path(left, right):
+    return left.resolve() == right.resolve() or (
+        left.exists() and right.exists() and left.samefile(right))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--csv',type=Path)
     parser.add_argument('--forecast-archive', type=Path,
                         help='Optional eight-lane CSV bound to --csv. Columns: market_sha256, '
                              'predicted_at, issued_at, role, evidence_sha256, probability_up')
+    parser.add_argument('--learning-db', type=Path, help='Save a deduplicated EVOLVE diagnostic for human review')
     parser.add_argument('--output',type=Path,required=True)
     args = parser.parse_args()
-    if any(source is not None and (args.output.resolve() == source.resolve()
-            or (args.output.exists() and args.output.samefile(source)))
-           for source in (args.csv, args.forecast_archive)):
+    inputs = [path for path in (args.csv, args.forecast_archive) if path is not None]
+    if any(_same_path(args.output, path) for path in inputs):
         parser.error('Output must be separate from evaluation inputs')
+    if args.learning_db:
+        db = args.learning_db.resolve()
+        protected = [db, *(Path(str(db)+suffix) for suffix in ('-wal', '-shm', '-journal'))]
+        if any(_same_path(path, source) for path in protected for source in [args.output, *inputs]):
+            parser.error('Learning database must be separate from inputs and output')
     result = run(args.csv, args.forecast_archive)
-    args.output.write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
-    return 0 if all(r['passed'] for r in result['risk']+result['consensus']) and result['evolve']['status']=='FIXED_SYNTHETIC_CYCLE_PASSED' else 2
+    passed = (all(r['passed'] for r in result['risk'] + result['consensus'])
+              and result['evolve']['status'] == 'FIXED_SYNTHETIC_CYCLE_PASSED')
+    if args.learning_db and passed:
+        result['checkpoint'] = LearningStore(db).checkpoint_agent_evaluation(result)
+    _publish(result, args.output)
+    return 0 if passed else 2
 
 
 if __name__ == '__main__':
