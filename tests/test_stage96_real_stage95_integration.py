@@ -33,3 +33,86 @@ def test_actual_stage95_open_without_market_evidence_has_no_equity(tmp_path):
     assert r['position_count']==1
     assert r['synthetic_equity_cents'] is None
     assert r['profit_factor'] is None
+
+
+def test_partial_fill_and_pending_reservation_must_match_read_model_and_memory(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from nexus_titan.operations.stage96_accounting_review import FOAccountingBlocked, reconcile_fo_snapshot
+    from nexus_titan.operations.paper_controls import PaperOperationBlocked
+    from nexus_titan.self_improvement import LearningStore
+
+    h = runpy.run_path(str(STAGE95))
+    env, pipeline = h['setup'](tmp_path)
+    op, _ = h['open_order'](env, pipeline)
+    h['fill_order'](env, pipeline, op)
+    snapshot = pipeline.gateway.snapshot()
+    assert snapshot.reserved_cents > 0
+    assert reconcile_fo_snapshot(snapshot).position_count == 1
+    order, = snapshot.orders
+    store = LearningStore(tmp_path / 'review.sqlite')
+    for altered in (
+        replace(snapshot, available_cents=snapshot.available_cents + 1),
+        replace(snapshot, reserved_cents=snapshot.reserved_cents - 1,
+                available_cents=snapshot.available_cents + 1),
+        replace(snapshot, orders=(replace(order, closed_quantity=1),)),
+        replace(snapshot, orders=(replace(order, paid_fees_cents=order.paid_fees_cents + 1),)),
+        replace(snapshot, orders=(replace(order, exit_proceeds_cents=1),)),
+        replace(snapshot, entry_fees_cents=True),
+    ):
+        monkeypatch.setattr(pipeline.gateway, 'snapshot', lambda: altered)
+        with pytest.raises(PaperOperationBlocked):
+            pipeline.dashboard()
+        with pytest.raises(FOAccountingBlocked):
+            pipeline.record_closed_experience(store)
+    assert store.list_learnings() == []
+
+
+@pytest.mark.parametrize('market,bid', [('NIFTY', 605), ('BANKNIFTY', 550)])
+def test_closed_experience_reconciles_fee_drag_and_cannot_promote(tmp_path, market, bid):
+    from nexus_titan.self_improvement import LearningStore, TitanEvolveEngine
+    from nexus_titan.self_improvement.agents import EvolutionAgentContext, LearningMemoryAgent
+
+    h = runpy.run_path(str(STAGE95))
+    env, pipeline = h['setup'](tmp_path, underlying=market)
+    op, _ = h['open_order'](env, pipeline, market)
+    h['fill_order'](env, pipeline, op)
+    h['fill_order'](env, pipeline, op, fill_id='second')
+    h['close_order'](env, pipeline, op.order_id, bid=bid)
+    db = tmp_path / 'learning.sqlite'
+    assert pipeline.record_closed_experience(LearningStore(db))['closed_by_underlying'] == {}
+    h['close_order'](env, pipeline, op.order_id, operation_id='final', bid=bid)
+    store = LearningStore(db)
+    receipt = pipeline.record_closed_experience(store)
+    assert set(receipt['closed_by_underlying']) == {market}
+    row = receipt['closed_by_underlying'][market]
+    journal = pipeline.dashboard()['account']
+    assert row['gross_paise'] - row['fees_paise'] == row['net_paise']
+    assert row['net_paise'] == journal['cash_cents'] - journal['initial_cents']
+    if market == 'BANKNIFTY':
+        assert row['gross_paise'] == 0 and row['net_paise'] == -row['fees_paise'] < 0
+        assert row['fee_reversals'] == 0
+        assert row['review_reasons'] == ['NEGATIVE_NET_RESULT']
+    else:
+        assert row['net_wins'] == 1 and not row['review_reasons']
+    assert row['net_wins'] + row['net_losses'] == row['closed_orders'] == 1
+    assert receipt['independent_evidence_count'] == 0
+    assert pipeline.record_closed_experience(LearningStore(db)) == dict(receipt, added=0)
+    engine = TitanEvolveEngine(store)
+    context = EvolutionAgentContext(engine, {'memory_query': 'fo-synthetic-closed-order-v1'})
+    assert LearningMemoryAgent().run(context).artifacts['retrieved_ids'] == receipt['learning_ids']
+    assert context.shared['memory_references'] == []
+    with pytest.raises(ValueError, match='Diagnostic'):
+        engine.propose_skill_draft('draft', 'review', 'check', 'reason', receipt['learning_ids'])
+
+
+def test_fee_stress_exceeding_existing_reservation_is_vetoed(tmp_path):
+    from dataclasses import replace
+    from nexus_titan.operations.isolated_atomic_execution_book import Stage55SyntheticBookBlocked
+    h = runpy.run_path(str(STAGE95))
+    env, pipeline = h['setup'](tmp_path, underlying='BANKNIFTY')
+    pipeline.costs = replace(pipeline.costs, option_brokerage_flat=.50)
+    op, _ = h['open_order'](env, pipeline, 'BANKNIFTY')
+    before = pipeline.gateway.snapshot()
+    with pytest.raises(Stage55SyntheticBookBlocked, match='remaining limits'):
+        h['fill_order'](env, pipeline, op)
+    assert pipeline.gateway.snapshot() == before

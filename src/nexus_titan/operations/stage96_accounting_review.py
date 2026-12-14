@@ -46,6 +46,36 @@ class FOAccountingReview:
     broker_orders_transmitted: int = 0
 
 
+def _reconcile_execution_details(snapshot):
+    """Check the full execution-book contract in addition to the legacy compact view."""
+    totals = ('paid_notional_cents', 'entry_fees_cents', 'exit_fees_cents',
+              'exit_proceeds_cents', 'paid_fees_cents', 'realized_gross_pnl_cents')
+    for order in snapshot.orders:
+        for field in (*totals, 'closed_quantity', 'quantity', 'unfilled_quantity'):
+            _exact_int(getattr(order, field, None), nonnegative=field != 'realized_gross_pnl_cents')
+        if (order.quantity != order.filled_quantity + order.unfilled_quantity
+                or order.filled_quantity != order.closed_quantity + order.open_quantity):
+            raise FOAccountingBlocked('Order fill and close quantities do not reconcile')
+        if (order.remaining_entry_fees_cents > order.entry_fees_cents
+                or order.remaining_premium_cents > order.paid_notional_cents
+                or order.entry_fees_cents + order.exit_fees_cents != order.paid_fees_cents):
+            raise FOAccountingBlocked('Order execution costs do not reconcile')
+        gross = order.exit_proceeds_cents - (order.paid_notional_cents - order.remaining_premium_cents)
+        realized_fees = order.paid_fees_cents - order.remaining_entry_fees_cents
+        if (gross != order.realized_gross_pnl_cents
+                or gross - realized_fees != order.realized_net_pnl_cents):
+            raise FOAccountingBlocked('Order proceeds and realized costs do not reconcile')
+    for field in totals:
+        value = _exact_int(getattr(snapshot, field, None), nonnegative=field != 'realized_gross_pnl_cents')
+        if value != sum(getattr(order, field) for order in snapshot.orders):
+            raise FOAccountingBlocked('Order economics do not reconcile to account totals')
+    reserved = _exact_int(getattr(snapshot, 'reserved_cents', None), nonnegative=True)
+    available = _exact_int(getattr(snapshot, 'available_cents', None), nonnegative=True)
+    if (reserved != sum(order.open_hold_cents for order in snapshot.orders)
+            or available + reserved != snapshot.cash_cents):
+        raise FOAccountingBlocked('Pending reservations do not reconcile to available capital')
+
+
 def reconcile_fo_snapshot(snapshot, valuation=None) -> FOAccountingReview:
     """Validate the one-journal snapshot and its optional same-head signed mark.
 
@@ -83,6 +113,11 @@ def reconcile_fo_snapshot(snapshot, valuation=None) -> FOAccountingReview:
             raise FOAccountingBlocked('Open position has no premium basis')
         if p.open_quantity == 0 and (p.remaining_premium_cents or p.remaining_entry_fees_cents):
             raise FOAccountingBlocked('Flat position retains open cost basis')
+    # Earlier compact reporting snapshots omit reservation and execution fields.
+    if any(hasattr(s, name) for name in ('reserved_cents', 'available_cents', 'paid_notional_cents')):
+        _reconcile_execution_details(s)
+    elif any(p.open_hold_cents for p in orders):
+        raise FOAccountingBlocked('Pending reservations require an available capital snapshot')
     if sum(p.realized_net_pnl_cents for p in orders) != s.realized_net_pnl_cents:
         raise FOAccountingBlocked('Per-position realized net P&L does not match account')
     open_positions = [p for p in orders if p.open_quantity > 0]

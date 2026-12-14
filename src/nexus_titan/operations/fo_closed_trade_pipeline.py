@@ -10,6 +10,7 @@ from datetime import timedelta
 
 from nexus_titan.cost.charges import IndianCostConfig, calculate_indian_trade_costs
 from nexus_titan.operations.fo_risk_boundary import SyntheticFOOperation, SyntheticFORiskBoundary
+from nexus_titan.operations.stage96_accounting_review import FOAccountingBlocked, reconcile_fo_snapshot
 from nexus_titan.operations.paper_controls import PaperAccess, PaperOperationBlocked
 from nexus_titan.operations.synthetic_fo_execution import SyntheticFOExecutionGateway
 from nexus_titan.operations.synthetic_option_positions import SyntheticCloseRequest
@@ -131,9 +132,10 @@ class FOClosedTradePipeline:
 
     def dashboard(self):
         snapshot = self.gateway.snapshot()  # One durable revision for every number.
-        if snapshot.cash_cents+snapshot.remaining_cost_basis_cents != (
-                snapshot.initial_cents+snapshot.realized_net_pnl_cents):
-            raise PaperOperationBlocked("Capital conservation failed")
+        try:
+            reconcile_fo_snapshot(snapshot)
+        except FOAccountingBlocked as exc:
+            raise PaperOperationBlocked("Paper account reconciliation failed") from exc
         report = self.gateway._performance(snapshot)
         return {
             'schema_version': 1, 'market': 'INDIAN_FO', 'currency': 'INR',
@@ -148,7 +150,6 @@ class FOClosedTradePipeline:
         """Project finalized synthetic order economics into a separately supplied research store."""
         import json
         from datetime import datetime, timezone
-        from nexus_titan.operations.stage96_accounting_review import reconcile_fo_snapshot
         from nexus_titan.research.fo_regime_review import _digest
         from nexus_titan.self_improvement.engine import LearningRecord
 
@@ -156,6 +157,7 @@ class FOClosedTradePipeline:
         review = reconcile_fo_snapshot(snapshot)
         scope = "fo-synthetic-closed-order-v1"
         records = []
+        diagnostics = {}
         timestamp = datetime.now(timezone.utc).isoformat()
         for order in snapshot.orders:
             if order.open_quantity or order.open_hold_cents or not order.closed_quantity:
@@ -166,6 +168,17 @@ class FOClosedTradePipeline:
             gross, net = order.realized_gross_pnl_cents, order.realized_net_pnl_cents
             if gross - fees != net:
                 raise PaperOperationBlocked("Closed order fees do not reconcile")
+            bucket = diagnostics.setdefault(order.underlying, {
+                "closed_orders": 0, "net_wins": 0, "net_losses": 0, "fee_reversals": 0,
+                "gross_paise": 0, "fees_paise": 0, "net_paise": 0,
+            })
+            bucket["closed_orders"] += 1
+            bucket["net_wins"] += net > 0
+            bucket["net_losses"] += net < 0
+            bucket["fee_reversals"] += gross > 0 > net
+            bucket["gross_paise"] += gross
+            bucket["fees_paise"] += fees
+            bucket["net_paise"] += net
             identity = _digest([scope, snapshot.ledger_scope_sha256, order.order_id])
             content = {"scope": scope, "contract_sha256": order.contract_sha256,
                        "closed_quantity": order.closed_quantity, "gross_paise": gross,
@@ -179,7 +192,15 @@ class FOClosedTradePipeline:
                                           ("INDIAN_FO", "synthetic", "closed-order", "no-promotion")))
         if len(records) != review.closed_position_count:
             raise PaperOperationBlocked("Closed order inventory does not reconcile")
+        for bucket in diagnostics.values():
+            bucket["review_reasons"] = []
+            if bucket["fee_reversals"]:
+                bucket["review_reasons"].append("GROSS_GAIN_ERASED_BY_COSTS")
+            if bucket["net_paise"] < 0:
+                bucket["review_reasons"].append("NEGATIVE_NET_RESULT")
         return {"eligible": len(records), "added": store.add_learnings_once(records),
                 "learning_ids": [r.learning_id for r in records],
+                "closed_by_underlying": diagnostics, "simulated": True,
+                "independent_evidence_count": 0, "strategy_promotion_authorized": False,
                 "source_journal_revision": review.journal_revision,
                 "source_journal_sha256": review.journal_sha256}

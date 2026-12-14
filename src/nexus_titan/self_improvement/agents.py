@@ -173,6 +173,8 @@ class LearningMemoryAgent(SpecialistAgent):
             lineage = decision_source_lineage(context.engine.store, lineage_id)
         elif isinstance(lineage_id, str) and lineage_id.startswith("fo-decision-review:"):
             lineage = decision_review_lineage(context.engine.store, lineage_id)
+        elif isinstance(lineage_id, str) and lineage_id.startswith("agent-evaluation:"):
+            lineage = context.engine.store.agent_evaluation_review(lineage_id)
         elif lineage_id is not None:
             lineage = context.engine.store.market_analyst_lineage(lineage_id)
         item = context.get("learning_record")
@@ -187,7 +189,8 @@ class LearningMemoryAgent(SpecialistAgent):
         query = context.get("memory_query")
         found = context.engine.store.search_learnings(query, limit=10) if query else []
         context.shared["memory_references"] = list(dict.fromkeys(
-            ([saved_id] if saved_id else []) + [r.learning_id for r in found]))
+            ([saved_id] if saved_id and "no-promotion" not in record.tags else [])
+            + [r.learning_id for r in found if "no-promotion" not in r.tags]))
         if saved_id is None and not query and lineage is None:
             return self.outcome("IDLE", "No explicit learning record or retrieval query supplied.")
         artifacts = {"saved_learning_id": saved_id, "retrieved_ids": [r.learning_id for r in found]}
@@ -688,8 +691,10 @@ class EvolutionAgentCoordinator:
                 raise ValueError("Decision lineage requires exactly one archived ID")
             if type(identity) is not str or re.fullmatch(pattern, identity) is None:
                 raise ValueError("Canonical decision lineage ID required")
-        elif operation in ("market_analyst_lineage", "evaluate"):
-            pattern = r"[0-9a-f]{64}" if operation == "market_analyst_lineage" else r"specialist-review:[0-9a-f]{64}"
+        elif operation in ("market_analyst_lineage", "evaluate", "agent_evaluation"):
+            pattern = {"market_analyst_lineage": r"[0-9a-f]{64}",
+                       "evaluate": r"specialist-review:[0-9a-f]{64}",
+                       "agent_evaluation": r"agent-evaluation:[0-9a-f]{64}"}[operation]
             if (set(request) != {"operation", "learning_id"}
                     or type(request["learning_id"]) is not str
                     or re.fullmatch(pattern, request["learning_id"]) is None):
@@ -733,6 +738,8 @@ class EvolutionAgentCoordinator:
                 result = decision_source_lineage(self.engine.store, request["source_id"])
             else:
                 result = decision_review_lineage(self.engine.store, request["learning_id"])
+        elif operation == "agent_evaluation":
+            result = self.engine.store.agent_evaluation_review(request["learning_id"])
         elif operation == "market_analyst_lineage":
             result = self.engine.store.market_analyst_lineage(request["learning_id"])
         else:  # validated evaluate operation

@@ -507,6 +507,72 @@ class LearningStore:
         return LearningRecord(row["learning_id"], row["topic"], row["content"], row["source"],
                               row["learned_at"], row["confidence"], row["evidence"], tuple(tags))
 
+    def checkpoint_agent_evaluation(self, report: dict) -> dict:
+        """Keep a content-addressed research diagnosis, never a skill or approval."""
+        if (report["schema"] != "titan.agent-evaluation.offline.v2"
+                or report["source"] not in ("SYNTHETIC", "USER_SUPPLIED_UNVERIFIED")
+                or any(report.get(key) is not False for key in (
+                    "weight_change_authorized", "strategy_promotion_authorized",
+                    "paper_order_authorized", "live_trading_authorized", "real_market_data_verified"))
+                or type(report.get("broker_orders_transmitted")) is not int
+                or report["broker_orders_transmitted"] != 0
+                or report["evolve"]["status"] != "FIXED_SYNTHETIC_CYCLE_PASSED"
+                or len(report["risk"]) != 9 or len(report["consensus"]) != 20
+                or not all(case["passed"] is True for case in report["risk"] + report["consensus"])):
+            raise ValueError("Incomplete offline evaluation")
+        archive = report["archived_forecasts"]
+        findings = {}
+        for regime, row in report["market"].items():
+            result = row["selective_review"]
+            challenge = (report["synthetic_challenge"] or {}).get(regime)
+            reasons = set(result["reasons"])
+            if challenge:
+                reasons.update(challenge["reasons"])
+            findings[regime] = {
+                "reasons": sorted(reasons),
+                "next_review": ("REVIEW_COVERAGE" if "COVERAGE_LOSS" in reasons else
+                                "REVIEW_CALIBRATION" if "MATCHED_CALIBRATION_REGRESSION" in reasons else
+                                "COLLECT_MORE_EVIDENCE" if reasons else "INDEPENDENT_REPLAY_REQUIRED"),
+                "eligible": result["previous"]["eligible"],
+                "retained": result["selective"]["scored"],
+                "previous_brier": result["previous_brier"],
+                "selective_brier": result["selective_brier"],
+                "filter_only_brier": result["filter_only_brier"],
+            }
+        body = {"schema": "titan.evolve.agent-evaluation.v1", "source": report["source"],
+                "cohort_sha256": report["cohort_sha256"], "findings": findings,
+                "forecast_sha256": archive["performance"]["input_sha256"] if archive else None,
+                "forecast_review": archive["adaptive"]["mixture_review"] if archive else None,
+                "consensus": archive["consensus"] if archive else None,
+                "independent_evidence_count": 0, "human_review_required": True,
+                "weight_change_authorized": False, "strategy_promotion_authorized": False,
+                "paper_order_authorized": False, "live_trading_authorized": False}
+        digest = _skill_digest(body)
+        identity = "agent-evaluation:" + digest
+        record = LearningRecord(identity, "agent-evaluation", _skill_json(body), digest,
+                                _now(), 0.0, "Offline diagnostics for human review.",
+                                ("research-only", "no-promotion", report["source"]))
+        added, prior, _ = self.record_cohort_use(record, body["cohort_sha256"])
+        return {"learning_id": identity, "added": bool(added), "previous_cohort_runs": prior,
+                "independent_evidence_count": 0}
+
+    def agent_evaluation_review(self, learning_id: str) -> dict:
+        record = self.get_learning(learning_id)
+        if (record is None or record.topic != "agent-evaluation" or record.confidence != 0
+                or len(record.content) > 64000):
+            raise ValueError("Missing or invalid evaluation evidence")
+        body = json.loads(record.content)
+        if (type(body) is not dict or body.get("schema") != "titan.evolve.agent-evaluation.v1"
+                or record.content != _skill_json(body) or record.source != _skill_digest(body)
+                or learning_id != "agent-evaluation:" + record.source
+                or record.tags != ("research-only", "no-promotion", body.get("source"))
+                or body.get("independent_evidence_count") != 0 or body.get("human_review_required") is not True
+                or any(body.get(key) is not False for key in (
+                    "weight_change_authorized", "strategy_promotion_authorized",
+                    "paper_order_authorized", "live_trading_authorized"))):
+            raise ValueError("Evaluation evidence integrity mismatch")
+        return body
+
     def market_analyst_lineage(self, learning_id: str) -> dict[str, Any]:
         """Read a bounded v2 fit/validate/audit evidence graph in one snapshot.
 
@@ -707,6 +773,8 @@ def _skill_evidence(db, ids):
         row = db.execute("SELECT * FROM learnings WHERE learning_id=?", (identity,)).fetchone()
         if row is None:
             raise ValueError("Skill evidence record is missing.")
+        if identity.startswith("agent-evaluation:") or "no-promotion" in json.loads(row["tags_json"]):
+            raise ValueError("Diagnostic memory cannot be used as skill evidence.")
         snapshots.append({"learning_id": identity, "sha256": _skill_digest(dict(row))})
     return snapshots
 
