@@ -217,11 +217,15 @@ def main():
     report = {}
     if args.csv:
         rows, digest = load_csv(args.csv)
-        report['session_review'] = session_benchmark(replay(rows), source='USER_SUPPLIED_UNVERIFIED')
+        from scripts.run_agent_cost_review import cost_guard_review
+        events = replay(rows)
+        report['session_review'] = session_benchmark(events, source='USER_SUPPLIED_UNVERIFIED')
+        report['cost_review'] = cost_guard_review(rows, events, source='USER_SUPPLIED_UNVERIFIED')
         report['source_sha256'] = digest
     if args.trial:
         from nexus_titan.self_improvement.engine import LearningStore
-        report['diagnostics'] = diagnostic_priorities(LearningStore(args.learning_db, read_only=True), args.trial)
+        from scripts.run_evolve_cohort_review import cohort_priorities
+        report['diagnostics'] = cohort_priorities(LearningStore(args.learning_db, read_only=True), args.trial)
     _publish(report, args.output)
     return 0
 
