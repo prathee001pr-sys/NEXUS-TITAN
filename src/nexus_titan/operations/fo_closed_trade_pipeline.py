@@ -156,7 +156,7 @@ class FOClosedTradePipeline:
         snapshot = self.gateway.snapshot()
         review = reconcile_fo_snapshot(snapshot)
         scope = "fo-synthetic-closed-order-v1"
-        records = []
+        records, trials = [], []
         diagnostics = {}
         timestamp = datetime.now(timezone.utc).isoformat()
         for order in snapshot.orders:
@@ -179,6 +179,15 @@ class FOClosedTradePipeline:
             bucket["gross_paise"] += gross
             bucket["fees_paise"] += fees
             bucket["net_paise"] += net
+            # Controlled stress holds the recorded fee schedule fixed and
+            # subtracts one extra adverse tick on each side of the round trip.
+            tick = self.boundary.position_contract(order.symbol)["tick_cents"]
+            stressed = net - 2 * tick * order.closed_quantity
+            trials.append({"title": f"Review {order.underlying} execution sensitivity",
+                           "hypothesis": "Net result stays positive with one more adverse tick per side at fixed fees.",
+                           "metric": "synthetic_net_paise", "samples": 1, "before": net, "after": stressed,
+                           "tick_paise": tick, "underlying": order.underlying,
+                           "reasons": ["NON_POSITIVE_STRESSED_NET"] if stressed <= 0 else []})
             identity = _digest([scope, snapshot.ledger_scope_sha256, order.order_id])
             content = {"scope": scope, "contract_sha256": order.contract_sha256,
                        "closed_quantity": order.closed_quantity, "gross_paise": gross,
@@ -198,7 +207,8 @@ class FOClosedTradePipeline:
                 bucket["review_reasons"].append("GROSS_GAIN_ERASED_BY_COSTS")
             if bucket["net_paise"] < 0:
                 bucket["review_reasons"].append("NEGATIVE_NET_RESULT")
-        return {"eligible": len(records), "added": store.add_learnings_once(records),
+        added, trial_ids = store.checkpoint_closed_trials(records, trials)
+        return {"eligible": len(records), "added": added, "trial_ids": trial_ids,
                 "learning_ids": [r.learning_id for r in records],
                 "closed_by_underlying": diagnostics, "simulated": True,
                 "independent_evidence_count": 0, "strategy_promotion_authorized": False,

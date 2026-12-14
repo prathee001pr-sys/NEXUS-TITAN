@@ -69,7 +69,7 @@ def test_csv_boundaries(tmp_path,invalid):
         with pytest.raises(ValueError):load_csv(path)
 
 
-def test_complete_report_is_offline():
+def test_complete_report_is_offline(tmp_path):
     r=run()
     assert sum(g['original']['eligible'] for g in r['market'].values())==3960
     assert len(r['risk'])==9 and all(c['passed'] for c in r['risk'])
@@ -79,6 +79,48 @@ def test_complete_report_is_offline():
     assert r['adaptive']['overall']['samples']==150
     assert not any(r[k] for k in ('real_market_data_verified','weight_change_authorized','strategy_promotion_authorized','paper_order_authorized','live_trading_authorized','broker_orders_transmitted'))
     json.dumps(r,allow_nan=False)
+    _verify_trial_recovery(tmp_path, r)
+
+
+def _verify_trial_recovery(tmp_path, report):
+    import sqlite3
+    from nexus_titan.self_improvement import LearningStore, TitanEvolveEngine, EvolutionAgentCoordinator
+
+    path = tmp_path / "learning.sqlite"
+    store = LearningStore(path)
+    with store._connect() as db:
+        db.execute("""CREATE TRIGGER interrupted BEFORE INSERT ON experiments
+                      BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        store.checkpoint_agent_evaluation(report)
+    with store._connect() as db:
+        for table in ("learnings", "proposals", "experiments", "audit_log"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        db.execute("DROP TRIGGER interrupted")
+    receipt = store.checkpoint_agent_evaluation(report)
+    assert receipt["previous_cohort_runs"] == 0 and receipt["added"]
+    ids = receipt["trial_ids"]
+    assert len(set(ids)) == 5
+    replay = LearningStore(path).checkpoint_agent_evaluation(report)
+    assert not replay["added"] and replay["trial_ids"] == ids
+    engine = TitanEvolveEngine(LearningStore(path, read_only=True))
+    coordinator = EvolutionAgentCoordinator(engine, llm_enabled=False)
+    for trial_id in ids:
+        plan = {"operation": "diagnostic_trial", "proposal_id": trial_id}
+        review = coordinator.run_improvement_review(plan)
+        assert review["provider_requests"] == 0
+        body = review["result"]
+        assert body["learning_id"] == receipt["learning_id"]
+        assert body["result"] == "REJECT" and body["trial"]["samples"] == 880
+        assert body["independent_evidence_count"] == 0 and not body["weight_change_authorized"]
+    with store._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM experiments").fetchone()[0] == 5
+        assert db.execute("SELECT COUNT(*) FROM skills").fetchone()[0] == 0
+        db.execute("UPDATE experiments SET out_of_sample=1 WHERE proposal_id=?", (trial_id,))
+    with pytest.raises(ValueError, match="evidence changed"):
+        coordinator.run_improvement_review(plan)
+    with pytest.raises(ValueError, match="evidence changed"):
+        store.checkpoint_agent_evaluation(report)
 
 
 def test_walk_forward_excludes_target_and_resets_history():
