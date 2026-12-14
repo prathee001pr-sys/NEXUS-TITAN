@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Iterable
 from itertools import islice
 
-from nexus_titan.intelligence.consensus import SignalProposal
+from nexus_titan.intelligence.consensus import SignalProposal, _identity, _safe_identity
 
 
 SPECIALIST_ROLES: tuple[str, ...] = (
@@ -60,7 +60,9 @@ def adapt_specialist_evidence(items: Iterable[SpecialistEvidence]) -> tuple[Sign
             raise ValueError(f"duplicate specialist role: {item.role}")
         seen.add(item.role)
         if item.action in {"BUY", "SELL"}:
-            source = item.evidence_ref.strip().casefold()
+            if not _safe_identity(item.evidence_ref, 1024):
+                raise ValueError("invalid directional evidence identity")
+            source = _identity(item.evidence_ref)
             if source in evidence_sources:
                 raise ValueError("directional roles must cite independent evidence sources")
             evidence_sources.add(source)
