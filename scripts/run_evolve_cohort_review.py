@@ -47,6 +47,20 @@ def cohort_priorities(store, identities):
                    unknown_cohort_records=unknown, recurring_across_known_cohorts=len(known)>1,
                    next_action='REVIEW_RECURRING_HYPOTHESIS' if len(known)>1 else 'COLLECT_SEPARATE_EVIDENCE')
     report['priorities'].sort(key=lambda r:(-r['distinct_known_cohorts'],r['reason']))
+    # Suggest only predefined experiments. Never interpret stored text as code.
+    plans = []
+    for metric, reasons, hypothesis in (
+            ('opportunity_brier', {'MATCHED_CALIBRATION_REGRESSION', 'BRIER_REGRESSION', 'NO_NEUTRAL_GAIN'},
+             'Recalibrate confirmed calls by observed context at unchanged coverage.'),
+            ('net_bps', {'NON_POSITIVE_STRESSED_NET', 'NO_POSITIVE_NET_AFTER_COSTS', 'AFTER_COST_REGRESSION'},
+             'Withhold contexts without positive prior-session net edge after removing their best session.')):
+        linked = [row for row in report['priorities'] if row['reason'] in reasons]
+        if linked:
+            plans.append(dict(recipe='titan.fo.session-experiment.v1', metric=metric, hypothesis=hypothesis,
+                              trial_ids=sorted({i for row in linked for i in row['trial_ids']}),
+                              requires_separate_market_validation=True,
+                              observed_cohorts=len({c for row in linked for c in row['cohort_ids']})))
+    report['proposed_experiments'] = plans
     report['schema']='titan.evolve.cohort-priority.v1'
     report['limitations']=['Distinct cohort digests identify distinct inputs, not independent or nonoverlapping market observations.',
                            'Unknown cohort records cannot increase cohort counts. Review only; no automatic experiment or skill promotion.']

@@ -269,8 +269,16 @@ def test_legacy_staging_rechecks_state_age_at_mutation_boundary(defect):
         assert result.status is MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED
         assert "freshness" in result.reasons[0]
         assert account.orders == {}
-        # Historical research can still replay the supplied snapshot, without mutation.
-        assert orchestrator.run_cycle(**args).status is MasterCycleStatus.SHADOW_FILL_SIMULATED
+        # Only well-ordered, aware historical snapshots may reach simulation.
+        replay = orchestrator.run_cycle(**args)
+        if defect in ("naive", "reversed"):
+            assert replay.status is MasterCycleStatus.DATA_INVALID
+            assert replay.execution is result.execution is None
+            assert replay.red_team is result.red_team is None
+            assert not replay.order_submitted and not result.order_submitted
+        else:
+            assert replay.status is MasterCycleStatus.SHADOW_FILL_SIMULATED
+        assert not account.orders
     finally:
         core.close()
 
@@ -290,3 +298,66 @@ def test_environment_loaded_default_master_denies_staging_but_preserves_shadow(m
         assert orchestrator.run_cycle(**args).status is MasterCycleStatus.SHADOW_FILL_SIMULATED
     finally:
         orchestrator.close()
+
+
+def _bound_lanes(state):
+    from nexus_titan.intelligence.evidence_integrity import EvidenceEnvelope
+    from nexus_titan.intelligence.specialist_roles import SPECIALIST_ROLES
+    lanes = []
+    for role in SPECIALIST_ROLES:
+        metadata = dict(source_id='feed-'+role, evidence_id='record-'+role,
+                        observed_at=state.ingest_time.isoformat())
+        payload = dict(**metadata, role=role, action='BUY', reason='synthetic',
+                       invalidation='changed path', interval=state.interval,
+                       event_time=state.event_time.isoformat(), symbol=state.symbol, exchange=state.exchange)
+        lanes.append(EvidenceEnvelope.build(**metadata, payload=payload))
+    return lanes
+
+
+@pytest.mark.parametrize("fault", ["source_alias", "id_alias", "late", "other_symbol",
+                                   "missing_role", "relabel", "conflict", "hold", "risk", "valid"])
+def test_bound_specialist_batch_at_paper_boundary(fault):
+    from nexus_titan.intelligence.evidence_integrity import EvidenceEnvelope
+    state = valid_state()
+    lanes = _bound_lanes(state)
+    payload = lanes[-1].payload.copy()
+    if fault == 'source_alias':
+        payload['source_id'] = lanes[0].source_id.lower().replace('feed', 'ｆｅｅｄ')
+    if fault == 'id_alias':
+        payload['evidence_id'] = lanes[0].evidence_id.lower()
+    if fault == 'late':
+        payload['observed_at'] = (state.ingest_time+timedelta(seconds=1)).isoformat()
+    if fault == 'other_symbol':
+        payload['symbol'] = 'BANKNIFTY'
+    if fault in ('conflict', 'hold'):
+        payload['action'] = 'SELL' if fault == 'conflict' else 'HOLD'
+    lanes[-1] = EvidenceEnvelope.build(payload=payload, **{
+        k: payload[k] for k in ('source_id', 'evidence_id', 'observed_at')})
+    if fault == 'missing_role':
+        lanes.pop()
+    if fault == 'relabel':
+        lanes[-1] = replace(lanes[-1], source_id='new-feed')
+    account = VirtualAccount("BOUND", 50000, trading_mode=TradingMode.MANUAL_APPROVAL)
+    core = CoreRuntime(settings=Settings(paper_trading_enabled=True))
+    orchestrator = MasterTradingOrchestrator(core=core)
+    args = dict(state=state, evidence_envelopes=lanes, risk_request=risk_request(),
+                execution_request=execution_request(), expected_edge_bps=20,
+                virtual_account=account, stage_virtual_order=True)
+    try:
+        if fault in ('conflict', 'hold', 'risk', 'valid'):
+            if fault == 'risk':
+                args['risk_request'] = replace(risk_request(), side='SELL')
+            result = orchestrator.run_cycle_from_verified_evidence(**args)
+            if fault == 'valid':
+                assert result.status is MasterCycleStatus.VIRTUAL_ORDER_PENDING_APPROVAL
+                assert len(account.orders) == 1 and not account.positions
+                return
+            assert result.status is (MasterCycleStatus.RISK_REJECTED if fault == 'risk'
+                                     else MasterCycleStatus.WAIT_FOR_CONFIRMATION)
+            assert result.execution is None
+        else:
+            with pytest.raises(ValueError, match='independent source|duplicate evidence|decision time|scope|eight'):
+                orchestrator.run_cycle_from_verified_evidence(**args)
+        assert not account.orders and not account.positions
+    finally:
+        core.close()

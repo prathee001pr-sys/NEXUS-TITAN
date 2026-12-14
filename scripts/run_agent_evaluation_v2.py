@@ -82,6 +82,14 @@ def load_csv(path):
     return rows, hashlib.sha256(raw).hexdigest()
 
 
+def market_cohort_digest(rows):
+    """Use the same canonical identity in single-pass and session review."""
+    canonical = hashlib.sha256()
+    for row in rows:
+        canonical.update(json.dumps(row, sort_keys=True, allow_nan=False).encode() + b'\n')
+    return canonical.hexdigest()
+
+
 def replay(rows, *, timings=None):
     """Replay the original, legacy abstention and rolling-reliability challenger.
 
@@ -145,7 +153,7 @@ def replay(rows, *, timings=None):
                                selective=selective, selective_score=selective_score,
                                confirmation=confirmation, confirmation_score=confirmation_score,
                                calibrated=confirmation, calibrated_score=calibrated,
-                               guarded=guarded, observed_regime=a.regime or 'UNKNOWN',
+                               persistent=persistent, guarded=guarded, observed_regime=a.regime or 'UNKNOWN',
                                up=None if delta == 0 else delta > 0,
                                last_move=None if previous == 0 else previous > 0))
             # Update the underlying analyst even when the challenger abstains.
@@ -824,10 +832,7 @@ def run(csv_path=None, forecast_archive=None):
         rows,digest = load_csv(csv_path)
         # Byte-format changes and equivalent timezone offsets represent the
         # same cohort. Raw input digests remain in the exported report.
-        canonical = hashlib.sha256()
-        for row in rows:
-            canonical.update(json.dumps(row, sort_keys=True, allow_nan=False).encode() + b'\n')
-        cohort = canonical.hexdigest()
+        cohort = market_cohort_digest(rows)
         events = replay(rows)
         if not events:
             raise ValueError('No continuous 21-minute window for evaluation')

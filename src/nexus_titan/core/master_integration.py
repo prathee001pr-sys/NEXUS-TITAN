@@ -6,7 +6,7 @@ and permission policy.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 import math
@@ -15,9 +15,9 @@ from typing import Iterable
 
 from nexus_titan.core.events import Event
 from nexus_titan.core.runtime import CoreRuntime, GLOBAL_PAPER_CUTOVER_NOT_VERIFIED
-from nexus_titan.intelligence.consensus import SignalProposal
+from nexus_titan.intelligence.consensus import SignalProposal, _identity
 from nexus_titan.intelligence.market_state import MarketState
-from nexus_titan.intelligence.specialist_roles import SpecialistEvidence, adapt_specialist_evidence
+from nexus_titan.intelligence.specialist_roles import SPECIALIST_ROLES, SpecialistEvidence, adapt_specialist_evidence
 from nexus_titan.intelligence.evidence_integrity import EvidenceEnvelope, verify_evidence_envelope
 from nexus_titan.intelligence.pipeline import (
     PipelineResult,
@@ -142,29 +142,50 @@ class MasterTradingOrchestrator:
         for envelope in envelopes:
             if type(envelope) is not EvidenceEnvelope or type(envelope.payload) is not dict:
                 raise ValueError("typed specialist evidence required")
+            # Bind the scalar fields we consume to the same snapshot we verify.
+            if len(envelope.payload) > 10000:
+                raise ValueError("specialist evidence payload exceeds bounds")
+            envelope = replace(envelope, payload=envelope.payload.copy())
             ok, issues = verify_evidence_envelope(
                 envelope, max_age_seconds=max_evidence_age_seconds
             )
             if not ok:
                 raise ValueError("specialist evidence rejected: " + ", ".join(issues))
-            if envelope.evidence_id in evidence_ids:
+            if _identity(envelope.evidence_id) in evidence_ids:
                 raise ValueError("duplicate evidence_id in specialist evidence batch")
-            evidence_ids.add(envelope.evidence_id)
+            evidence_ids.add(_identity(envelope.evidence_id))
             payload = envelope.payload
+            observed = datetime.fromisoformat(envelope.observed_at.replace("Z", "+00:00"))
+            if (type(state) is not MarketState or type(state.ingest_time) is not datetime
+                    or type(state.event_time) is not datetime or state.event_time.utcoffset() is None
+                    or state.ingest_time.utcoffset() is None
+                    or observed.astimezone(timezone.utc) > state.ingest_time.astimezone(timezone.utc)
+                    or observed > datetime.now(timezone.utc)):
+                raise ValueError("specialist evidence unavailable at decision time")
+            # Optional scope on older offline evidence. Staging must bind the
+            # instrument, evidence identity and time inside the hashed payload.
+            scope = dict(symbol=state.symbol, exchange=state.exchange, interval=state.interval,
+                         event_time=state.event_time.isoformat(), observed_at=envelope.observed_at,
+                         source_id=envelope.source_id, evidence_id=envelope.evidence_id)
+            if any(payload.get(k) != v for k, v in scope.items() if stage_virtual_order or k in payload):
+                raise ValueError("specialist evidence scope mismatch or missing binding")
             required = ("role", "action", "reason", "invalidation")
             if any(not isinstance(payload.get(key), str) or not payload[key].strip() for key in required):
                 raise ValueError("specialist evidence payload is missing required text fields")
             if payload["action"] in {"BUY", "SELL"}:
-                if envelope.source_id in source_ids:
+                if _identity(envelope.source_id) in source_ids:
                     raise ValueError("directional specialist roles must use independent source IDs")
-                source_ids.add(envelope.source_id)
+                source_ids.add(_identity(envelope.source_id))
             verified.append(SpecialistEvidence(
                 role=payload["role"], action=payload["action"],
                 reason=payload["reason"], evidence_ref=f"sha256:{envelope.sha256}",
                 invalidation=payload["invalidation"],
             ))
-        return self.run_cycle_from_evidence(
-            state=state, specialist_evidence=verified, risk_request=risk_request,
+        proposals = adapt_specialist_evidence(verified)
+        if stage_virtual_order and {item.role for item in verified} != set(SPECIALIST_ROLES):
+            raise ValueError("staging requires all eight specialist lanes")
+        return self.run_cycle(
+            state=state, proposals=proposals, risk_request=risk_request,
             execution_request=execution_request, expected_edge_bps=expected_edge_bps,
             target_price=target_price, virtual_account=virtual_account,
             stage_virtual_order=stage_virtual_order, instrument_type=instrument_type, client_order_id=client_order_id,
@@ -178,6 +199,8 @@ class MasterTradingOrchestrator:
         instrument_type: str = "FUTURES", client_order_id: str | None = None,
     ) -> MasterCycleResult:
         """Run the master cycle from validated role evidence, never inferred signals."""
+        if stage_virtual_order is not False:
+            raise ValueError("specialist staging requires verified evidence envelopes")
         proposals = adapt_specialist_evidence(specialist_evidence)
         return self.run_cycle(
             state=state, proposals=proposals, risk_request=risk_request,
@@ -223,6 +246,15 @@ class MasterTradingOrchestrator:
                 PipelineStatus.RISK_CHECK_REQUIRED: MasterCycleStatus.RISK_CHECK_REQUIRED,
                 PipelineStatus.RISK_REJECTED: MasterCycleStatus.RISK_REJECTED,
             }
+            # Keep the staging API's freshness denial even when consensus
+            # catches a malformed timestamp before execution simulation.
+            if (stage_virtual_order and pipeline_result.status is PipelineStatus.DATA_INVALID
+                    and not _fresh_for_legacy_staging(state)):
+                return self._finish(
+                    symbol, MasterCycleStatus.VIRTUAL_ORDER_STAGING_BLOCKED, pipeline_result,
+                    None, None, None, None,
+                    ("Market-state freshness at legacy staging boundary is invalid.", pipeline_result.risk_reason),
+                )
             if pipeline_result.status is not PipelineStatus.SHADOW_CANDIDATE:
                 return self._finish(
                     symbol=symbol, status=mapped[pipeline_result.status], pipeline=pipeline_result,

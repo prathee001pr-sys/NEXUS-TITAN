@@ -499,6 +499,9 @@ class LearningStore:
         # Changed results cannot appear as a second independent experiment.
         slot = (_skill_digest([trial["parent_proposal_id"], trial["replay"]["schema"]])
                 if "parent_proposal_id" in trial else digest)
+        if "diagnosis_ids" in trial:
+            evidence = json.loads(record.content)
+            slot = _skill_digest([evidence["findings"]["schema"], evidence["cohort_sha256"], trial["metric"]])
         experiment = ("diagnostic-result:" + slot, identity, trial["before"], trial["after"],
                       trial["metric"], trial["samples"], 0, 0, "REJECT" if trial["reasons"] else "REVIEW")
         return proposal, experiment
@@ -520,9 +523,16 @@ class LearningStore:
 
     def _record_trials(self, db, record, trials):
         for trial in trials:
+            for prior_id in trial.get("diagnosis_ids", ()):
+                parent, _ = self._review_trial(db, prior_id)
+                if (parent["result"] != "REJECT" or "diagnosis_ids" in parent["trial"]):
+                    raise ValueError("Expected an existing rejected diagnosis")
             proposal, experiment = self._trial_rows(record, trial)
             if self._check_trial(db, proposal, experiment):
                 continue
+            if "diagnosis_ids" in trial and db.execute(
+                    "SELECT 1 FROM experiments WHERE experiment_id=?", (experiment[0],)).fetchone():
+                raise ValueError("Session cohort already recorded with different results or lineage")
             timestamp = _now()
             db.execute("INSERT INTO proposals VALUES(?,?,?,?,?,?,?,?,NULL)", (*proposal, timestamp))
             db.execute("INSERT INTO experiments VALUES(?,?,?,?,?,?,?,?,?,?)", (*experiment, timestamp))
@@ -536,7 +546,7 @@ class LearningStore:
             db.execute("BEGIN")
             return self._review_trial(db, proposal_id)[0]
 
-    def _review_trial(self, db, proposal_id, *, root_only=False):
+    def _review_trial(self, db, proposal_id, *, root_only=False, allow_session=True):
         row = db.execute("SELECT rationale FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
         if row is None or len(row[0]) > 64000:
             raise ValueError("Diagnostic proposal unavailable")
@@ -550,6 +560,13 @@ class LearningStore:
         proposal, experiment = self._trial_rows(record, body["trial"])
         if proposal[0] != proposal_id or not self._check_trial(db, proposal, experiment):
             raise ValueError("Diagnostic proposal integrity mismatch")
+        if "diagnosis_ids" in body["trial"]:
+            if root_only or not allow_session:
+                raise ValueError("Nested session trials are not supported")
+            for prior_id in body["trial"]["diagnosis_ids"]:
+                parent, _ = self._review_trial(db, prior_id, allow_session=False)
+                if parent["result"] != "REJECT":
+                    raise ValueError("Invalid diagnosis lineage")
         if "parent_proposal_id" in body["trial"]:
             if root_only:
                 raise ValueError("Nested calibration trials are not supported")
@@ -692,15 +709,72 @@ class LearningStore:
                                "reasons": results["rejection_reasons"],
                                "after_cost_delta_paise": summary["after"]["net_paise"] - summary["before"]["net_paise"],
                                "baseline_commit": benchmark["baseline_commit"]})
+        return self._checkpoint_agent_trials(body, trials)
+
+    def _checkpoint_agent_trials(self, body, trials):
         digest = _skill_digest(body)
         identity = "agent-evaluation:" + digest
         record = LearningRecord(identity, "agent-evaluation", _skill_json(body), digest,
                                 _now(), 0.0, "Offline diagnostics for human review.",
-                                ("research-only", "no-promotion", report["source"]))
+                                ("research-only", "no-promotion", body["source"]))
         added, prior, _ = self.record_cohort_use(record, body["cohort_sha256"], trials=trials)
         return {"learning_id": identity, "added": bool(added), "previous_cohort_runs": prior,
                 "trial_ids": [self._trial_rows(record, trial)[0][0] for trial in trials],
                 "independent_evidence_count": 0}
+
+    def checkpoint_session_experiment(self, result, prior_ids=()):
+        """Keep matched outcomes and their frozen rule as a non-promotable trial."""
+        if (result.get("schema") != "titan.fo.session-experiment.v1"
+                or result.get("status") != "EVALUATED"
+                or result.get("source") not in ("SYNTHETIC", "USER_SUPPLIED_UNVERIFIED")
+                or any(result.get(k) is not False for k in (
+                    "independent_market_validation", "operational_acceptance", "strategy_promotion_authorized",
+                    "weight_change_authorized", "paper_order_authorized", "live_trading_authorized"))
+                or result["policy_sha256"] != _skill_digest(result["rules"])
+                or not result["trained_through"] < result["embargo"] < result["first_test"]
+                or len(prior_ids) > 25 or len(prior_ids) != len(set(prior_ids))
+                or len(_skill_json(result)) > 48000):
+            raise ValueError("Invalid session experiment or authority")
+        scores = result["scores"]
+        base, candidate = scores["confirmation"], scores["learned"]
+        if (set(scores) != {"cash", "prior_guard", "fixed_persistent", "confirmation", "calibration_only",
+                           "previous_calibration", "fixed_half", "learned"}
+                or any(s["opportunities"] != base["opportunities"] or not
+                       0 <= s["false_signals"] <= s["nonflat_calls"] <= s["calls"] <= base["opportunities"]
+                       or s["net_correct"] != s["nonflat_calls"] - 2*s["false_signals"]
+                       for s in scores.values())
+                or scores["cash"]["calls"] or any(scores["cash"]["net_bps"].values())
+                or scores["calibration_only"]["net_bps"] != base["net_bps"]
+                or candidate["calls"] > base["calls"]
+                or not result["reasons"] and any(
+                    candidate["net_bps"][c] <= max(s["net_bps"][c] for k,s in scores.items() if k != "learned")
+                    for c in ("2", "5", "10"))
+                or base["false_signals"] - candidate["false_signals"] != result["avoided_errors"]
+                or candidate["net_correct"] - base["net_correct"] != result["avoided_errors"] - result["lost_correct"]):
+            raise ValueError("Session outcomes do not reconcile")
+        body = {"schema": "titan.evolve.agent-evaluation.v1", "source": result["source"],
+                "cohort_sha256": result["cohort_sha256"], "findings": result,
+                "independent_evidence_count": 0, "human_review_required": True,
+                "weight_change_authorized": False, "strategy_promotion_authorized": False,
+                "paper_order_authorized": False, "live_trading_authorized": False}
+        trial = {"title": "Test historical regime edge after costs",
+                 "hypothesis": "Removing unsupported regimes reduces repeated errors and beats fixed calls and cash.",
+                 "metric": "net_bps_at_5bps", "before": base["net_bps"]["5"],
+                 "after": candidate["net_bps"]["5"], "samples": base["opportunities"],
+                 "reasons": result["reasons"], "policy_sha256": result["policy_sha256"],
+                 "diagnosis_ids": sorted(prior_ids)}
+        trials = [trial]
+        calibrated = scores["calibration_only"]
+        if calibrated["opportunity_brier"] is not None:
+            if (calibrated["calls"] != base["calls"] or calibrated["net_correct"] != base["net_correct"]
+                    or calibrated["false_signals"] != base["false_signals"]):
+                raise ValueError("Calibration must preserve the decision cohort")
+            trials.append(dict(trial, title="Recalibrate confirmed calls without dropping targets",
+                               hypothesis="Prior context reliability improves Brier at matched coverage.",
+                               metric="opportunity_brier_lower_is_better",
+                               before=base["opportunity_brier"], after=calibrated["opportunity_brier"],
+                               reasons=result["calibration_only_reasons"]))
+        return self._checkpoint_agent_trials(body, trials)
 
     def agent_evaluation_review(self, learning_id: str) -> dict:
         record = self.get_learning(learning_id)
