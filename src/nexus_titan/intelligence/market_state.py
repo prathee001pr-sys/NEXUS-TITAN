@@ -41,6 +41,10 @@ def has_usable_market_quality(state: MarketState) -> bool:
     # Recheck structural evidence; historical replay and the stricter mutation-boundary
     # freshness policy intentionally remain separate.
     try:
+        # Recheck causal ordering even for snapshots constructed outside the builder.
+        # Do not impose a wall-clock freshness limit on historical replay.
+        if _aware_utc(state.event_time, "event_time") > _aware_utc(state.ingest_time, "ingest_time"):
+            return False
         if any(type(v) is not str or not v.strip() for v in
                (state.exchange, state.symbol, state.interval)):
             return False
