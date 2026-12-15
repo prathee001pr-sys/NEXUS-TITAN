@@ -6,8 +6,9 @@ from pathlib import Path
 from .research_job_queue import KINDS
 
 class ResearchWorker:
-    def __init__(self, queue, datasets, handlers):
+    def __init__(self, queue, datasets, handlers, report_store=None):
         self.queue = queue
+        self.report_store = report_store
         self.datasets = {key: Path(value).resolve(strict=True) for key, value in datasets.items()}
         self.handlers = dict(handlers)
         if not set(self.handlers) <= KINDS or not all(callable(h) for h in self.handlers.values()):
@@ -35,6 +36,11 @@ class ResearchWorker:
                 "live_trading_authorized": False,
                 "paper_order_authorized": False,
             }
+            if self.report_store is not None:
+                reference = self.report_store.put(report)
+                result.pop("report")
+                result["report_ref"] = reference
+                result["report_sha256"] = reference["sha256"]
             accepted = self.queue.finish(job["id"], job["lease"], result, success=True)
         except Exception:
             # Do not expose paths, credentials or exception text to remote clients.
