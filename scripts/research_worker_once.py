@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 from nexus_titan.research_job_queue import ResearchQueue
 from nexus_titan.research_job_worker import ResearchWorker, enforce_research
 from nexus_titan.research_report_store import ResearchReportStore
@@ -24,7 +24,7 @@ def _run_report(path, script, max_bytes):
     with tempfile.TemporaryDirectory(prefix="titan-research-") as directory:
         output = Path(directory) / "report.json"
         if script not in ("run_agent_evaluation_v2.py", "run_agent_session_review.py",
-                          "run_research_contract.py"):
+                          "run_research_contract.py", "run_contract_batch.py", "review_research_archive.py"):
             raise ValueError("Unknown research script")
         subprocess.run(
             [sys.executable, str(ROOT / "scripts" / script),
@@ -87,7 +87,35 @@ def backtest(path, max_bytes=16 * 1024 * 1024):
     return report
 
 
-HANDLERS = {"backtest": backtest, "agent_evaluation": evaluate, "session_review": session_review}
+def contract_batch(path, max_bytes=16 * 1024 * 1024):
+    report = _run_report(path, "run_contract_batch.py", max_bytes)
+    if (report.get("schema") != "titan.fo.contract-batch.v1"
+            or report.get("research_only") is not True
+            or report.get("real_market_data_verified") is not False
+            or report.get("broker_orders_transmitted") != 0
+            or any(report.get(key) is not False for key in (
+                "live_trading_authorized", "paper_order_authorized",
+                "weight_change_authorized", "strategy_promotion_authorized"))
+            or not 1 <= len(report["trials"]) <= 64
+            or len(report["summary"]) != 8
+            or report["bars"] != sum(t["bars"] for t in report["trials"])):
+        raise ValueError("Invalid batch evidence")
+    from scripts.run_contract_batch import summarize
+    if report["summary"] != summarize(report["trials"]):
+        raise ValueError("Batch totals do not reconcile")
+    return report
+
+
+def archive_review(path, max_bytes=16 * 1024 * 1024):
+    report = _run_report(path, "review_research_archive.py", max_bytes)
+    if (report.get("schema") != "titan.spot.archive-review.v1"
+            or report.get("derivatives_verified") is not False
+            or report.get("source") != "EXPLORATORY_SPOT_PROXY"):
+        raise ValueError("Unexpected archive review")
+    return report
+
+
+HANDLERS = {"archive_review": archive_review, "contract_batch": contract_batch, "backtest": backtest, "agent_evaluation": evaluate, "session_review": session_review}
 
 
 def checkpoint(worker, job_id, path):
@@ -114,7 +142,7 @@ def main():
     parser.add_argument("--queue", type=Path, required=True)
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--dataset-id")
-    parser.add_argument("--csv", type=Path)
+    parser.add_argument("--csv", "--input", type=Path, help="Contract CSV, agent CSV or v4 results ZIP")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--submit", choices=HANDLERS)
     mode.add_argument("--read")

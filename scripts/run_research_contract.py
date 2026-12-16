@@ -79,7 +79,10 @@ def contract_session(raw):
 
 
 def evaluate(path):
-    raw = read_bounded_regular_file(path, 1024 * 1024)
+    return evaluate_bytes(read_bounded_regular_file(path, 1024 * 1024))
+
+
+def evaluate_bytes(raw):
     bars, meta, symbol, day, lot, capital, spread, slip = contract_session(raw)
     costs = IndianCostConfig()
     options = meta["side"] != "FUT"

@@ -6,7 +6,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-KINDS = frozenset(("backtest", "agent_evaluation", "session_review"))
+KINDS = frozenset(("backtest", "contract_batch", "archive_review", "agent_evaluation", "session_review"))
 
 class ResearchQueue:
     def __init__(self, path):
@@ -37,7 +37,7 @@ class ResearchQueue:
         finally:
             db.close()
 
-    def submit(self, kind, dataset, request_key, *, due=0, retry_limit=0, pin=None):
+    def submit(self, kind, dataset, request_key, *, due=0, retry_limit=0, pin=None, max_pending=None):
         if (type(due) is not int or not 0 <= due <= 253402300799
                 or type(retry_limit) is not int or not 0 <= retry_limit <= 2
                 or (retry_limit and pin is None)
@@ -58,6 +58,12 @@ class ResearchQueue:
                         kind, dataset, due, retry_limit, pin):
                     raise ValueError("Idempotency conflict")
                 return row["id"]
+            if max_pending is not None:
+                if type(max_pending) is not int or max_pending < 1:
+                    raise ValueError("Invalid pending limit")
+                count = db.execute("SELECT COUNT(*) FROM research_jobs WHERE state IN ('queued','running')").fetchone()[0]
+                if count >= max_pending:
+                    raise OverflowError("Pending limit reached")
             job = uuid.uuid4().hex
             db.execute("INSERT INTO research_jobs (id,request_key,kind,dataset,state,created,due,retry_limit,pin) VALUES (?,?,?,?,?,?,?,?,?)",
                        (job, request_key, kind, dataset, "queued", time.time(), due, retry_limit, pin))
