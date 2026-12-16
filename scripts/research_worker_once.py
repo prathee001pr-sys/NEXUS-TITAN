@@ -24,7 +24,7 @@ def _run_report(path, script, max_bytes):
     with tempfile.TemporaryDirectory(prefix="titan-research-") as directory:
         output = Path(directory) / "report.json"
         if script not in ("run_agent_evaluation_v2.py", "run_agent_session_review.py",
-                          "run_research_contract.py", "run_contract_batch.py", "review_research_archive.py"):
+                          "run_research_contract.py", "run_contract_batch.py", "run_fo_walkforward.py", "review_research_archive.py"):
             raise ValueError("Unknown research script")
         subprocess.run(
             [sys.executable, str(ROOT / "scripts" / script),
@@ -115,7 +115,20 @@ def archive_review(path, max_bytes=16 * 1024 * 1024):
     return report
 
 
-HANDLERS = {"archive_review": archive_review, "contract_batch": contract_batch, "backtest": backtest, "agent_evaluation": evaluate, "session_review": session_review}
+def walkforward(path, max_bytes=16 * 1024 * 1024):
+    from scripts.run_fo_walkforward import SCHEMA, walk
+    report = _run_report(path, "run_fo_walkforward.py", max_bytes)
+    if (report.get("schema") != SCHEMA or report.get("research_only") is not True
+            or report.get("real_market_data_verified") is not False
+            or report.get("broker_orders_transmitted") != 0
+            or any(report.get(k) is not False for k in ("live_trading_authorized",
+                "paper_order_authorized","weight_change_authorized","strategy_promotion_authorized"))
+            or report["analysis"] != walk(report["trials"])):
+        raise ValueError("Invalid walk-forward evidence")
+    return report
+
+
+HANDLERS = {"fo_walkforward": walkforward, "archive_review": archive_review, "contract_batch": contract_batch, "backtest": backtest, "agent_evaluation": evaluate, "session_review": session_review}
 
 
 def checkpoint(worker, job_id, path):

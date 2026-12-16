@@ -6,7 +6,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-KINDS = frozenset(("backtest", "contract_batch", "archive_review", "agent_evaluation", "session_review"))
+KINDS = frozenset(("fo_walkforward", "backtest", "contract_batch", "archive_review", "agent_evaluation", "session_review"))
 
 class ResearchQueue:
     def __init__(self, path):
