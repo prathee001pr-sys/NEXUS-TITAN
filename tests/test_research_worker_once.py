@@ -5,7 +5,7 @@ from scripts import research_worker_once as adapter
 def test_adapter(tmp_path, monkeypatch):
     csv = tmp_path / "data.csv"
     csv.write_text("close\n100\n")
-    report = dict(schema="titan.agent-evaluation.offline.v2",
+    report = dict(source_sha256=adapter.ResearchWorker._digest(csv), schema="titan.agent-evaluation.offline.v2",
                   paper_order_authorized=False, live_trading_authorized=False,
                   weight_change_authorized=False, strategy_promotion_authorized=False,
                   broker_orders_transmitted=0)
