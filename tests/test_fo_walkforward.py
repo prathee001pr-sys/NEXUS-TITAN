@@ -163,3 +163,69 @@ def test_pack(tmp_path):
     with pytest.raises(ValueError):
         make("bad.zip")
     assert not (tmp_path / "bad.zip").exists()
+
+
+@pytest.mark.parametrize("side", ["CE", "PE", "FUT"])
+def test_cost_audit_reconciles(side):
+    from scripts.fo_signal_cost_audit import audit
+
+    r = audit(fixture(side=side))
+    assert r["buys"] > 0 and r["dates_before_cost_schedule"] == 6
+    assert not any(
+        r[k]
+        for k in (
+            "market_data_verified",
+            "live_trading_authorized",
+            "paper_order_authorized",
+            "cost_schedule_verified",
+        )
+    )
+    for name, phases in r["phases"].items():
+        assert len(phases) == 6
+        assert (
+            sum(p["original"]["trades"] for p in phases)
+            + sum(r["rejections"][name].values())
+            == r["buys"]
+        )
+        for idx, p in enumerate(phases):
+            for rule, v in p.items():
+                assert v["trades"] <= p["original"]["trades"]
+                assert v["net"] == pytest.approx(
+                    v["gross"] - v["fees"] - v["impact"], abs=0.021
+                )
+                if name == "friction":
+                    assert v["net"] <= r["phases"]["base"][idx][rule]["net"]
+
+
+@pytest.mark.parametrize("fault", ["gap", "short", "duplicate", "side"])
+def test_cost_audit_reject(fault):
+    from scripts.fo_signal_cost_audit import audit
+
+    with pytest.raises(ValueError):
+        audit(fixture(fault))
+
+
+def test_cost_cli(tmp_path, monkeypatch):
+    import sys
+    from scripts.fo_signal_cost_audit import main
+
+    src = tmp_path / "fixture.zip"
+    src.write_bytes(fixture())
+    out = tmp_path / "out.json"
+    monkeypatch.setattr(sys, "argv", ["run", str(src), str(out)])
+    main()
+    assert (
+        json.loads(out.read_text())["archive_sha256"]
+        == hashlib.sha256(src.read_bytes()).hexdigest()
+    )
+    with pytest.raises(FileExistsError):
+        main()
+
+
+def test_relabelled_price_paths():
+    from scripts.fo_signal_cost_audit import audit
+
+    a = audit(fixture())
+    b = audit(fixture(side="FUT", market="BANKNIFTY"))
+    assert a["archive_sha256"] != b["archive_sha256"]
+    assert a["session_relative_ohlc_sha256"] == b["session_relative_ohlc_sha256"]
