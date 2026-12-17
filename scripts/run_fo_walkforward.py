@@ -172,10 +172,11 @@ def prepare(raw):
         if (
             not 0 < e <= min(a, f) <= max(a, f) <= b
             or any(x % tick for x in (a, b, e, f))
+            or vol == "0"
             or not re.fullmatch(r"0|[1-9][0-9]{0,11}", vol)
             or int(vol) % int(meta[-1])
         ):
-            raise ValueError("OHLC, tick or lot mismatch")
+            raise ValueError("OHLC, tick, zero volume or lot mismatch")
         writers[d].writerow(
             [
                 stamp,
