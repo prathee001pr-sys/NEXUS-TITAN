@@ -30,7 +30,7 @@ def load(path, limit):
     return json.loads(read_bounded_regular_file(path, limit), object_pairs_hook=unique)
 
 
-def latest(home):
+def latest(home, job_id=None):
     path = home / "queue.sqlite"
     if path.is_symlink() or not path.is_file():
         raise ValueError("queue")
@@ -38,9 +38,12 @@ def latest(home):
         sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)
     ) as db:
         db.execute("PRAGMA query_only=ON")
-        return db.execute("""SELECT id,state,pin,result,attempts FROM research_jobs
+        return db.execute(
+            """SELECT id,state,pin,result,attempts FROM research_jobs
             WHERE kind='contract_batch' AND dataset='synthetic' AND request_key GLOB 'android-*'
-            ORDER BY created DESC, rowid DESC LIMIT 1""").fetchone()
+            AND (? IS NULL OR id=?) ORDER BY created DESC, rowid DESC LIMIT 1""",
+            (job_id, job_id),
+        ).fetchone()
 
 
 def verified(home, row):
@@ -131,10 +134,13 @@ def analyze(rows):
     return dict(analyst=dict(decisions), stress_vetoes=decisions["BUY"])
 
 
-def review(home):
+def review(home, job_id=None):
+    def selected():
+        return latest(home) if job_id is None else latest(home, job_id)
+
     if home.is_symlink() or any((home / k).is_symlink() for k in ("inputs", "reports")):
         raise ValueError("link")
-    row = latest(home)
+    row = selected()
     base = dict(
         synthetic=True,
         production_verified=False,
@@ -171,7 +177,7 @@ def review(home):
                 if outcome.status not in ("REVIEW_REQUIRED", "COMPLETED"):
                     raise ValueError("analysis")
                 counts[outcome.status] += 1
-    if latest(home) != row:
+    if selected() != row:
         raise ValueError("queue changed")
     return dict(
         base,

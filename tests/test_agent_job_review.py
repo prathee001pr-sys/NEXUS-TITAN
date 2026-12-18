@@ -1,3 +1,4 @@
+from scripts import agent_auto_review as auto
 import json, sqlite3, hashlib
 from contextlib import closing
 import pytest
@@ -87,3 +88,85 @@ def test_risk_escape(home, monkeypatch):
     monkeypatch.setattr(a.MetaAgentCoordinator, "process_cycle", wrong)
     with pytest.raises(ValueError, match="veto"):
         a.review(home)
+
+
+def add(home, i, state="succeeded"):
+    sql(
+        home,
+        """INSERT INTO research_jobs (id,request_key,kind,dataset,state,created,pin,result,attempts)
+        SELECT ?,?,kind,dataset,?,created+?,pin,result,attempts FROM research_jobs WHERE request_key='android-local'""",
+        (f"{i:032x}", f"android-{i}", state, i),
+    )
+
+
+def test_backlog(home):
+    d = home / "audit-test"
+    for i in range(1, 10):
+        add(home, i)
+    first = auto.sweep(home, d)
+    assert (
+        first["new_reviews"] == 8
+        and first["backlog"] == 2
+        and first["latest_review"] is None
+    )
+    second = auto.sweep(home, d)
+    assert second["new_reviews"] == 2 and second["previous_matches"] == 8
+    assert second["latest_review"]["state"] == "REPLAY_MATCH"
+    again = auto.sweep(home, d)
+    assert again["new_reviews"] == 0 and again["previous_matches"] == 10
+    assert again["latest_review"] == second["latest_review"]
+
+
+@pytest.mark.parametrize("state", ["failed", "running", "queued", "cancelled"])
+def test_auto_no_stale(home, state):
+    add(home, 1, state)
+    r = auto.sweep(home, home / "audit-test")
+    assert (
+        r["latest_state"] == state
+        and r["latest_review"] is None
+        and r["new_reviews"] == 1
+    )
+
+
+def test_retry(home, monkeypatch):
+    add(home, 1)
+    d = home / "audit-test"
+    real = auto.review
+    calls = []
+
+    def bad(h, k):
+        if k == f"{1:032x}":
+            calls.append(k)
+            raise ValueError("do not persist raw errors")
+        return real(h, k)
+
+    monkeypatch.setattr(auto, "review", bad)
+    for _ in range(4):
+        r = auto.sweep(home, d)
+        assert r["blocked"] == 1 and r["latest_review"] is None
+    assert len(calls) == 3 and r["previous_matches"] == 1
+    assert b"do not persist" not in (d / "reviews.sqlite").read_bytes()
+
+
+def test_recovery(home, monkeypatch):
+    d = home / "audit-test"
+    with monkeypatch.context() as patch:
+        patch.setattr(auto, "review", lambda *args: {})
+        assert auto.sweep(home, d)["blocked"] == 1
+    assert auto.sweep(home, d)["new_reviews"] == 1
+    assert auto.sweep(home, d)["blocked"] == 0
+
+
+def test_lock_and_tamper(home):
+    d = home / "audit-test"
+    auto.sweep(home, d)
+    with auto.closing_lock(d), pytest.raises(BlockingIOError):
+        auto.sweep(home, d)
+    sql(home, "UPDATE research_jobs SET pin='changed'")
+    with pytest.raises(ValueError):
+        auto.sweep(home, d)
+
+
+def test_empty(home):
+    sql(home, "DELETE FROM research_jobs")
+    assert auto.sweep(home, home / "audit-test")["latest_state"] == "empty"
