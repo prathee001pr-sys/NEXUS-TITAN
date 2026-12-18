@@ -1,0 +1,40 @@
+{
+  "contract": {
+    "symbol": "NIFTYOPT",
+    "underlying": "NIFTY",
+    "exchange": "NSE",
+    "segment": "OPTIONS",
+    "lot_size": 25,
+    "tick_size": 0.05,
+    "freeze_quantity": 1000,
+    "effective_from": "2026-11-01",
+    "effective_to": "2026-11-05",
+    "expiry_date": "2026-11-05",
+    "strike_step": 50.0,
+    "max_lots_per_trade": 10,
+    "source_reference": "synthetic-example/contract",
+    "source_verified": true
+  },
+  "declared_holidays": [],
+  "dataset_id": "demo-options",
+  "underlying": "NIFTY",
+  "provider_reference": "synthetic-example",
+  "licence_reference": "synthetic-example",
+  "calendar_reference": "synthetic-example/calendar",
+  "contract_reference": "synthetic-example/contract",
+  "declared_start": "2026-11-02T09:16:00+05:30",
+  "declared_end": "2026-11-02T09:17:00+05:30",
+  "snapshots": [
+    {
+      "filename": "chain_0.csv",
+      "observed_at": "2026-11-02T09:16:00+05:30",
+      "sha256": "739a9dc13fd5fb4bb9f582fa1bad688211f1adc4bc5d722a8020ef0c49e9d8d0"
+    },
+    {
+      "filename": "chain_1.csv",
+      "observed_at": "2026-11-02T09:17:00+05:30",
+      "sha256": "bd6c6e0aa53f0f15ed0f73710b8d43a806bcfe0c165de4086fe64b9a7f441e93"
+    }
+  ],
+  "dataset_class_claim": "SYNTHETIC_SMOKE_FIXTURE"
+}

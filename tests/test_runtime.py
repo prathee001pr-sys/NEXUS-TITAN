@@ -81,6 +81,8 @@ def test_runtime_can_use_durable_memory_and_audit(tmp_path):
     assert memory.get(entry.memory_id) == entry
     assert audit.verify()
     runtime.close()
+    memory.close()
+    audit.close()
 
 
 def test_closed_runtime_rejects_new_work():
@@ -108,3 +110,38 @@ def test_runtime_does_not_close_injected_persistent_services(tmp_path):
     assert audit.records()[-1].action == "after_runtime_close"
     memory.close()
     audit.close()
+
+
+def test_production_core_denies_paper_flag_until_global_cutover():
+    with_runtime = CoreRuntime(settings=Settings(environment="production", paper_trading_enabled=True))
+    try:
+        assert with_runtime.authorize(Action.PAPER_TRADE) is Decision.DENY
+        assert with_runtime.audit.records()[-1].details["reason"] == "GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"
+        assert with_runtime.authorize(Action.READ) is Decision.ALLOW
+        assert with_runtime.authorize(Action.BROKER_CONNECT) is Decision.DENY
+    finally:
+        with_runtime.close()
+
+
+def test_default_runtime_loads_production_environment_and_denies_paper(monkeypatch):
+    monkeypatch.setenv("TITAN_ENVIRONMENT", " Production ")
+    monkeypatch.setenv("TITAN_PAPER_TRADING_ENABLED", "true")
+    runtime = CoreRuntime()
+    try:
+        assert runtime.settings.environment == "production"
+        assert runtime.settings.paper_trading_enabled is True
+        assert runtime.authorize(Action.PAPER_TRADE) is Decision.DENY
+        assert runtime.authorize(Action.READ) is Decision.ALLOW
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("environment", ["production", " Production ", "unrecognized"])
+def test_explicit_runtime_settings_cannot_override_deployment_entry_stop(monkeypatch, environment):
+    monkeypatch.setenv("TITAN_ENVIRONMENT", environment)
+    runtime = CoreRuntime(settings=Settings(environment="test", paper_trading_enabled=True))
+    try:
+        assert runtime.authorize(Action.PAPER_TRADE) is Decision.DENY
+        assert runtime.authorize(Action.READ) is Decision.ALLOW
+    finally:
+        runtime.close()

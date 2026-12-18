@@ -1,6 +1,22 @@
 """Validated, dependency-free application configuration."""
 from dataclasses import dataclass
 from collections.abc import Mapping
+import os
+
+
+GLOBAL_PAPER_CUTOVER_NOT_VERIFIED = "GLOBAL_PAPER_CUTOVER_NOT_VERIFIED"
+
+
+def deployment_paper_entries_blocked() -> bool:
+    """Conservative deployment guard, not global or authenticated authority.
+
+    Only development/test processes may create new synthetic entry exposure.
+    Invalid environment values also fail closed. Read-only operations, existing
+    committed acknowledgements and position-reducing operations are separate.
+    """
+    return os.environ.get("TITAN_ENVIRONMENT", "development").strip().lower() not in {
+        "development", "test",
+    }
 
 
 def _read_bool(value: str, name: str) -> bool:
