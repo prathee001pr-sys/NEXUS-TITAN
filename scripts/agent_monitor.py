@@ -61,12 +61,12 @@ def private(folder):
         raise ValueError("private directory required")
 
 
-def write(folder, state):
+def write(folder, state, name="latest.json"):
     with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as f:
         json.dump(state, f, allow_nan=False)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(f.name, folder / "latest.json")
+    os.replace(f.name, folder / name)
 
 
 def status(folder, now):
@@ -100,6 +100,132 @@ def status(folder, now):
     return "INVALID"
 
 
+WINDOW = 144
+LANES = {
+    **EXPECTED,
+    **dict.fromkeys(SPECIALIST_ROLES, True),
+    **dict.fromkeys(CHECKS, True),
+}
+
+
+def evidence(raw, start, end):
+    """Allow only explicit outcomes. Never store exception text or unknown fields."""
+    unavailable = dict.fromkeys(LANES, "UNKNOWN")
+    try:
+        r = json.loads(raw, object_pairs_hook=unique)
+        stamp = datetime.fromisoformat(r["time_utc"])
+        if (
+            stamp.tzinfo != timezone.utc
+            or not start <= stamp.timestamp() <= end
+            or r["synthetic"] is not True
+            or r["production_verified"] is not False
+        ):
+            return unavailable
+        out = {}
+        for key, items in [
+            ("specialists", EXPECTED),
+            ("role_policy", SPECIALIST_ROLES),
+            ("checks", CHECKS),
+        ]:
+            group = r[key]
+            for name in items:
+                if name not in group:
+                    out[name] = "MISSING"
+                elif (
+                    type(group[name]) is type(LANES[name])
+                    and group[name] == LANES[name]
+                ):
+                    out[name] = "MATCH"
+                else:
+                    out[name] = "MISMATCH"
+        return out
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError, IndexError):
+        return unavailable
+
+
+def history(folder):
+    private(folder)
+    path = folder / "history.json"
+    try:
+        s = path.lstat()
+    except FileNotFoundError:
+        return []
+    if (
+        not stat.S_ISREG(s.st_mode)
+        or s.st_mode & 0o077
+        or s.st_uid != os.getuid()
+        or s.st_size > 524288
+    ):
+        raise ValueError("unsafe history")
+    rows = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    if type(rows) != list or len(rows) > WINDOW:
+        raise ValueError("invalid history")
+    for r in rows:
+        if (
+            type(r) != dict
+            or set(r) != {"at", "state", "results"}
+            or type(r["at"]) != int
+            or r["at"] < 0
+            or r["state"] not in ("PASS", "TIMEOUT", "FAILED")
+            or type(r["results"]) != dict
+            or set(r["results"]) != set(LANES)
+            or any(
+                x not in ("MATCH", "MISSING", "MISMATCH", "UNKNOWN")
+                for x in r["results"].values()
+            )
+            or (
+                r["state"] == "PASS"
+                and any(x != "MATCH" for x in r["results"].values())
+            )
+        ):
+            raise ValueError("invalid sample")
+    return rows
+
+
+def summarize(folder, now):
+    rows = history(folder)
+    current = status(folder, now)
+    if current == "PASS" and (
+        not rows
+        or rows[-1]["state"] != "PASS"
+        or not 0 <= now - rows[-1]["at"] <= LIMIT
+    ):
+        current = "INVALID"
+    lanes = {}
+    for name in sorted(LANES):
+        failures = unknown = recoveries = 0
+        last_match = last_failure = None
+        pending = False
+        for row in rows:
+            outcome = row["results"][name]
+            if outcome == "UNKNOWN":
+                unknown += 1
+            elif outcome == "MATCH":
+                last_match = row["at"]
+                recoveries += int(pending)
+                pending = False
+            else:
+                failures += 1
+                pending = True
+                last_failure = row["at"]
+        lanes[name] = dict(
+            last_observed=rows[-1]["results"][name] if rows else "UNKNOWN",
+            failures=failures,
+            unknown=unknown,
+            recoveries=recoveries,
+            last_failure=last_failure,
+            last_match=last_match,
+        )
+    return dict(
+        synthetic=True,
+        production_verified=False,
+        current=current,
+        samples=len(rows),
+        last_at=rows[-1]["at"] if rows else None,
+        lanes=lanes,
+    )
+
+
 def run(folder):
     folder.mkdir(mode=0o700, exist_ok=True)
     private(folder)
@@ -115,6 +241,7 @@ def run(folder):
         write(folder, dict(state="RUNNING", at=int(start), report=None))
         state = "FAILED"
         report = None
+        raw = None
         try:
             result = subprocess.run(
                 [
@@ -128,6 +255,7 @@ def run(folder):
                 stderr=subprocess.DEVNULL,
                 check=True,
             )
+            raw = result.stdout
             candidate = json.loads(result.stdout, object_pairs_hook=unique)
             if (
                 valid(candidate, time.time())
@@ -137,17 +265,34 @@ def run(folder):
                 report = candidate
         except subprocess.TimeoutExpired:
             state = "TIMEOUT"
-        except (OSError, ValueError, subprocess.CalledProcessError, RecursionError):
+        except subprocess.CalledProcessError as exc:
+            raw = exc.stdout
+        except (OSError, ValueError, RecursionError):
             pass
-        write(folder, dict(state=state, at=int(time.time()), report=report))
+        end = time.time()
+        item = dict(state=state, at=int(end), results=evidence(raw, start, end))
+        try:
+            records = history(folder)
+            write(folder, (records + [item])[-WINDOW:], "history.json")
+        except (ValueError, OSError, RecursionError):
+            state, report = "FAILED", None
+        write(folder, dict(state=state, at=int(end), report=report))
         return state
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["run", "status"])
+    parser.add_argument("mode", choices=["run", "status", "history"])
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
+    if args.mode == "history":
+        try:
+            summary = summarize(args.directory, time.time())
+        except (ValueError, OSError, RecursionError):
+            print("History unavailable")
+            return 1
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if summary["current"] == "PASS" else 1
     state = (
         run(args.directory)
         if args.mode == "run"

@@ -86,3 +86,71 @@ def test_real(tmp_path):
     d = tmp_path / "d"
     assert m.run(d) == "PASS"
     assert m.status(d, time.time()) == "PASS"
+
+
+def test_lifecycle(tmp_path, monkeypatch):
+    d = tmp_path / "test"
+
+    def fail(*args, **kw):
+        r = report()
+        r["specialists"]["LEARNING_MEMORY"] = "UNSAFE PRIVATE ERROR"
+        del r["specialists"]["SELF_ANALYSIS"]
+        r["passed"] = False
+        raise subprocess.CalledProcessError(1, "test", output=json.dumps(r).encode())
+
+    monkeypatch.setattr(m.subprocess, "run", fail)
+    assert m.run(d) == "FAILED"
+    assert "PRIVATE" not in (d / "history.json").read_text()
+
+    def timeout(*a, **k):
+        raise subprocess.TimeoutExpired("test", 1)
+
+    monkeypatch.setattr(m.subprocess, "run", timeout)
+    assert m.run(d) == "TIMEOUT"
+    monkeypatch.setattr(
+        m.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout=json.dumps(report())),
+    )
+    assert m.run(d) == "PASS"
+    summary = m.summarize(d, time.time())
+    assert summary["samples"] == 3 and len(summary["lanes"]) == 29
+    for k in ["LEARNING_MEMORY", "SELF_ANALYSIS"]:
+        row = summary["lanes"][k]
+        assert row["failures"] == row["recoveries"] == row["unknown"] == 1
+    assert summary["lanes"]["QUALITY_ASSURANCE"]["failures"] == 0
+    assert m.summarize(d, time.time() + 1300)["current"] == "STALE"
+
+
+@pytest.mark.parametrize("bad", [{}, [{}], None, False, [{"state": "PASS"}]])
+def test_corrupt_history(tmp_path, monkeypatch, bad):
+    d = tmp_path / "private"
+    d.mkdir(mode=0o700)
+    m.write(d, bad, "history.json")
+    monkeypatch.setattr(
+        m.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout=json.dumps(report())),
+    )
+    assert m.run(d) == "FAILED"
+    assert m.status(d, time.time()) == "FAILED"
+    assert json.loads((d / "history.json").read_text()) == bad
+
+
+def test_rollover(tmp_path, monkeypatch):
+    d = tmp_path / "new"
+    monkeypatch.setattr(m, "WINDOW", 3)
+    monkeypatch.setattr(
+        m.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout=json.dumps(report())),
+    )
+    for _ in range(5):
+        assert m.run(d) == "PASS"
+    assert len(m.history(d)) == 3
+    assert (d / "history.json").stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("raw", [None, b"[]", b'{"time_utc":"bad"}', b'{"x":1,"x":2}'])
+def test_unknown(raw):
+    assert set(m.evidence(raw, 0, time.time()).values()) == {"UNKNOWN"}
