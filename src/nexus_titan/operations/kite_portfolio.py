@@ -99,6 +99,11 @@ class _Book:
                     for n in ("stop","target","limit")), "Invalid bracket ticks")
         require(order["stop"] < q.bid*100 < order["target"] and
                 order["stop"] < order["limit"] < order["target"], "Invalid bracket")
+        trail, partial = order.get("trail", 0), order.get("partial", 0)
+        require(type(trail) is int and 0 <= trail < order["limit"] and
+                Decimal(trail)/100 % c.tick_size == 0, "Invalid trailing distance")
+        require(type(partial) is int and 0 <= partial < order["units"] and
+                partial % c.lot_size == 0 and (not partial or trail), "Invalid scale out")
         denied = self.risk(t, order, q.ask)
         if denied:
             return denied
@@ -131,23 +136,33 @@ class _Book:
         self.positions[k] = dict(qty=fill.units, basis=debit, stop=o["stop"], target=o["target"],
                                  bps=o["bps"], id=o["id"], trigger=None, pnl=Decimal(0),
                                  revision=o["revision"], regime=o["regime"], entry=str(fill.estimated_price),
-                                 entry_time=self.now.isoformat(), units=fill.units, fees=fill.indicative_cost)
+                                 entry_time=self.now.isoformat(), units=fill.units, fees=fill.indicative_cost,
+                                 trail=o.get("trail",0), partial=o.get("partial",0), scaled=0,
+                                 initial_stop=o["stop"], fills=[], evidence=digest(json.dumps(o["votes"],sort_keys=True)))
         return "OPEN" if fill.units == o["units"] else "PARTIAL_CANCEL_REMAINDER"
 
     def manage(self, t):
         q = t.quote
         k = q.contract.key
         p = self.positions[k]
+        if p["trail"]:
+            p["stop"] = max(p["stop"], int(q.bid*100)-p["trail"])
+        if p["trigger"] == "SCALE" and q.bid*100 <= p["stop"]:
+            p.update(trigger="STOP", at=self.now)
+            return "STOP_TRIGGER"
         if not p["trigger"]:
             reason = ("STOP" if q.bid*100 <= p["stop"] else
-                      "TARGET" if q.bid*100 >= p["target"] else None)
+                      "TARGET" if not p["scaled"] and q.bid*100 >= p["target"] else None)
+            if reason == "TARGET" and 0 < p["partial"] < p["qty"]:
+                reason = "SCALE"
             if not reason:
                 return "MARK"
             p.update(trigger=reason, at=self.now)
             return reason + "_TRIGGER"
         if q.source_time <= p["at"]:
             return "WAIT_EXIT"
-        fill = preview_option_fill(q, side="SELL", units=p["qty"], decision_time=p["at"],
+        wanted = p["partial"]-p["scaled"] if p["trigger"] == "SCALE" else p["qty"]
+        fill = preview_option_fill(q, side="SELL", units=wanted, decision_time=p["at"],
                                    review_time=self.now, slippage_bps=p["bps"])
         if not fill.units:
             return "WAIT_EXIT"
@@ -162,13 +177,22 @@ class _Book:
         p["fees"] += fill.indicative_cost
         p["qty"] -= fill.units
         p["basis"] -= basis
+        p["fills"].append(dict(reason=p["trigger"], units=fill.units, fee=str(fill.indicative_cost),
+                               price=str(fill.estimated_price), at=self.now.isoformat(), quote=q.payload_sha256))
+        if p["trigger"] == "SCALE":
+            p["scaled"] += fill.units
+            if p["scaled"] == p["partial"]:
+                p["trigger"] = None
+                return "SCALED_OUT"
         if p["qty"]:
             return "PARTIAL_EXIT"
         self.losses = self.losses+1 if p["pnl"] < 0 else 0
         self.closed.append(dict(origin=p["id"], contract=k, units=p["units"],
                                 revision=p["revision"], regime=p["regime"], entry=p["entry"],
                                 opened=p["entry_time"], closed=self.now.isoformat(),
-                                exit_reason=p["trigger"], fees=str(p["fees"]), net=str(p["pnl"])))
+                                exit_reason=p["trigger"], fills=p["fills"], evidence=p["evidence"],
+                                initial_stop=p["initial_stop"], trailing_distance=p["trail"],
+                                partial_units=p["partial"], target=p["target"], fees=str(p["fees"]), net=str(p["pnl"])))
         del self.positions[k]
         return p["trigger"] + "_CLOSED"
 
@@ -235,7 +259,7 @@ class _Book:
                     max_observed_drawdown_pct=str(self.drawdown),
                     pending={k:o["id"] for k,o in self.pending.items() if self.now-o["at"] <= FRESH},
                     positions={k:dict(units=p["qty"], basis=str(p["basis"]), trigger=p["trigger"],
-                                      origin=p["id"]) for k,p in self.positions.items()},
+                                      origin=p["id"], stop=p["stop"], scaled=p["scaled"]) for k,p in self.positions.items()},
                     history=self.history)
 
 
@@ -254,8 +278,10 @@ class SyntheticPortfolio:
         self.report()
 
     def tick(self, eid, received, frame, *, votes=None, units=None, stop=None,
-             target=None, limit=None, bps=0, regime=None, revision=None):
+             target=None, limit=None, bps=0, regime=None, revision=None, trail=0, partial=0):
         require(type(frame) is bytes and len(frame)==188, "Single full packet required")
+        require(type(trail) is int and type(partial) is int and
+                (votes is not None or (trail == partial == 0)), "Invalid exit settings")
         order = None
         if votes is not None:
             require(type(votes) in (tuple,list) and len(votes)<=8 and
@@ -265,6 +291,8 @@ class SyntheticPortfolio:
                     re.fullmatch("[a-f0-9]{64}",revision), "Missing strategy provenance")
             order = dict(votes=[asdict(v) for v in votes], units=units, stop=stop, target=target,
                          limit=limit,bps=bps,regime=regime,revision=revision)
+            if trail or partial:
+                order.update(trail=trail, partial=partial)
         return self._event(eid,received,kind="tick",frame=frame.hex(),order=order)
 
     def cancel(self,eid,received,key,parent):

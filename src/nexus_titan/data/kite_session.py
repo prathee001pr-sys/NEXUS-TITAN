@@ -80,3 +80,46 @@ class DataSession:
                 raise MarketDataDenied("Current subscription required")
             return self._reader.read(self._clock)
         return self._guarded(receive)
+
+    def read_recovering(self, socket_factory, *, sleeper, retries=3):
+        """Retry only transport disconnects, with a fresh subscription and no prior bars.
+
+        Caller supplies a trusted, timeout-bounded socket factory. Auth failures,
+        invalid packets, expiry and changed sessions always require intervention.
+        """
+        if type(retries) is not int or not 0 <= retries <= 5:
+            raise MarketDataDenied("Invalid retry count")
+        with self._lock:
+            self._require()
+            original = self._reader
+            client = self._client
+            if original is None:
+                raise MarketDataDenied("No active stream")
+        for attempt in range(retries+1):
+            with self._lock:
+                now = self._require()
+                if self._reader is not original or self._client is not client:
+                    raise MarketDataDenied("Stream replaced")
+                if now.date() != original.feed.snapshot.date:
+                    self.close()
+                    raise MarketDataDenied("Daily instrument refresh required")
+                try:
+                    if attempt:
+                        original.attach(socket_factory(self._key,client.access_token))
+                    result = original.read(self._clock)
+                    self._require()
+                    return result
+                except Exception as exc:
+                    from nexus_titan.data.kite_stream import TransportInterrupted
+                    if (type(exc) not in (TransportInterrupted, TimeoutError, ConnectionResetError,
+                                          ConnectionAbortedError, BrokenPipeError)
+                            or attempt == retries):
+                        self.close()
+                        raise MarketDataDenied("Stream paused") from None
+            try:
+                sleeper(2**attempt)
+            except Exception:
+                with self._lock:
+                    if self._client is client and self._reader is original:
+                        self.close()
+                raise MarketDataDenied("Reconnect interrupted") from None

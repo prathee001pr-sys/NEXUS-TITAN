@@ -171,6 +171,10 @@ class MinuteFeed:
             raise
 
 
+class TransportInterrupted(MarketDataDenied):
+    """Only an interrupted receive is eligible for automatic reconnect."""
+
+
 class StreamReader:
     """Consume a caller-owned, authenticated socket. Never open or persist credentials."""
 
@@ -200,7 +204,10 @@ class StreamReader:
         if self.socket is None:
             raise MarketDataDenied("No authenticated stream")
         try:
-            frame = self.socket.recv()
+            try:
+                frame = self.socket.recv()
+            except (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                raise TransportInterrupted("Receive interrupted") from None
             if type(frame) is str:
                 # Text events may include private order details. Do not forward them.
                 if len(frame) > 65536 or json.loads(frame).get("type") != "message":
@@ -212,6 +219,10 @@ class StreamReader:
             if ticks:
                 self.attempts = 0
             return ticks, bars
+        except TransportInterrupted:
+            self.attempts += 1
+            self.close()
+            raise
         except Exception:
             self.attempts += 1
             self.close()
