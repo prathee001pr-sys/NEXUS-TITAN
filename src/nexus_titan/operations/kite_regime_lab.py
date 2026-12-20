@@ -32,10 +32,11 @@ EXPIRY = datetime(2026, 12, 31, 15, 30, tzinfo=IST)
 PAIRS = [(s,k) for s in ("CE","PE") for k in (90,95,100,105,110)]
 
 
-def fixture(i):
+def fixture(i, *, retest=False):
     """Deterministic, distinct timestamp windows with deliberately adverse paths."""
     require(type(i) is int and 0 <= i < LIMIT, "Outside fixture range")
-    rng = Random(i+8301)
+    require(type(retest) is bool, "Invalid fixture cohort")
+    rng = Random(i + (28301 if retest else 8301))
     symbol = ("NIFTY","BANKNIFTY")[i % 2]
     master = ("instrument_token,tradingsymbol,name,expiry,strike,tick_size,lot_size,"
               "instrument_type,segment,exchange\n" + "".join(
