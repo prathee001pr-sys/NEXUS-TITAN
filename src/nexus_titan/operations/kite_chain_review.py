@@ -151,8 +151,23 @@ def _packet(cur, keys):
     return len(keys).to_bytes(2,"big")+b"".join(cur["packets"][k] for k in sorted(keys))
 
 
+def _regime(spots):
+    """Fixed synthetic thresholds, last four observed points only."""
+    window = spots[-4:]
+    changes = [b-a for a,b in zip(window,window[1:])]
+    if any(abs(dx) >= a*.02 for a,dx in zip(window,changes)):
+        return "SHOCK"
+    if len(window) < 4:
+        return "WARMUP"
+    distance = window[-1]-window[0]
+    travel = sum(map(abs,changes))
+    if abs(distance) < window[0]*.002 or abs(distance) < .75*travel:
+        return "RANGE"
+    return "UP" if distance > 0 else "DOWN"
+
+
 def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
-                 close_from=None, observation_store=None):
+                 close_from=None, observation_store=None, regime_filter=False):
     """Replay rolling one-step proposals in a fresh synthetic book, never a user ledger.
 
     First two samples establish a decision. Each later sample can fill only
@@ -164,6 +179,8 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
             and type(samples[0]) is Sample and type(lots) is int and lots > 0, "Bad window")
     require(close_from is None or type(close_from) is int and 3 <= close_from < len(samples),
             "Invalid exit boundary")
+    require(type(regime_filter) is bool, "Invalid filter")
+    spots = []
     book = BasketReplay(raw_master, _aware(samples[0].received).date(), capital,
                         slippage_bps=slippage_bps)
     previous = pending = None
@@ -185,6 +202,9 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
                      iv_percentile=100*sum(v<=cur["atm_iv"] for v in ivs)/len(ivs) if ivs else None,
                      prior_samples=len(ivs))
         ivs.append(cur["atm_iv"])
+        if regime_filter:
+            spots.append(cur["spot"])
+            event["regime"] = _regime(spots)
         exiting = close_from is not None and i >= close_from
         if exiting and held:
             pid = next(iter(report["positions"]))
@@ -201,7 +221,9 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
             proposed = {**held, **{c.key:sign*n for c,sign in legs}}
             risk = _risk(cur, proposed, capital)
             event["proposed_risk"] = risk
-            if not all(_liquid(rows[k], n) for k in keys):
+            if regime_filter and event["regime"] != pending["regime"]:
+                event["result"] = "REGIME_VETO"
+            elif not all(_liquid(rows[k], n) for k in keys):
                 event["result"] = "LIQUIDITY_VETO"
             elif risk["veto"]:
                 event["result"] = "STRESS_VETO"
@@ -212,7 +234,7 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
                 event["result"] = report["history"][-1]["status"]
                 if event["result"] == "OPENED":
                     held = proposed
-        if held and event.get("result") in (None, "LIQUIDITY_VETO", "STRESS_VETO"):
+        if held and event.get("result") in (None, "LIQUIDITY_VETO", "STRESS_VETO", "REGIME_VETO"):
             data = _packet(cur,held)
             report = book.submit(str(i),"MARK",next(iter(report["positions"])),data,
                                  previous["now"],cur["now"],{cur["symbol"]:sample.spot_paise})
@@ -220,6 +242,11 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
         pending = None
         if previous and (close_from is None or i+1 < close_from):
             decision = _vote(previous,cur,lots,held)
+            if regime_filter:
+                decision["regime"] = event["regime"]
+                allowed = {"UP":"bull_call","DOWN":"bear_put"}.get(event["regime"])
+                if decision["status"] == "PROPOSED" and decision["shape"] != allowed:
+                    decision["status"] = "REGIME_HOLD"
             event["decision"] = decision
             if decision["status"] == "PROPOSED":
                 pending = decision
@@ -231,6 +258,9 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
                 history=history, last_chain=rows, portfolio=report, synthetic=True,
                 strategy_promotion_authorized=False, independent_evidence_count=0,
                 broker_orders_transmitted=0, live_trading_authorized=False, paper_order_authorized=False)
+    if regime_filter:
+        body["schema"] = "synthetic-regime-review.v1"
+        body["input_digest"] = digest("regime-v1:"+body["input_digest"])
     receipt = dict(body=body, sha256=digest(_json(body)))
     if observation_store is not None:
         require(not held and report["closed"], "No fully closed session")
