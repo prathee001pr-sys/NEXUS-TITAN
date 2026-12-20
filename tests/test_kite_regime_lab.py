@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -142,14 +143,14 @@ class Recovery(unittest.TestCase):
 
     def test_tampered_record(self):
         self.start()
-        with sqlite3.connect(self.root/"lab.sqlite") as db:
+        with closing(sqlite3.connect(self.root/"lab.sqlite")) as db, db:
             db.execute("UPDATE learnings SET evidence='bad'")
         with self.assertRaises(ValueError):
             lab.command(self.root,"step")
 
     def test_missing_row(self):
         self.start()
-        with sqlite3.connect(self.root/"lab.sqlite") as db:
+        with closing(sqlite3.connect(self.root/"lab.sqlite")) as db, db:
             db.execute("DELETE FROM learnings")
         with self.assertRaises(ValueError):
             lab.command(self.root,"step")
