@@ -167,7 +167,8 @@ def _regime(spots):
 
 
 def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
-                 close_from=None, observation_store=None, regime_filter=False):
+                 close_from=None, observation_store=None, regime_filter=False,
+                 minute_closes=None, halt_at=None, loss_budget=None):
     """Replay rolling one-step proposals in a fresh synthetic book, never a user ledger.
 
     First two samples establish a decision. Each later sample can fill only
@@ -180,6 +181,14 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
     require(close_from is None or type(close_from) is int and 3 <= close_from < len(samples),
             "Invalid exit boundary")
     require(type(regime_filter) is bool, "Invalid filter")
+    require(halt_at is None or type(halt_at) is int and 0 <= halt_at < len(samples),
+            "Invalid synthetic halt")
+    require(loss_budget is None or type(loss_budget) is int and 0 < loss_budget <= capital,
+            "Invalid synthetic budget")
+    if minute_closes is not None:
+        from nexus_titan.operations.kite_timeframes import align
+        minute_closes = tuple(minute_closes)
+        require(regime_filter, "Timeframes require regime filter")
     spots = []
     book = BasketReplay(raw_master, _aware(samples[0].received).date(), capital,
                         slippage_bps=slippage_bps)
@@ -205,7 +214,12 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
         if regime_filter:
             spots.append(cur["spot"])
             event["regime"] = _regime(spots)
-        exiting = close_from is not None and i >= close_from
+        if minute_closes is not None:
+            event["frames"] = align(cur["symbol"], cur["stamp"], minute_closes)
+        stopped = halt_at is not None and i >= halt_at
+        if stopped:
+            event["halted"] = True
+        exiting = stopped or (close_from is not None and i >= close_from)
         if exiting and held:
             pid = next(iter(report["positions"]))
             entries = report["positions"][pid]["entries"]
@@ -215,6 +229,8 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
             if event["result"] == "CLOSED":
                 for leg in entries:
                     del held[leg["key"]]
+        elif stopped:
+            event["result"] = "HALTED"
         elif pending:
             keys = pending["keys"]
             legs, n = _plan(book.master, pending["shape"], keys, lots)
@@ -223,8 +239,13 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
             event["proposed_risk"] = risk
             if regime_filter and event["regime"] != pending["regime"]:
                 event["result"] = "REGIME_VETO"
+            elif minute_closes is not None and event["frames"]["direction"] != pending["regime"]:
+                event["result"] = "TIMEFRAME_VETO"
             elif not all(_liquid(rows[k], n) for k in keys):
                 event["result"] = "LIQUIDITY_VETO"
+            elif loss_budget is not None and not _within_budget(
+                    book, report, sample, previous["now"], cur, legs, n, loss_budget):
+                event["result"] = "BUDGET_VETO"
             elif risk["veto"]:
                 event["result"] = "STRESS_VETO"
             else:
@@ -234,19 +255,23 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
                 event["result"] = report["history"][-1]["status"]
                 if event["result"] == "OPENED":
                     held = proposed
-        if held and event.get("result") in (None, "LIQUIDITY_VETO", "STRESS_VETO", "REGIME_VETO"):
+        if held and event.get("result") in (None, "LIQUIDITY_VETO", "STRESS_VETO", "REGIME_VETO",
+                                                  "TIMEFRAME_VETO", "BUDGET_VETO"):
             data = _packet(cur,held)
             report = book.submit(str(i),"MARK",next(iter(report["positions"])),data,
                                  previous["now"],cur["now"],{cur["symbol"]:sample.spot_paise})
         event["portfolio_risk"] = _risk(cur, held, capital)
         pending = None
-        if previous and (close_from is None or i+1 < close_from):
+        if previous and not stopped and (close_from is None or i+1 < close_from):
             decision = _vote(previous,cur,lots,held)
             if regime_filter:
                 decision["regime"] = event["regime"]
                 allowed = {"UP":"bull_call","DOWN":"bear_put"}.get(event["regime"])
                 if decision["status"] == "PROPOSED" and decision["shape"] != allowed:
                     decision["status"] = "REGIME_HOLD"
+            if minute_closes is not None and decision["status"]=="PROPOSED":
+                if event["frames"]["direction"] != decision["regime"]:
+                    decision["status"] = "TIMEFRAME_HOLD"
             event["decision"] = decision
             if decision["status"] == "PROPOSED":
                 pending = decision
@@ -261,8 +286,24 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
     if regime_filter:
         body["schema"] = "synthetic-regime-review.v1"
         body["input_digest"] = digest("regime-v1:"+body["input_digest"])
+    if minute_closes is not None or halt_at is not None or loss_budget is not None:
+        body["schema"] = "synthetic-guarded-review.v1"
+        body["input_digest"] = digest(_json([body["input_digest"],halt_at,loss_budget,
+                                            [e.get("frames") for e in history]]))
     receipt = dict(body=body, sha256=digest(_json(body)))
     if observation_store is not None:
         require(not held and report["closed"], "No fully closed session")
         receipt["added"] = book.observe(observation_store,expected_tip=report["tip"])
     return receipt
+
+def _within_budget(book, report, sample, decision, cur, legs, units, budget):
+    """Reserve stand-alone expiry losses without netting, including entry costs."""
+    from decimal import Decimal
+    from nexus_titan.operations.kite_baskets import _fills, _envelope
+    ticks = decode_full(sample.frame, book.master, cur["now"])
+    quotes = {t.quote.contract.key:t.quote for t in ticks}
+    fills = _fills(legs, units, quotes, decision, cur["now"], 1, book.bps)
+    if fills is None:
+        return False
+    additional = _envelope(legs, units, fills[0])["loss"]
+    return additional + Decimal(report["standalone_loss_sum"]) <= budget
