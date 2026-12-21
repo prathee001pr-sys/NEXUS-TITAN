@@ -266,11 +266,14 @@ class _Book:
 class SyntheticPortfolio:
     """Bounded local replay. Every append reconstructs shared cash under one SQLite lock."""
 
+    _schema = "portfolio-v1"
+    _book = _Book
+
     def __init__(self, path, master, day, capital):
         require(type(capital) is int and 1 <= capital <= 10**9, "Invalid capital")
         self.master = parse_instruments(master, day, synthetic=True)
         self.path, self.capital = path, capital
-        self.pin = digest(json.dumps(["portfolio-v1",self.master.sha256,str(day),capital]))
+        self.pin = digest(json.dumps([self._schema,self.master.sha256,str(day),capital]))
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS portfolio_head (id INTEGER PRIMARY KEY, tip TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS portfolio_log (seq INTEGER PRIMARY KEY, body TEXT)")
@@ -331,7 +334,7 @@ class SyntheticPortfolio:
                     tip = digest(tip+new)
                     db.execute("INSERT INTO portfolio_log VALUES (?,?)",(len(items),new))
                     db.execute("UPDATE portfolio_head SET tip=? WHERE id=1",(tip,))
-            book = _Book(self.master,self.capital)
+            book = self._book(self.master,self.capital)
             for body in items.values():
                 book.apply(json.loads(body))
             return dict(book.report(),tip=tip)
