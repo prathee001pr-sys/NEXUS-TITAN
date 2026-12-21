@@ -1,0 +1,242 @@
+"""One-shot Dhan v2 NSE index option diagnostics. No account mutations."""
+import csv
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal as D
+from hashlib import sha256
+from http.client import HTTPSConnection
+import io
+import json
+from math import isfinite
+import re
+from struct import unpack_from
+from urllib.parse import urlencode
+
+from nexus_titan.data.kite_readonly import IST, MarketDataDenied, _aware, _pairs
+
+
+def check(ok):
+    if not ok:
+        raise MarketDataDenied("Dhan data validation failed")
+
+
+@dataclass(frozen=True)
+class Pair:
+    symbol: str
+    expiry: date
+    strike: D
+    ids: tuple
+    lot: int
+    master_digest: str
+    day: date
+
+
+def resolve(raw, day, symbol, expiry, strike):
+    """Resolve an exact CE/PE pair from the compact master, never guess an expiry."""
+    check(type(raw) is bytes and 0 < len(raw) <= 100_000_000 and type(day) is date
+          and type(expiry) is date and day <= expiry and symbol in ("NIFTY","BANKNIFTY")
+          and type(strike) is D and strike.is_finite() and strike > 0)
+    fields = ("SEM_EXM_EXCH_ID","SEM_SEGMENT","SEM_INSTRUMENT_NAME","SEM_SMST_SECURITY_ID",
+              "SEM_CUSTOM_SYMBOL","SEM_EXPIRY_DATE","SEM_STRIKE_PRICE","SEM_LOT_UNITS","SEM_OPTION_TYPE")
+    table = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+    check(table.fieldnames and all(table.fieldnames.count(k) == 1 for k in fields))
+    found = {}
+    for row in table:
+        if (row["SEM_EXM_EXCH_ID"], row["SEM_SEGMENT"], row["SEM_INSTRUMENT_NAME"]) != ("NSE","D","OPTIDX"):
+            continue
+        if row["SEM_CUSTOM_SYMBOL"].split()[:1] != [symbol]:
+            continue
+        if date.fromisoformat(row["SEM_EXPIRY_DATE"].split()[0]) != expiry or D(row["SEM_STRIKE_PRICE"]) != strike:
+            continue
+        kind = row["SEM_OPTION_TYPE"]
+        token, lot = int(row["SEM_SMST_SECURITY_ID"]), D(row["SEM_LOT_UNITS"])
+        check(kind in ("CE","PE") and kind not in found and 0 < token < 2**32
+              and 0 < lot <= 100000 and lot == int(lot))
+        found[kind] = token, int(lot)
+    check(set(found) == {"CE","PE"})
+    (ce, size), (pe, other) = found["CE"], found["PE"]
+    check(size == other and ce != pe)
+    return Pair(symbol, expiry, strike, (ce,pe), size, sha256(raw).hexdigest(), day)
+
+
+def _price(value):
+    check(type(value) in (int,float,D) and isfinite(value) and 0 < value <= 1000000)
+    cents = value * 100
+    check(abs(cents-round(cents)) < 0.2)
+    return round(cents)
+
+
+@dataclass(frozen=True)
+class Depth:
+    token: int
+    traded: datetime
+    last: int
+    bid: int
+    ask: int
+    buy_qty: int
+    sell_qty: int
+    volume: int
+
+
+def _depth(pair, now, token, stamp, last, bid, ask, bq, aq, volume):
+    now = _aware(now)
+    check(token in pair.ids and now.date() == stamp.date() == pair.day
+          and time(9,15) <= stamp.time() <= now.time() < time(15,30)
+          and timedelta(0) <= now-stamp <= timedelta(seconds=5)
+          and all(type(n) is int and pair.lot <= n < 2**32 for n in (bq,aq,volume)))
+    result = Depth(token, stamp, _price(last), _price(bid), _price(ask), bq, aq, volume)
+    check(0 < result.bid < result.ask and result.last > 0)
+    return result
+
+
+def full(packet, pair, received):
+    """Use last trade time for freshness. Dhan full mode has no separate quote time."""
+    check(type(packet) is bytes and len(packet) in (16,162))
+    code, length, segment, token = unpack_from("<BHBI",packet)
+    check(segment == 2 and length == len(packet) and token in pair.ids)
+    if code == 6 and length == 16:
+        return None  # previous close never advances freshness
+    check(code == 8 and length == 162)
+    last, _, epoch, _, volume = unpack_from("<fHIfI",packet,8)
+    bq, aq, _, _, bid, ask = unpack_from("<IIHHff",packet,62)
+    return _depth(pair, received, token, datetime.fromtimestamp(epoch, IST), last, bid, ask, bq, aq, volume)
+
+
+def rest(data, pair, received):
+    check(data["status"] == "success" and set(data["data"]) == {"NSE_FNO"})
+    rows = data["data"]["NSE_FNO"]
+    check(set(rows) == set(map(str,pair.ids)))
+    result = {}
+    for token in pair.ids:
+        r = rows[str(token)]
+        stamp = datetime.strptime(r["last_trade_time"],"%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+        buy, sell = r["depth"]["buy"][0], r["depth"]["sell"][0]
+        result[token] = _depth(pair, received, token, stamp, r["last_price"], buy["price"],
+                               sell["price"], buy["quantity"], sell["quantity"], r["volume"])
+    return result
+
+
+def _read(route, client=None, token=None, ids=()):
+    if route == "master":
+        host, method, path = "images.dhan.co","GET","/api-data/api-scrip-master.csv"
+        headers, body, limit = {}, None, 100_000_000
+    else:
+        check(route in ("profile","quote"))
+        host, limit = "api.dhan.co", 262144
+        if route == "profile":
+            method, path, body = "GET","/v2/profile",None
+            headers = {"access-token":token,"dhanClientId":client}
+        else:
+            method, path = "POST","/v2/marketfeed/quote"
+            body = json.dumps({"NSE_FNO":ids})
+            headers = {"access-token":token,"client-id":client,"Content-Type":"application/json"}
+    conn = HTTPSConnection(host,timeout=10)
+    try:
+        conn.request(method,path,body=body,headers=headers)
+        response = conn.getresponse()
+        check(response.status == 200)
+        raw = response.read(limit+1)
+        check(0 < len(raw) <= limit)
+        return raw if route == "master" else json.loads(raw,object_pairs_hook=_pairs,parse_float=D)
+    finally:
+        conn.close()
+
+
+def _socket(client, token):
+    import websocket
+    check(not websocket.isEnabledForTrace())
+    query = urlencode(dict(version=2, token=token, clientId=client, authType=2))
+    ws = websocket.create_connection("wss://api-feed.dhan.co/?"+query, timeout=5,
+                                     redirect_limit=0, suppress_origin=True)
+    if ws.getstatus() != 101:
+        ws.close()
+        raise MarketDataDenied("Dhan upgrade failed")
+    return _BoundedReader(ws, websocket)
+
+
+class _BoundedReader:
+    def __init__(self, ws, module):
+        self.ws = ws
+        self.errors = (module.WebSocketTimeoutException, module.WebSocketConnectionClosedException)
+
+    def recv(self):
+        try:
+            return self.ws.recv()
+        except self.errors:
+            raise ConnectionResetError("Stream interrupted") from None
+
+    def send(self, message):
+        self.ws.send(message)
+
+    def close(self):
+        self.ws.close()
+
+
+def _expiry(profile, client, now):
+    check(str(profile["dhanClientId"]) == client and profile["dataPlan"] == "Active")
+    until = datetime.strptime(profile["tokenValidity"],"%d/%m/%Y %H:%M").replace(tzinfo=IST)
+    plan = datetime.fromisoformat(profile["dataValidity"])
+    if plan.tzinfo is None:
+        plan = plan.replace(tzinfo=IST)
+    check(now < min(until, plan))
+    return min(until, plan)
+
+
+def probe(client, token, symbol, expiry, strike, *, authorized=False, clock=lambda: datetime.now(IST)):
+    """Dedicated owner-only check. Never forward raw data, credentials or upstream errors."""
+    if authorized is not True:
+        raise MarketDataDenied("Explicit read-only approval required")
+    stage = "input"
+    try:
+        check(type(client) is str and re.fullmatch("[0-9]{1,24}",client)
+              and type(token) is str and re.fullmatch("[A-Za-z0-9._~-]{1,4096}",token))
+        start = _aware(clock())
+        check(time(9,15) <= start.time() < time(15,30))
+        stage = "profile"
+        until = _expiry(_read("profile",client,token), client, _aware(clock()))
+        stage = "instruments"
+        pair = resolve(_read("master"),start.date(),symbol,expiry,strike)
+        stage = "quotes"
+        check(_aware(clock()) < until)
+        baseline = rest(_read("quote",client,token,pair.ids), pair, _aware(clock()))
+        stage = "stream"
+        for attempt in range(2):
+            check(_aware(clock()) < until)
+            ws = _socket(client,token)
+            try:
+                ws.send(json.dumps(dict(RequestCode=21,InstrumentCount=2,InstrumentList=[
+                    dict(ExchangeSegment="NSE_FNO", SecurityId=str(i)) for i in pair.ids])))
+                latest = dict(baseline)
+                seen = dict.fromkeys(pair.ids,0)
+                for _ in range(60):
+                    try:
+                        packet = ws.recv()
+                    except (ConnectionResetError, TimeoutError, BrokenPipeError):
+                        if attempt:
+                            raise
+                        baseline = latest
+                        break
+                    now = _aware(clock())
+                    check(start <= now < until and now-start <= timedelta(seconds=60))
+                    tick = full(packet,pair,now)
+                    if tick is None:
+                        continue
+                    old = latest[tick.token]
+                    check(tick.traded >= old.traded and tick.volume >= old.volume)
+                    if tick.traded > old.traded:
+                        seen[tick.token] += 1
+                    latest[tick.token] = tick
+                    a,b = latest.values()
+                    if (min(seen.values()) >= 2 and abs(a.traded-b.traded) <= timedelta(seconds=2)
+                            and now-min(a.traded,b.traded) <= timedelta(seconds=5)):
+                        return dict(provider="DHAN",status="PAIR_OBSERVED",symbol=symbol,
+                                    as_of=now.isoformat(),min_updates=min(seen.values()),
+                                    reconnects=attempt, paper_order_authorized=False,
+                                    live_trading_authorized=False, broker_orders_transmitted=0)
+                else:
+                    raise MarketDataDenied("Pair incomplete")
+            finally:
+                ws.close()
+        raise MarketDataDenied("Transport unavailable")
+    except Exception:
+        raise MarketDataDenied("Dhan check failed at "+stage) from None
