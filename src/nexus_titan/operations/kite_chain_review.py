@@ -168,7 +168,7 @@ def _regime(spots):
 
 def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
                  close_from=None, observation_store=None, regime_filter=False,
-                 minute_closes=None, halt_at=None, loss_budget=None):
+                 minute_closes=None, halt_at=None, loss_budget=None, edge_model=None):
     """Replay rolling one-step proposals in a fresh synthetic book, never a user ledger.
 
     First two samples establish a decision. Each later sample can fill only
@@ -189,6 +189,12 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
         from nexus_titan.operations.kite_timeframes import align
         minute_closes = tuple(minute_closes)
         require(regime_filter, "Timeframes require regime filter")
+    if edge_model is not None:
+        from nexus_titan.operations.kite_edge import FrozenEdge, assess
+        require(type(edge_model) is FrozenEdge and lots == 1 and regime_filter
+                and close_from == 6 and loss_budget == 200 and minute_closes is None
+                and capital == 20000 and slippage_bps in (25, 75), "Unmatched cost model")
+        require(_aware(samples[0].received) > edge_model.cutoff, "Training overlap")
     spots = []
     book = BasketReplay(raw_master, _aware(samples[0].received).date(), capital,
                         slippage_bps=slippage_bps)
@@ -237,6 +243,9 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
             proposed = {**held, **{c.key:sign*n for c,sign in legs}}
             risk = _risk(cur, proposed, capital)
             event["proposed_risk"] = risk
+            if edge_model is not None:
+                event["edge"] = assess(edge_model, pending["shape"], i, book, sample,
+                                       previous["now"], cur, legs, n)
             if regime_filter and event["regime"] != pending["regime"]:
                 event["result"] = "REGIME_VETO"
             elif minute_closes is not None and event["frames"]["direction"] != pending["regime"]:
@@ -248,6 +257,8 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
                 event["result"] = "BUDGET_VETO"
             elif risk["veto"]:
                 event["result"] = "STRESS_VETO"
+            elif edge_model is not None and event["edge"]["status"] != "ALLOW":
+                event["result"] = "COST_VETO"
             else:
                 report = book.submit(str(i), "OPEN", str(i), _packet(cur,proposed), previous["now"],
                                      cur["now"], {cur["symbol"]:sample.spot_paise},
@@ -256,7 +267,7 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
                 if event["result"] == "OPENED":
                     held = proposed
         if held and event.get("result") in (None, "LIQUIDITY_VETO", "STRESS_VETO", "REGIME_VETO",
-                                                  "TIMEFRAME_VETO", "BUDGET_VETO"):
+                                                  "TIMEFRAME_VETO", "BUDGET_VETO", "COST_VETO"):
             data = _packet(cur,held)
             report = book.submit(str(i),"MARK",next(iter(report["positions"])),data,
                                  previous["now"],cur["now"],{cur["symbol"]:sample.spot_paise})
@@ -290,6 +301,9 @@ def review_chain(raw_master, samples, *, capital, lots=1, slippage_bps=0,
         body["schema"] = "synthetic-guarded-review.v1"
         body["input_digest"] = digest(_json([body["input_digest"],halt_at,loss_budget,
                                             [e.get("frames") for e in history]]))
+    if edge_model is not None:
+        body["schema"] = "synthetic-cost-review.v1"
+        body["input_digest"] = digest(_json([body["input_digest"], edge_model.pin]))
     receipt = dict(body=body, sha256=digest(_json(body)))
     if observation_store is not None:
         require(not held and report["closed"], "No fully closed session")
