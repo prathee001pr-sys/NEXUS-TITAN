@@ -270,3 +270,36 @@ class Observation(TestCase):
         report = self.observe()
         self.assertEqual(report["reason"], "TIME_REGRESSION")
         self.assertEqual(report["attempt"], 2)
+
+    def test_slash_dates_both_indices_and_reconnect(self):
+        self.stamps = [2, 6, 10, 14]
+        self.ref["BANKNIFTY"] = 63000
+        self.responses += [rest(8, 200), rest(12, 200)]
+        self.windows += [frames(8, 200), frames(12, 200)]
+        for n, snapshot in enumerate(self.responses):
+            for row in snapshot["data"]["NSE_FNO"].values():
+                row["last_trade_time"] = at(n*4).strftime("%d/%m/%Y %H:%M:%S")
+        report = self.observe()
+        self.assertEqual(report["status"], "OBSERVED")
+        self.assertEqual(len(report["pairs"]), 2)
+
+    def test_slash_date_still_checks_age(self):
+        self.stamps = [6]
+        self.responses[0]["data"]["NSE_FNO"]["101"]["last_trade_time"] = "21/12/2026 10:00:00"
+        self.assertEqual(self.observe()["reason"], "STALE_TRADE")
+
+    def test_epoch_sentinel_rejected(self):
+        self.responses[0]["data"]["NSE_FNO"]["101"]["last_trade_time"] = "01/01/1980 00:00:00"
+        self.assertEqual(self.observe()["reason"], "TRADE_DATE")
+
+    def test_invalid_slash_dates_block(self):
+        for value in ("31/02/2026 10:00:00", "12/21/2026 10:00:00", "21/12/2026 10:00:00Z", None, 0):
+            with self.subTest(value=value):
+                self.setUp()
+                self.responses[0]["data"]["NSE_FNO"]["101"]["last_trade_time"] = value
+                self.assertEqual(self.observe()["reason"], "TRADE_TIME_FORMAT")
+                self.assertFalse(self.sockets)
+
+    def test_slash_date_preserves_skew_guard(self):
+        self.responses[0]["data"]["NSE_FNO"]["102"]["last_trade_time"] = "21/12/2026 09:59:57"
+        self.assertEqual(self.observe()["reason"], "PAIR_TIME_SKEW")
