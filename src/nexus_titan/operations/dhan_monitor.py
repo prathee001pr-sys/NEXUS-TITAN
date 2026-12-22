@@ -76,6 +76,55 @@ class EmergencyStop(Exception):
     """A latched simulation halt. No retry."""
 
 
+def baseline(client, token, pairs, latest, now, pause, publish, out, *, retry):
+    """Commit only complete four-leg snapshots. No cross-request leg mixing."""
+    ids = tuple(key for pair in pairs for key in pair.ids)
+    for attempt in range(1, 7):
+        out.pop("delay", None)
+        now()
+        raw = feed._read("quote", client, token, ids)
+        stamp = now()
+        check(raw["status"] == "success" and set(raw["data"]) == {"NSE_FNO"})
+        rows = raw["data"]["NSE_FNO"]
+        check(set(rows) == set(map(str, ids)))
+        stale = []
+        skew = []
+        for pair in pairs:
+            times = []
+            for key, side in zip(pair.ids, ("CE", "PE"), strict=True):
+                t = feed.quote_time(rows[str(key)], pair, stamp)
+                times.append(t)
+                age = stamp-t
+                if age > timedelta(seconds=5):
+                    stale.append((age, pair.symbol+"_"+side))
+            delta = abs(times[0]-times[1])
+            if delta > timedelta(seconds=2):
+                skew.append((delta, pair.symbol+"_PAIR"))
+        if stale or skew:
+            reason = "STALE_TRADE" if stale else "PAIR_TIME_SKEW"
+            age, leg = max(stale or skew)
+            out["delay"] = dict(reason=reason, leg=leg, ms=age//timedelta(milliseconds=1), attempt=attempt)
+            if not retry or attempt == 6:
+                out["reason"] = reason
+                raise ValueError()
+            publish(dict(out, stage="REST_WAIT", status="PAUSED"))
+            for _ in range(2):
+                pause(1)
+                now()
+            continue
+        candidate = {}
+        for pair in pairs:
+            subset = {str(k): rows[str(k)] for k in pair.ids}
+            base = feed.rest(dict(status="success", data={"NSE_FNO": subset}), pair, stamp)
+            for key, tick in base.items():
+                if key in latest:
+                    check(tick.traded >= latest[key].traded and tick.volume >= latest[key].volume)
+                candidate[key] = tick
+        book.validate(book.capture(pairs, candidate, stamp))
+        out.pop("delay", None)
+        return candidate
+
+
 def run(client, token, refs, *, consent=False, watch=False, clock=lambda: datetime.now(feed.IST),
         pause=sleep, publish=lambda report: None, guard=None, observer=None):
     out = dict(schema="dhan-shadow.v1", status="BLOCKED", stage="CONSENT", cycles=[],
@@ -129,18 +178,8 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
         while True:
             now()
             out["stage"] = "REST"
-            raw = feed._read("quote", client, token, tuple(mapping))
-            stamp = now()
-            rows = raw["data"]["NSE_FNO"]
-            check(raw["status"] == "success" and set(raw["data"]) == {"NSE_FNO"} and set(rows) == set(map(str, mapping)))
-            for pair in pairs:
-                subset = {str(k): rows[str(k)] for k in pair.ids}
-                base = feed.rest(dict(status="success", data={"NSE_FNO": subset}), pair, stamp)
-                for key, tick in base.items():
-                    if key in latest:
-                        check(tick.traded >= latest[key].traded and tick.volume >= latest[key].volume)
-                    latest[key] = tick
-            book.validate(book.capture(pairs, latest, stamp))
+            latest = baseline(client, token, pairs, latest, now, pause, publish, out,
+                              retry=observer is not None)
             out["stage"] = "CONNECT"
             now()
             try:
@@ -153,7 +192,13 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                     first = None
                     while True:
                         after = datetime.fromisoformat(first["received"]) if first else None
-                        snap = fresh(ws, mapping, latest, now, out, after)
+                        try:
+                            snap = fresh(ws, mapping, latest, now, out, after)
+                        except feed.StreamDenied as error:
+                            if observer is None or error.args != ("STALE_TRADE",):
+                                raise
+                            out["stage"] = "STALE_GAP"
+                            raise TimeoutError() from None
                         out["samples"] += 1
                         out["as_of"] = snap["received"]
                         out["stage"] = "MONITOR"

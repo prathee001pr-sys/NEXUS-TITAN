@@ -25,6 +25,17 @@ def encode(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def delay_fields(info):
+    if not info:
+        return {}
+    check(set(info) == {"reason", "leg", "ms", "attempt"})
+    check(info["reason"] in ("STALE_TRADE", "PAIR_TIME_SKEW"))
+    check(info["leg"] in m.book.LEGS+("NIFTY_PAIR", "BANKNIFTY_PAIR"))
+    check(type(info["ms"]) is int and 2000 <= info["ms"] < 86400000)
+    check(type(info["attempt"]) is int and 1 <= info["attempt"] <= 6)
+    return {"delay": info}
+
+
 class Journal:
     def __init__(self, directory):
         self.root = directory
@@ -54,12 +65,15 @@ class Journal:
 
     def publish(self, report):
         self.sim.pause()
-        self.write("PAUSE", self.sim.summary("PAUSED_"+report["stage"]))
+        row = self.sim.summary("PAUSED_"+report["stage"])
+        row.update(delay_fields(report.get("delay")))
+        self.write("PAUSE", row)
 
     def finish(self, report):
         self.sim.pause()
         row = self.sim.summary("UNRESOLVED" if self.sim.position else report["status"])
         row.update(stage=report["stage"], retries=report["retries"], reason=report.get("reason"))
+        row.update(delay_fields(report.get("delay")))
         self.write("END", row)
         self.db.close()
 
@@ -95,13 +109,15 @@ def read(directory, audit=False):
                     check(r["action"] == "STARTING")
                 elif kind == "PAUSE":
                     check(r["action"] in {"PAUSED_"+stage for stage in (
-                        "RECONNECT", "RECEIVE", "STALE_GAP", "CONNECT", "SUBSCRIBE", "FRAME")})
+                        "RECONNECT", "RECEIVE", "STALE_GAP", "CONNECT", "SUBSCRIBE", "FRAME", "REST_WAIT")})
                 else:
                     check(kind == "END")
                     ended = True
                     check(r["action"] in ("HALTED", "BLOCKED", "STOPPED", "UNRESOLVED"))
                     check((r["action"] == "UNRESOLVED") == bool(units))
                 expected = sim.summary(r["action"])
+                if ended or r["action"] == "PAUSED_REST_WAIT":
+                    expected.update(delay_fields(r.get("delay")))
                 if ended:
                     check(type(r["retries"]) is int and 0 <= r["retries"] <= 2)
                     if r["action"] == "STOPPED":
@@ -165,6 +181,9 @@ def status(root, audit=False):
     if running and age is not None and not 0 <= age <= 5:
         label = "STALE | CHECK FEED"
     print("REPLAY AUDIT PASS" if audit else label, r["action"], r.get("stage",""),r.get("reason") or "")
+    if "delay" in r:
+        d = delay_fields(r["delay"])["delay"]
+        print("REST", d["reason"], d["leg"], d["ms"], "ms | attempt", d["attempt"], "of 6")
     if (directory/"STOP").exists():
         print("STOP REQUESTED")
     print("Last sample", r["as_of"], "samples", r["samples"], "closed", r["closed"])

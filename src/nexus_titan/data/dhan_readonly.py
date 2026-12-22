@@ -161,6 +161,23 @@ def rest(data, pair, received):
         raise QuoteDenied("QUOTE_SCHEMA") from None
 
 
+def quote_time(r, pair, received):
+    try:
+        value = r["last_trade_time"]
+        if re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}", value):
+            fmt = "%d/%m/%Y %H:%M:%S"
+        elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", value):
+            fmt = "%Y-%m-%d %H:%M:%S"
+        else:
+            raise ValueError
+        stamp = datetime.strptime(value, fmt).replace(tzinfo=IST)
+    except (KeyError, TypeError, ValueError):
+        raise QuoteDenied("TRADE_TIME_FORMAT") from None
+    _require(stamp.date() == received.date() == pair.day, "TRADE_DATE")
+    _require(stamp <= received, "FUTURE_TRADE")
+    return stamp
+
+
 def _snapshot(data, pair, received):
     _require(data["status"] == "success", "API_STATUS")
     _require(set(data["data"]) == {"NSE_FNO"}, "SEGMENT")
@@ -169,19 +186,7 @@ def _snapshot(data, pair, received):
     result = {}
     for token in pair.ids:
         r = rows[str(token)]
-        try:
-            value = r["last_trade_time"]
-            if re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}", value):
-                fmt = "%d/%m/%Y %H:%M:%S"
-            elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", value):
-                fmt = "%Y-%m-%d %H:%M:%S"
-            else:
-                raise ValueError
-            stamp = datetime.strptime(value, fmt).replace(tzinfo=IST)
-        except (KeyError, TypeError, ValueError):
-            raise QuoteDenied("TRADE_TIME_FORMAT") from None
-        _require(stamp.date() == received.date() == pair.day, "TRADE_DATE")
-        _require(stamp <= received, "FUTURE_TRADE")
+        stamp = quote_time(r, pair, received)
         _require(received - stamp <= timedelta(seconds=5), "STALE_TRADE")
         depth = r["depth"]
         _require(depth.get("buy") and depth.get("sell"), "EMPTY_BOOK")
