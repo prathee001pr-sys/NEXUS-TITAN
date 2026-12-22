@@ -182,6 +182,10 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
         if observer is not None:
             deadline = start.replace(hour=15, minute=30, second=0, microsecond=0)
 
+            if expiry <= deadline:
+                out["stage"] = "COVERAGE_SHORT"
+                return out
+
         def now():
             nonlocal last
             if guard is not None:
@@ -207,6 +211,13 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
         latest = {}
         while True:
             now()
+            if observer is not None and out["retries"]:
+                out["stage"] = "REAUTH"
+                expiry = feed._expiry(feed._read("profile", client, token), client, now())
+                now()
+                if expiry <= deadline:
+                    out["stage"] = "COVERAGE_SHORT"
+                    return out
             out["stage"] = "REST"
             out.pop("gap", None)
             latest = baseline(client, token, pairs, latest, now, pause, publish, out,

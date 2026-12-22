@@ -95,7 +95,7 @@ class Recovery(TestCase):
             self.t += n
         ws2.recv.side_effect = recv
         with TemporaryDirectory() as tmp, patch.object(m.feed,"_read",side_effect=[
-                profile,MASTER,baseline(6),baseline(0),baseline(10)]),patch.object(
+                profile,MASTER,baseline(6),profile,baseline(0),baseline(10)]),patch.object(
                 m.feed,"_socket",side_effect=[ws1,ws2]):
             w.worker(Path(tmp),"123","private.fixture",dict(NIFTY=24000,BANKNIFTY=63000),
                      clock=lambda:at(self.t),pause=pause)
