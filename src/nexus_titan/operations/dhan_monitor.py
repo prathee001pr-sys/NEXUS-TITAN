@@ -31,20 +31,42 @@ def save(path, report):
         Path(temp).unlink(missing_ok=True)
 
 
-def fresh(ws, mapping, latest, now, report, after=None):
+def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
     seen = dict.fromkeys(mapping, 0)
     opened = now()
-    if opened - min(x.traded for x in latest.values()) > timedelta(seconds=5):
+    recovering = False
+    names = {k: pair.symbol+("_CE" if pair.ids[0] == k else "_PE") for k, pair in mapping.items()}
+
+    def gap(key, cause):
+        nonlocal recovering
         report["stage"] = "STALE_GAP"
-        raise TimeoutError()
+        if on_gap is None:
+            raise TimeoutError()
+        if not recovering:
+            recovering = True
+            seen.update(dict.fromkeys(mapping, 0))
+            report["gap"] = cause+"_"+names[key]
+            on_gap(dict(report, status="PAUSED"))
+        seen[key] = 0
+
+    def check_age(stamp):
+        for k, tick in latest.items():
+            if stamp - tick.traded > timedelta(seconds=5):
+                gap(k, "AGE")
+
+    check_age(opened)
     for _ in range(8192):
         report["stage"] = "RECEIVE"
         packet = ws.recv()
         if packet == "":
             raise ConnectionResetError()
         stamp = now()
-        report["stage"] = "STALE_GAP"
-        if stamp-opened > timedelta(seconds=15) or stamp-min(x.traded for x in latest.values()) > timedelta(seconds=5):
+        check_age(stamp)
+        if stamp-opened > timedelta(seconds=30 if on_gap else 15):
+            report["stage"] = "STALE_GAP"
+            if on_gap and not recovering:
+                key = min(seen, key=seen.get)
+                report["gap"] = ("UPDATES_" if seen[key] < 2 else "SKEW_")+names[key]
             raise TimeoutError()
         report["stage"] = "FRAME"
         check(type(packet) is bytes and len(packet) >= 8)
@@ -52,7 +74,13 @@ def fresh(ws, mapping, latest, now, report, after=None):
         if packet[0] == 50:
             feed.full(packet, next(iter(mapping.values())), stamp)
         check(key in mapping)
-        tick = feed.full(packet, mapping[key], stamp)
+        try:
+            tick = feed.full(packet, mapping[key], stamp)
+        except feed.StreamDenied as error:
+            if on_gap is None or error.args != ("STALE_TRADE",):
+                raise
+            gap(key, "PACKET")
+            continue
         if tick is None:
             continue
         old = latest[key]
@@ -68,7 +96,9 @@ def fresh(ws, mapping, latest, now, report, after=None):
                for a, b in (p.ids for p in pairs)):
             snap = book.capture(pairs, latest, stamp)
             book.validate(snap)
+            report.pop("gap", None)
             return snap
+    report["stage"] = "STALE_GAP"
     raise TimeoutError()
 
 
@@ -178,6 +208,7 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
         while True:
             now()
             out["stage"] = "REST"
+            out.pop("gap", None)
             latest = baseline(client, token, pairs, latest, now, pause, publish, out,
                               retry=observer is not None)
             out["stage"] = "CONNECT"
@@ -193,7 +224,7 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                     while True:
                         after = datetime.fromisoformat(first["received"]) if first else None
                         try:
-                            snap = fresh(ws, mapping, latest, now, out, after)
+                            snap = fresh(ws, mapping, latest, now, out, after, publish if observer is not None else None)
                         except feed.StreamDenied as error:
                             if observer is None or error.args != ("STALE_TRADE",):
                                 raise
