@@ -110,13 +110,25 @@ def _session(client, token, references, clock, pause, result):
         retries = 0
         while len(windows) < 2:
             result["stage"] = symbol + "_REST"
+            result["attempt"] = len(windows) + retries + 1
+            result["reason"] = "SESSION_WINDOW"
             now()
-            baseline = feed.rest(feed._read("quote", client, token, pair.ids), pair, now())
+            result["reason"] = "QUOTE_RESPONSE"
+            raw_quote = feed._read("quote", client, token, pair.ids)
+            result["reason"] = "SESSION_WINDOW"
+            received = now()
+            result["reason"] = "QUOTE_SCHEMA"
+            baseline = feed.rest(raw_quote, pair, received)
             a, b = baseline.values()
+            result["reason"] = "PAIR_TIME_SKEW"
             check(abs(a.traded-b.traded) <= timedelta(seconds=2))
             if previous:
                 for k, tick in baseline.items():
-                    check(tick.traded >= previous[k].traded and tick.volume >= previous[k].volume)
+                    result["reason"] = "TIME_REGRESSION"
+                    check(tick.traded >= previous[k].traded)
+                    result["reason"] = "VOLUME_REGRESSION"
+                    check(tick.volume >= previous[k].volume)
+            del result["reason"], result["attempt"]
             previous = baseline
             result["stage"] = symbol + ("_RECONNECT" if windows else "_STREAM")
             now()
@@ -154,6 +166,12 @@ def observe(client, token, references, *, authorized=False, clock=lambda: dateti
         result["stage"] = "INPUT"
         try:
             _session(client, token, references, clock, pause, result)
+        except feed.QuoteDenied as exc:
+            if result["stage"].endswith("_REST"):
+                result["reason"] = exc.public_label()
+        except (TimeoutError, OSError) as exc:
+            if result["stage"].endswith("_REST"):
+                result["reason"] = "TIMEOUT" if isinstance(exc, TimeoutError) else "TRANSPORT"
         except Exception:
             pass  # Never echo upstream URLs, credentials or payloads.
     return result
@@ -188,6 +206,8 @@ def main():
               row["diagnostic"]["gross_paise"])
         print(row["symbol"], row["expiry"], row["strike"], row["as_of"],
               "CE/PE updates", row["updates"], "retries", row["retries"], "RECONNECT PASS")
+    if "reason" in report:
+        print("REST CHECK", report["attempt"], report["reason"])
     print("TITAN FEED", report["status"], report["stage"], "| 0 orders | disconnected")
     return 0 if report["status"] == "OBSERVED" else 1
 
