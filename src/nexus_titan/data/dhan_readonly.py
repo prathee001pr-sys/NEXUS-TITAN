@@ -89,17 +89,48 @@ def _depth(pair, now, token, stamp, last, bid, ask, bq, aq, volume):
     return result
 
 
+class StreamDenied(MarketDataDenied):
+    """Labels are internal constants, never server text."""
+
+
 def full(packet, pair, received):
-    """Use last trade time for freshness. Dhan full mode has no separate quote time."""
-    check(type(packet) is bytes and len(packet) in (16,162))
-    code, length, segment, token = unpack_from("<BHBI",packet)
-    check(segment == 2 and length == len(packet) and token in pair.ids)
+    """Full mode uses last trade time, not a separate quote timestamp."""
+    if type(packet) is not bytes:
+        raise StreamDenied("NON_BINARY")
+    if len(packet) < 8:
+        raise StreamDenied("SHORT_HEADER")
+    code, length, segment, token = unpack_from("<BHBI", packet)
+    if code == 50 and len(packet) == length == 10:
+        reason = unpack_from("<H", packet, 8)[0]
+        raise StreamDenied("DISCONNECT_" + str(reason) if 805 <= reason <= 809 else "DISCONNECT")
+    if length != len(packet):
+        raise StreamDenied("LENGTH_MISMATCH")
+    if segment != 2:
+        raise StreamDenied("SEGMENT")
+    if token not in pair.ids:
+        raise StreamDenied("CONTRACT")
     if code == 6 and length == 16:
-        return None  # previous close never advances freshness
-    check(code == 8 and length == 162)
-    last, _, epoch, _, volume = unpack_from("<fHIfI",packet,8)
-    bq, aq, _, _, bid, ask = unpack_from("<IIHHff",packet,62)
-    return _depth(pair, received, token, datetime.fromtimestamp(epoch, IST), last, bid, ask, bq, aq, volume)
+        return None
+    if code != 8 or length != 162:
+        raise StreamDenied("UNEXPECTED_PACKET")
+    last, _, epoch, _, volume = unpack_from("<fHIfI", packet, 8)
+    bq, aq, _, _, bid, ask = unpack_from("<IIHHff", packet, 62)
+    stamp = datetime.fromtimestamp(epoch, IST)
+    received = _aware(received)
+    if stamp.date() != pair.day:
+        raise StreamDenied("TRADE_DATE")
+    if stamp > received:
+        raise StreamDenied("FUTURE_TRADE")
+    if received - stamp > timedelta(seconds=5):
+        raise StreamDenied("STALE_TRADE")
+    if min(bq, aq, volume) < pair.lot:
+        raise StreamDenied("INSUFFICIENT_SIZE")
+    if bid >= ask:
+        raise StreamDenied("CROSSED_BOOK")
+    try:
+        return _depth(pair, received, token, stamp, last, bid, ask, bq, aq, volume)
+    except MarketDataDenied:
+        raise StreamDenied("PRICE_OR_SESSION") from None
 
 
 class QuoteDenied(MarketDataDenied):
@@ -197,10 +228,21 @@ def _read(route, client=None, token=None, ids=()):
 
 def _socket(client, token):
     import websocket
-    check(not websocket.isEnabledForTrace())
+    trace = getattr(websocket, "isEnabledForTrace", None)
+    if trace is None:
+        from websocket._logging import isEnabledForTrace as trace
+    check(trace() is False)
     query = urlencode(dict(version=2, token=token, clientId=client, authType=2))
-    ws = websocket.create_connection("wss://api-feed.dhan.co/?"+query, timeout=5,
-                                     redirect_limit=0, suppress_origin=True)
+    try:
+        ws = websocket.create_connection("wss://api-feed.dhan.co/?"+query, timeout=5,
+                                         redirect_limit=0, suppress_origin=True)
+    except websocket.WebSocketBadStatusException as exc:
+        code = exc.status_code
+        if type(code) is int and 100 <= code <= 599:
+            raise StreamDenied("HANDSHAKE_" + str(code)) from None
+        raise StreamDenied("HANDSHAKE") from None
+    except websocket.WebSocketTimeoutException:
+        raise TimeoutError() from None
     if ws.getstatus() != 101:
         ws.close()
         raise MarketDataDenied("Dhan upgrade failed")

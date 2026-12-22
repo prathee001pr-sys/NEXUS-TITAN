@@ -303,3 +303,64 @@ class Observation(TestCase):
     def test_slash_date_preserves_skew_guard(self):
         self.responses[0]["data"]["NSE_FNO"]["102"]["last_trade_time"] = "21/12/2026 09:59:57"
         self.assertEqual(self.observe()["reason"], "PAIR_TIME_SKEW")
+
+    def test_server_disconnect_codes(self):
+        import struct
+        for code in range(805, 811):
+            self.setUp()
+            self.windows[0] = [struct.pack("<BHBIH", 50, 10, 0, 0, code)]
+            out = self.observe()
+            self.assertEqual(out["status"], "BLOCKED")
+            expected = "DISCONNECT_" + str(code) if code < 810 else "DISCONNECT"
+            self.assertEqual(out["stream"]["reason"], expected)
+
+    def test_header_metadata_no_raw_packet(self):
+        self.windows[0] = [packet(101, 1) + b"private.fixture"]
+        info = self.observe()["stream"]
+        self.assertEqual(info["reason"], "LENGTH_MISMATCH")
+        self.assertEqual(info["declared"], 162)
+        self.assertEqual(info["code"], 8)
+
+    def test_unsafe_exception_label_filtered(self):
+        self.windows[0] = [r.feed.StreamDenied("private.fixture")]
+        self.assertEqual(self.observe()["stream"]["reason"], "RECEIVE")
+
+    def test_size_block(self):
+        self.windows[0] = [packet(101, 1, qty=1)]
+        self.assertEqual(self.observe()["stream"]["reason"], "INSUFFICIENT_SIZE")
+
+    def test_reconnect_detail(self):
+        self.stamps = [2, 6]
+        self.windows[1] = [packet(101, 5), packet(102, 3)]
+        info = self.observe()["stream"]
+        self.assertEqual(info["updates"], [1, 0])
+        self.assertEqual(info["attempt"], 2)
+        self.assertEqual(info["reason"], "TIME_REGRESSION")
+
+    def test_text_payload_blocked(self):
+        self.windows[0] = ["private.fixture"]
+        self.assertEqual(self.observe()["stream"]["reason"], "NON_BINARY")
+
+    def test_socket_status_filtered(self):
+        class BadStatus(Exception):
+            status_code = 403
+        module = Mock()
+        module.isEnabledForTrace.return_value = False
+        module.WebSocketBadStatusException = BadStatus
+        module.create_connection.side_effect = BadStatus("private.fixture")
+        with patch.dict("sys.modules", websocket=module):
+            with self.assertRaisesRegex(r.feed.StreamDenied, "^HANDSHAKE_403$"):
+                r.feed._socket("123", "private.fixture")
+
+    def test_timeout_metadata(self):
+        self.stamps = [2, 6]
+        self.windows = [[TimeoutError()], [TimeoutError()]]
+        info = self.observe()["stream"]
+        self.assertEqual(info["attempt"], 2)
+        self.assertEqual(info["reason"], "RECEIVE_TIMEOUT")
+
+    def test_success_clears_stream_diagnostics(self):
+        self.stamps = [2, 6]
+        out = self.observe()
+        self.assertEqual(out["status"], "OBSERVED")
+        self.assertNotIn("stream", out)
