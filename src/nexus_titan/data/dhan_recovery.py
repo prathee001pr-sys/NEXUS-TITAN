@@ -1,0 +1,172 @@
+"""Bounded feed acceptance rehearsal. No execution or persistent credentials."""
+import csv
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+import getpass
+import io
+import json
+import re
+import sys
+from time import sleep
+import warnings
+
+from nexus_titan.data import dhan_readonly as feed
+from nexus_titan.data.dhan_readonly import check
+
+SYMBOLS = ("NIFTY", "BANKNIFTY")
+
+
+def nearest(raw, day, symbol, spot):
+    """Choose by expiry then distance to operator reference, with lower strike on ties."""
+    check(symbol in SYMBOLS and type(spot) is int and 1000 <= spot <= 999999)
+    check(type(raw) is bytes and 0 < len(raw) <= 100_000_000)
+    table = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+    choices = set()
+    for row in table:
+        if (row["SEM_EXM_EXCH_ID"], row["SEM_SEGMENT"], row["SEM_INSTRUMENT_NAME"]) != ("NSE", "D", "OPTIDX"):
+            continue
+        if row["SEM_CUSTOM_SYMBOL"].split()[:1] != [symbol]:
+            continue
+        expiry = date.fromisoformat(row["SEM_EXPIRY_DATE"].split()[0])
+        strike = Decimal(row["SEM_STRIKE_PRICE"])
+        if day <= expiry <= day + timedelta(days=45) and abs(strike - spot) <= spot * Decimal("0.01"):
+            choices.add((expiry, abs(strike - spot), strike))
+    check(choices)
+    expiry, _, strike = min(choices)
+    return feed.resolve(raw, day, symbol, expiry, strike)
+
+
+def _window(ws, pair, previous, now):
+    ws.send(json.dumps(dict(RequestCode=21, InstrumentCount=2, InstrumentList=[
+        dict(ExchangeSegment="NSE_FNO", SecurityId=str(i)) for i in pair.ids])))
+    latest = dict(previous)
+    seen = dict.fromkeys(pair.ids, 0)
+    for _ in range(1024):
+        packet = ws.recv()
+        if packet == "":
+            raise ConnectionResetError()
+        received = now()
+        tick = feed.full(packet, pair, received)
+        if tick is None:
+            continue
+        old = latest[tick.token]
+        check(tick.traded >= old.traded and tick.volume >= old.volume)
+        if tick.traded > old.traded and tick.volume > old.volume:
+            seen[tick.token] += 1
+        latest[tick.token] = tick
+        a, b = latest.values()
+        if (min(seen.values()) >= 2 and abs(a.traded-b.traded) <= timedelta(seconds=2)
+                and received-min(a.traded, b.traded) <= timedelta(seconds=5)):
+            return latest, min(seen.values())
+    raise feed.MarketDataDenied("Incomplete update window")
+
+
+def _session(client, token, references, clock, pause, result):
+    check(type(client) is str and re.fullmatch("[0-9]{1,24}", client))
+    check(type(token) is str and re.fullmatch("[A-Za-z0-9._~-]{1,4096}", token))
+    check(type(references) is dict and references and set(references) <= set(SYMBOLS))
+    check(all(type(v) is int and 1000 <= v <= 999999 for v in references.values()))
+    result["stage"] = "MARKET_WINDOW"
+    start = last = feed._aware(clock())
+    check(time(9, 15) <= start.time() < time(15, 30) and start.weekday() < 5)
+    result["stage"] = "PROFILE"
+    profile = feed._read("profile", client, token)
+    until = min(feed._expiry(profile, client, start), start + timedelta(seconds=150))
+
+    def now():
+        nonlocal last
+        stamp = feed._aware(clock())
+        check(last <= stamp < until and stamp.date() == start.date() and stamp.time() < time(15, 30))
+        last = stamp
+        return stamp
+
+    now()
+    result["stage"] = "MASTER"
+    raw = feed._read("master")
+    for symbol, spot in references.items():
+        result["stage"] = symbol + "_CONTRACT"
+        pair = nearest(raw, start.date(), symbol, spot)
+        previous = None
+        windows = []
+        retries = 0
+        while len(windows) < 2:
+            result["stage"] = symbol + "_REST"
+            now()
+            baseline = feed.rest(feed._read("quote", client, token, pair.ids), pair, now())
+            a, b = baseline.values()
+            check(abs(a.traded-b.traded) <= timedelta(seconds=2))
+            if previous:
+                for k, tick in baseline.items():
+                    check(tick.traded >= previous[k].traded and tick.volume >= previous[k].volume)
+            result["stage"] = symbol + ("_RECONNECT" if windows else "_STREAM")
+            now()
+            try:
+                ws = feed._socket(client, token)
+                try:
+                    previous, count = _window(ws, pair, baseline, now)
+                finally:
+                    ws.close()
+            except (ConnectionError, TimeoutError):
+                check(retries == 0)
+                retries += 1
+                pause(2)
+                continue
+            windows.append(count)
+            if len(windows) == 1:
+                pause(2)
+        stamp = now()
+        result["pairs"].append(dict(symbol=symbol, expiry=pair.expiry.isoformat(),
+                                    strike=str(pair.strike), as_of=stamp.isoformat(),
+                                    updates=windows, retries=retries, reconnect_verified=True))
+        if len(result["pairs"]) < len(references):
+            pause(2)
+    result.update(status="OBSERVED", stage="DONE")
+
+
+def observe(client, token, references, *, authorized=False, clock=lambda: datetime.now(feed.IST), pause=sleep):
+    """Fail closed and keep only validated contract metadata and window counts."""
+    result = dict(schema="dhan-observation.v1", status="BLOCKED", stage="CONSENT", pairs=[],
+                  paper_order_authorized=False, live_trading_authorized=False,
+                  strategy_promotion_authorized=False, broker_orders_transmitted=0)
+    if authorized is True:
+        result["stage"] = "INPUT"
+        try:
+            _session(client, token, references, clock, pause, result)
+        except Exception:
+            pass  # Never echo upstream URLs, credentials or payloads.
+    return result
+
+
+def main():
+    if len(sys.argv) != 1 or not sys.stdin.isatty() or not sys.stdout.isatty():
+        return 2
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            if input("Read profile, quotes and two stream windows only. Type FEED > ") != "FEED":
+                return 2
+            refs = {}
+            for symbol in SYMBOLS:
+                value = input(symbol + " current index level (whole number, blank skips) > ").strip()
+                if value:
+                    check(re.fullmatch("[1-9][0-9]{3,5}", value))
+                    refs[symbol] = int(value)
+            check(refs)
+            client = getpass.getpass("Dhan client ID (hidden) > ")
+            token = getpass.getpass("Dhan access token (hidden) > ")
+            report = observe(client, token, refs, authorized=True)
+            del client, token
+    except (KeyboardInterrupt, Exception):
+        print("CANCELLED")
+        return 2
+    for row in report["pairs"]:
+        print(row["symbol"], row["expiry"], row["strike"], row["as_of"],
+              "CE/PE updates", row["updates"], "retries", row["retries"], "RECONNECT PASS")
+    print("TITAN FEED", report["status"], report["stage"], "| 0 orders | disconnected")
+    return 0 if report["status"] == "OBSERVED" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
