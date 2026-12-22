@@ -34,6 +34,9 @@ def save(path, report):
 def fresh(ws, mapping, latest, now, report, after=None):
     seen = dict.fromkeys(mapping, 0)
     opened = now()
+    if opened - min(x.traded for x in latest.values()) > timedelta(seconds=5):
+        report["stage"] = "STALE_GAP"
+        raise TimeoutError()
     for _ in range(8192):
         report["stage"] = "RECEIVE"
         packet = ws.recv()
@@ -69,8 +72,12 @@ def fresh(ws, mapping, latest, now, report, after=None):
     raise TimeoutError()
 
 
+class EmergencyStop(Exception):
+    """A latched simulation halt. No retry."""
+
+
 def run(client, token, refs, *, consent=False, watch=False, clock=lambda: datetime.now(feed.IST),
-        pause=sleep, publish=lambda report: None):
+        pause=sleep, publish=lambda report: None, guard=None):
     out = dict(schema="dhan-shadow.v1", status="BLOCKED", stage="CONSENT", cycles=[],
                samples=0, retries=0, connections=0, broker_orders_transmitted=0,
                live_trading_authorized=False, paper_order_authorized=False,
@@ -86,12 +93,16 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
         out["stage"] = "SESSION"
         start = last = feed._aware(clock())
         check(start.weekday() < 5 and time(9, 15) <= start.time() < time(15, 30))
+        if guard is not None:
+            guard.poll()
         out["stage"] = "PROFILE"
         expiry = feed._expiry(feed._read("profile", client, token), client, start)
         deadline = start+timedelta(seconds=1800 if watch else 150)
 
         def now():
             nonlocal last
+            if guard is not None:
+                guard.poll()
             t = feed._aware(clock())
             if t < last or t.date() != start.date():
                 out["stage"] = "CLOCK_INVALID"
@@ -152,6 +163,8 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                                 audit = book.audit(candidate, INITIAL, LOSS_LIMIT)
                                 out.update(cycles=candidate, audit=audit)
                                 first = None
+                                if guard is not None:
+                                    guard.closed(out)
                                 if audit["loss_stop"]:
                                     out.update(status="HALTED", stage="LOSS_LIMIT")
                                     return out
@@ -174,6 +187,8 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
             out["stage"] = "RECONNECT"
             publish(dict(out, status="PAUSED"))
             pause(2)
+    except EmergencyStop:
+        out.update(status="HALTED", stage="EMERGENCY")
     except KeyboardInterrupt:
         out.update(status="HALTED", stage="MANUAL")
     except feed.QuoteDenied as error:

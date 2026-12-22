@@ -28,7 +28,7 @@ class Monitor(TestCase):
         self.events = []
         self.sockets = []
 
-    def simulate(self, consent=True, watch=False):
+    def simulate(self, consent=True, watch=False, guard=None):
         def read(route, *args):
             if route == "profile":
                 return self.profile
@@ -58,7 +58,7 @@ class Monitor(TestCase):
         with patch.object(m.feed, "_read", side_effect=read) as request, patch.object(
                 m.feed, "_socket", side_effect=connect):
             result = m.run("123", "hidden.fixture", self.refs, consent=consent, watch=watch,
-                           clock=lambda: at(self.clock), pause=pause, publish=self.events.append)
+                           clock=lambda: at(self.clock), pause=pause, publish=guard.publish if guard else self.events.append, guard=guard)
             self.request = request
         for ws in self.sockets:
             ws.close.assert_called_once()
