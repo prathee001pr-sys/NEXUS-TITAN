@@ -138,7 +138,14 @@ def _snapshot(data, pair, received):
     for token in pair.ids:
         r = rows[str(token)]
         try:
-            stamp = datetime.strptime(r["last_trade_time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+            value = r["last_trade_time"]
+            if re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}", value):
+                fmt = "%d/%m/%Y %H:%M:%S"
+            elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", value):
+                fmt = "%Y-%m-%d %H:%M:%S"
+            else:
+                raise ValueError
+            stamp = datetime.strptime(value, fmt).replace(tzinfo=IST)
         except (KeyError, TypeError, ValueError):
             raise QuoteDenied("TRADE_TIME_FORMAT") from None
         _require(stamp.date() == received.date() == pair.day, "TRADE_DATE")
