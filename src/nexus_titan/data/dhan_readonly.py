@@ -109,7 +109,8 @@ def full(packet, pair, received):
         raise StreamDenied("SEGMENT")
     if token not in pair.ids:
         raise StreamDenied("CONTRACT")
-    if code == 6 and length == 16:
+    # Open interest and previous close carry no fresh trade or executable depth.
+    if (code, length) in ((5, 12), (6, 16)):
         return None
     if code != 8 or length != 162:
         raise StreamDenied("UNEXPECTED_PACKET")
