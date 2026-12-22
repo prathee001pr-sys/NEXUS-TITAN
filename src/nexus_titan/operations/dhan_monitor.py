@@ -1,0 +1,254 @@
+"""Foreground Dhan diagnostic. No trading client or background service."""
+from datetime import datetime, time, timedelta
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+from time import sleep
+import warnings
+
+from nexus_titan.data import dhan_readonly as feed
+from nexus_titan.data.dhan_readonly import check
+from nexus_titan.data.dhan_recovery import nearest, SYMBOLS
+from nexus_titan.operations import dhan_shadow as book
+
+INITIAL = 10_000_000  # INR 100,000, simulated only
+LOSS_LIMIT = 100_000  # INR 1,000, evaluated after each closed replay
+
+
+def save(path, report):
+    fd, temp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(report, f, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def fresh(ws, mapping, latest, now, report, after=None):
+    seen = dict.fromkeys(mapping, 0)
+    opened = now()
+    for _ in range(8192):
+        report["stage"] = "RECEIVE"
+        packet = ws.recv()
+        if packet == "":
+            raise ConnectionResetError()
+        stamp = now()
+        report["stage"] = "STALE_GAP"
+        if stamp-opened > timedelta(seconds=15) or stamp-min(x.traded for x in latest.values()) > timedelta(seconds=5):
+            raise TimeoutError()
+        report["stage"] = "FRAME"
+        check(type(packet) is bytes and len(packet) >= 8)
+        key = int.from_bytes(packet[4:8], "little")
+        if packet[0] == 50:
+            feed.full(packet, next(iter(mapping.values())), stamp)
+        check(key in mapping)
+        tick = feed.full(packet, mapping[key], stamp)
+        if tick is None:
+            continue
+        old = latest[key]
+        report["stage"] = "REGRESSION"
+        check(tick.traded >= old.traded and tick.volume >= old.volume)
+        if tick.traded > old.traded and tick.volume > old.volume:
+            seen[key] += 1
+        latest[key] = tick
+        if min(seen.values()) < 2 or (after and min(t.traded for t in latest.values()) <= after):
+            continue
+        pairs = tuple(dict.fromkeys(mapping.values()))
+        if all(abs(latest[a].traded-latest[b].traded) <= timedelta(seconds=2)
+               for a, b in (p.ids for p in pairs)):
+            snap = book.capture(pairs, latest, stamp)
+            book.validate(snap)
+            return snap
+    raise TimeoutError()
+
+
+def run(client, token, refs, *, consent=False, watch=False, clock=lambda: datetime.now(feed.IST),
+        pause=sleep, publish=lambda report: None):
+    out = dict(schema="dhan-shadow.v1", status="BLOCKED", stage="CONSENT", cycles=[],
+               samples=0, retries=0, connections=0, broker_orders_transmitted=0,
+               live_trading_authorized=False, paper_order_authorized=False,
+               strategy_promotion_authorized=False, simulation_only=True,
+               initial_paise=INITIAL, loss_limit_paise=LOSS_LIMIT, schedule=book.CONFIG.version,
+               slippage_paise_per_unit=book.SLIP, brokerage_rupees=book.CONFIG.option_brokerage_flat)
+    try:
+        check(consent is True and type(watch) is bool)
+        out["stage"] = "INPUT"
+        check(re.fullmatch("[0-9]{1,24}", client) and re.fullmatch("[A-Za-z0-9._~-]{1,4096}", token))
+        check(set(refs) == set(SYMBOLS))
+        check(all(type(n) is int and 1000 <= n <= 999999 for n in refs.values()))
+        out["stage"] = "SESSION"
+        start = last = feed._aware(clock())
+        check(start.weekday() < 5 and time(9, 15) <= start.time() < time(15, 30))
+        out["stage"] = "PROFILE"
+        expiry = feed._expiry(feed._read("profile", client, token), client, start)
+        deadline = start+timedelta(seconds=1800 if watch else 150)
+
+        def now():
+            nonlocal last
+            t = feed._aware(clock())
+            if t < last or t.date() != start.date():
+                out["stage"] = "CLOCK_INVALID"
+                raise ValueError()
+            if t >= expiry:
+                out["stage"] = "SESSION_EXPIRED"
+                raise ValueError()
+            if t >= deadline or t.time() >= time(15, 30):
+                out["stage"] = "SESSION_END"
+                raise ValueError()
+            last = t
+            return t
+
+        out["stage"] = "CONTRACTS"
+        master = feed._read("master")
+        pairs = [nearest(master, start.date(), name, refs[name]) for name in SYMBOLS]
+        mapping = {key: pair for pair in pairs for key in pair.ids}
+        check(len(mapping) == 4)
+        latest = {}
+        while True:
+            now()
+            out["stage"] = "REST"
+            raw = feed._read("quote", client, token, tuple(mapping))
+            stamp = now()
+            rows = raw["data"]["NSE_FNO"]
+            check(raw["status"] == "success" and set(raw["data"]) == {"NSE_FNO"} and set(rows) == set(map(str, mapping)))
+            for pair in pairs:
+                subset = {str(k): rows[str(k)] for k in pair.ids}
+                base = feed.rest(dict(status="success", data={"NSE_FNO": subset}), pair, stamp)
+                for key, tick in base.items():
+                    if key in latest:
+                        check(tick.traded >= latest[key].traded and tick.volume >= latest[key].volume)
+                    latest[key] = tick
+            book.validate(book.capture(pairs, latest, stamp))
+            out["stage"] = "CONNECT"
+            now()
+            try:
+                ws = feed._socket(client, token)
+                try:
+                    out["connections"] += 1
+                    out["stage"] = "SUBSCRIBE"
+                    ws.send(json.dumps(dict(RequestCode=21, InstrumentCount=4, InstrumentList=[
+                        dict(ExchangeSegment="NSE_FNO", SecurityId=str(k)) for k in mapping])))
+                    first = None
+                    while True:
+                        after = datetime.fromisoformat(first["received"]) if first else None
+                        snap = fresh(ws, mapping, latest, now, out, after)
+                        out["samples"] += 1
+                        out["as_of"] = snap["received"]
+                        out["stage"] = "MONITOR"
+                        if len(out["cycles"]) < 2:
+                            if first is None:
+                                first = snap
+                            else:
+                                out["stage"] = "REPLAY"
+                                cash = out.get("audit", {}).get("cash", INITIAL)
+                                candidate = out["cycles"] + [book.replay(first, snap, cash)]
+                                audit = book.audit(candidate, INITIAL, LOSS_LIMIT)
+                                out.update(cycles=candidate, audit=audit)
+                                first = None
+                                if audit["loss_stop"]:
+                                    out.update(status="HALTED", stage="LOSS_LIMIT")
+                                    return out
+                                if len(candidate) == 1:
+                                    break
+                                if not watch:
+                                    out.update(status="RECONCILED", stage="DONE")
+                                    return out
+                        publish(dict(out, status="OBSERVING"))
+                finally:
+                    try:
+                        ws.close()
+                    except Exception:
+                        out.update(status="BLOCKED", stage="CLOSE")
+                        raise ValueError() from None
+            except (ConnectionError, TimeoutError):
+                check(out["retries"] < 2)
+                out["retries"] += 1
+                publish(dict(out, status="PAUSED"))
+            out["stage"] = "RECONNECT"
+            publish(dict(out, status="PAUSED"))
+            pause(2)
+    except KeyboardInterrupt:
+        out.update(status="HALTED", stage="MANUAL")
+    except feed.QuoteDenied as error:
+        out["reason"] = error.public_label()
+    except feed.StreamDenied as error:
+        if error.args and error.args[0] in ("STALE_TRADE", "FUTURE_TRADE", "INSUFFICIENT_SIZE",
+                                            "LENGTH_MISMATCH", "UNEXPECTED_PACKET", "CROSSED_BOOK"):
+            out["reason"] = error.args[0]
+    except Exception:
+        if watch and out["stage"] == "SESSION_END" and len(out["cycles"]) == 2:
+            out["status"] = "STOPPED"
+    return out
+
+
+def verify(path):
+    report = json.loads(path.read_text(), object_pairs_hook=feed._pairs)
+    check(report["schema"] == "dhan-shadow.v1" and report["simulation_only"] is True)
+    check(report["broker_orders_transmitted"] == 0 and report["live_trading_authorized"] is False
+          and report["paper_order_authorized"] is False and report["strategy_promotion_authorized"] is False)
+    check(len(report["cycles"]) == 2 and report["connections"] >= 2 and report["samples"] >= 4)
+    check((report["status"], report["stage"]) in (("RECONCILED", "DONE"), ("STOPPED", "SESSION_END")))
+    check(report["initial_paise"] == INITIAL and report["loss_limit_paise"] == LOSS_LIMIT)
+    check(report["schedule"] == book.CONFIG.version and report["slippage_paise_per_unit"] == book.SLIP)
+    check(report["brokerage_rupees"] == book.CONFIG.option_brokerage_flat)
+    audit = book.audit(report["cycles"], INITIAL, LOSS_LIMIT)
+    check(report["audit"] == audit and not audit["loss_stop"])
+    return audit
+
+
+def main():
+    import resource
+    import fcntl
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    path = Path("shadow-report.json")
+    try:
+        if sys.argv[1:] == ["--audit"]:
+            print("OFFLINE AUDIT PASS (paise)", verify(path))
+            return 0
+        check(len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty())
+        print("Read only. SHADOW = 2 replay cycles. WATCH = also monitor up to 30 min. Ctrl+C stops.")
+        mode = input("Type SHADOW or WATCH > ")
+        check(mode in ("SHADOW", "WATCH"))
+        refs = {symbol: int(input(symbol+" index (whole number) > ")) for symbol in SYMBOLS}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            client = getpass.getpass("Dhan client ID (hidden) > ")
+            token = getpass.getpass("Dhan token (hidden) > ")
+
+        def publish(report):
+            save(path, report)
+            print(report["status"], report["stage"], "samples", report["samples"], flush=True)
+
+        lock = open("shadow.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if path.exists():
+            path.rename("shadow-"+datetime.now().strftime("%Y%m%d-%H%M%S-%f")+".json")
+        result = run(client, token, refs, consent=True, watch=mode == "WATCH", publish=publish)
+        del token, client
+        publish(result)
+        print("SHADOW", result["status"], result["stage"], result.get("reason", ""),
+              "retries", result["retries"], "| 0 broker orders")
+        for i, item in enumerate(result["cycles"], 1):
+            print("Round", i, "INR", " ".join(f"{k}={item[k]/100:.2f}" for k in
+                  ("gross", "slippage", "fees", "net", "exposure", "closing")))
+        if result["status"] in ("RECONCILED", "STOPPED"):
+            print("DISK AUDIT PASS (paise)", verify(path))
+            return 0
+        return 1
+    except (Exception, KeyboardInterrupt):
+        print("CANCELLED OR AUDIT BLOCKED")
+        return 2
+    finally:
+        if "lock" in locals():
+            lock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
