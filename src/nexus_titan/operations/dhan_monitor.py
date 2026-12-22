@@ -77,7 +77,7 @@ class EmergencyStop(Exception):
 
 
 def run(client, token, refs, *, consent=False, watch=False, clock=lambda: datetime.now(feed.IST),
-        pause=sleep, publish=lambda report: None, guard=None):
+        pause=sleep, publish=lambda report: None, guard=None, observer=None):
     out = dict(schema="dhan-shadow.v1", status="BLOCKED", stage="CONSENT", cycles=[],
                samples=0, retries=0, connections=0, broker_orders_transmitted=0,
                live_trading_authorized=False, paper_order_authorized=False,
@@ -86,6 +86,8 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                slippage_paise_per_unit=book.SLIP, brokerage_rupees=book.CONFIG.option_brokerage_flat)
     try:
         check(consent is True and type(watch) is bool)
+        if observer is not None:
+            check(watch and guard is not None)
         out["stage"] = "INPUT"
         check(re.fullmatch("[0-9]{1,24}", client) and re.fullmatch("[A-Za-z0-9._~-]{1,4096}", token))
         check(set(refs) == set(SYMBOLS))
@@ -98,6 +100,8 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
         out["stage"] = "PROFILE"
         expiry = feed._expiry(feed._read("profile", client, token), client, start)
         deadline = start+timedelta(seconds=1800 if watch else 150)
+        if observer is not None:
+            deadline = start.replace(hour=15, minute=30, second=0, microsecond=0)
 
         def now():
             nonlocal last
@@ -153,6 +157,13 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                         out["samples"] += 1
                         out["as_of"] = snap["received"]
                         out["stage"] = "MONITOR"
+                        if observer is not None:
+                            out["stage"] = "STRATEGY"
+                            guard.poll()
+                            if observer(snap):
+                                out.update(status="HALTED", stage="LOSS_LIMIT")
+                                return out
+                            continue
                         if len(out["cycles"]) < 2:
                             if first is None:
                                 first = snap
@@ -198,7 +209,7 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                                             "LENGTH_MISMATCH", "UNEXPECTED_PACKET", "CROSSED_BOOK"):
             out["reason"] = error.args[0]
     except Exception:
-        if watch and out["stage"] == "SESSION_END" and len(out["cycles"]) == 2:
+        if watch and out["stage"] == "SESSION_END" and (observer is not None or len(out["cycles"]) == 2):
             out["status"] = "STOPPED"
     return out
 
