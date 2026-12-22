@@ -102,17 +102,59 @@ def full(packet, pair, received):
     return _depth(pair, received, token, datetime.fromtimestamp(epoch, IST), last, bid, ask, bq, aq, volume)
 
 
+class QuoteDenied(MarketDataDenied):
+    """Only fixed internal labels may reach the terminal."""
+    def public_label(self):
+        label = self.args[0] if self.args else None
+        if type(label) is str and (re.fullmatch(r"HTTP_[1-5][0-9]{2}", label) or label in {
+            "QUOTE_SCHEMA", "API_STATUS", "SEGMENT", "CONTRACT_IDS", "TRADE_TIME_FORMAT",
+            "TRADE_DATE", "FUTURE_TRADE", "STALE_TRADE", "EMPTY_BOOK", "SIZE_FORMAT",
+            "INSUFFICIENT_SIZE", "PRICE_OR_SESSION", "HTTP_ERROR",
+        }):
+            return label
+        return "QUOTE_RESPONSE"
+
+
+def _require(valid, label):
+    if not valid:
+        raise QuoteDenied(label)
+
+
 def rest(data, pair, received):
-    check(data["status"] == "success" and set(data["data"]) == {"NSE_FNO"})
+    try:
+        return _snapshot(data, pair, received)
+    except QuoteDenied:
+        raise
+    except (TypeError, KeyError, IndexError, AttributeError, ValueError, ArithmeticError):
+        raise QuoteDenied("QUOTE_SCHEMA") from None
+
+
+def _snapshot(data, pair, received):
+    _require(data["status"] == "success", "API_STATUS")
+    _require(set(data["data"]) == {"NSE_FNO"}, "SEGMENT")
     rows = data["data"]["NSE_FNO"]
-    check(set(rows) == set(map(str,pair.ids)))
+    _require(set(rows) == set(map(str,pair.ids)), "CONTRACT_IDS")
     result = {}
     for token in pair.ids:
         r = rows[str(token)]
-        stamp = datetime.strptime(r["last_trade_time"],"%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-        buy, sell = r["depth"]["buy"][0], r["depth"]["sell"][0]
-        result[token] = _depth(pair, received, token, stamp, r["last_price"], buy["price"],
-                               sell["price"], buy["quantity"], sell["quantity"], r["volume"])
+        try:
+            stamp = datetime.strptime(r["last_trade_time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+        except (KeyError, TypeError, ValueError):
+            raise QuoteDenied("TRADE_TIME_FORMAT") from None
+        _require(stamp.date() == received.date() == pair.day, "TRADE_DATE")
+        _require(stamp <= received, "FUTURE_TRADE")
+        _require(received - stamp <= timedelta(seconds=5), "STALE_TRADE")
+        depth = r["depth"]
+        _require(depth.get("buy") and depth.get("sell"), "EMPTY_BOOK")
+        buy, sell = depth["buy"][0], depth["sell"][0]
+        for value in (buy["quantity"], sell["quantity"], r["volume"]):
+            _require(type(value) is int, "SIZE_FORMAT")
+            _require(pair.lot <= value < 2**32, "INSUFFICIENT_SIZE")
+        try:
+            result[token] = _depth(pair, received, token, stamp, r["last_price"], buy["price"],
+                                   sell["price"], buy["quantity"], sell["quantity"], r["volume"])
+        except MarketDataDenied:
+            raise QuoteDenied("PRICE_OR_SESSION") from None
     return result
 
 
@@ -134,6 +176,10 @@ def _read(route, client=None, token=None, ids=()):
     try:
         conn.request(method,path,body=body,headers=headers)
         response = conn.getresponse()
+        if route == "quote" and response.status != 200:
+            code = response.status
+            label = "HTTP_" + str(code) if type(code) is int and 100 <= code <= 599 else "HTTP_ERROR"
+            raise QuoteDenied(label)
         check(response.status == 200)
         raw = response.read(limit+1)
         check(0 < len(raw) <= limit)

@@ -221,3 +221,52 @@ class Observation(TestCase):
         self.assertEqual(report["status"], "BLOCKED")
         self.assertEqual(report["stage"], "BANKNIFTY_STREAM")
         self.assertEqual(len(report["pairs"]), 1)
+
+    def test_blocked_quote_reasons(self):
+        for label, edit in [
+            ("STALE_TRADE", lambda x: x.update(last_trade_time="2026-12-21 09:59:50")),
+            ("TRADE_TIME_FORMAT", lambda x: x.update(last_trade_time="private.fixture")),
+            ("TRADE_DATE", lambda x: x.update(last_trade_time="2026-12-20 10:00:00")),
+            ("FUTURE_TRADE", lambda x: x.update(last_trade_time="2026-12-21 10:00:03")),
+            ("PAIR_TIME_SKEW", lambda x: x.update(last_trade_time="2026-12-21 09:59:57")),
+            ("EMPTY_BOOK", lambda x: x["depth"].update(buy=[])),
+            ("INSUFFICIENT_SIZE", lambda x: x.update(volume=0)),
+            ("SIZE_FORMAT", lambda x: x.update(volume=True)),
+            ("PRICE_OR_SESSION", lambda x: x.update(last_price=-1)),
+            ("QUOTE_SCHEMA", lambda x: x.pop("last_price")),
+        ]:
+            with self.subTest(label=label):
+                self.setUp()
+                edit(self.responses[0]["data"]["NSE_FNO"]["101"])
+                result = self.observe()
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual(result["reason"], label)
+                self.assertEqual(result["attempt"], 1)
+                self.assertFalse(self.sockets)
+
+    def test_http_status_no_payload(self):
+        with patch.object(r.feed, "HTTPSConnection") as conn:
+            response = conn.return_value.getresponse.return_value
+            for status in (401, 403, 429, 500):
+                response.status = status
+                with self.assertRaises(r.feed.QuoteDenied) as err:
+                    r.feed._read("quote", "123", "private.fixture", (101, 102))
+                self.assertEqual(err.exception.public_label(), "HTTP_" + str(status))
+                response.read.assert_not_called()
+
+    def test_sanitized_reason(self):
+        self.assertEqual(r.feed.QuoteDenied("private.fixture").public_label(), "QUOTE_RESPONSE")
+
+    def test_no_diagnostic_after_success(self):
+        self.stamps = [2, 6]
+        report = self.observe()
+        self.assertEqual(report["status"], "OBSERVED")
+        self.assertNotIn("reason", report)
+        self.assertNotIn("attempt", report)
+
+    def test_second_snapshot_reason(self):
+        self.stamps = [2, 6]
+        self.responses[1] = rest(1)
+        report = self.observe()
+        self.assertEqual(report["reason"], "TIME_REGRESSION")
+        self.assertEqual(report["attempt"], 2)
