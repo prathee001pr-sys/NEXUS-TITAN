@@ -81,12 +81,17 @@ def replay(first, last, capital):
                 gross=gross, slippage=slip, fees=costs, net=net, closing=capital+net)
 
 
+def loss_stop(cash, initial, limit):
+    check(all(type(value) is int for value in (cash, initial, limit)) and 0 < limit <= initial)
+    return cash <= initial-limit
+
+
 def audit(cycles, initial, limit):
     """Rebuild cash and quantities from saved fills, then compare with quote replay."""
     cash = initial
     last = None
     for cycle in cycles:
-        check(cash > initial-limit)
+        check(not loss_stop(cash, initial, limit))
         if last is not None:
             check(validate(cycle["first"]) > validate(last))
             for k in LEGS:
@@ -104,4 +109,4 @@ def audit(cycles, initial, limit):
         check(not any(positions.values()) and cash == cycle["closing"])
         last = cycle["last"]
     return dict(cash=cash, net=cash-initial, fills=len(cycles)*8, open_units=0,
-                loss_stop=cash <= initial-limit)
+                loss_stop=loss_stop(cash, initial, limit))
