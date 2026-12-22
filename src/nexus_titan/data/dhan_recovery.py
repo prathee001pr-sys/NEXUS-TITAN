@@ -50,7 +50,9 @@ def spread_diagnostic(pair, first, second):
                 lot_per_leg=pair.lot, fees_included=False)
 
 
-def _window(ws, pair, previous, now):
+def _window(ws, pair, previous, now, diag=None):
+    diag = {} if diag is None else diag
+    diag["reason"] = "SUBSCRIBE"
     ws.send(json.dumps(dict(RequestCode=21, InstrumentCount=2, InstrumentList=[
         dict(ExchangeSegment="NSE_FNO", SecurityId=str(i)) for i in pair.ids])))
     # Retain partial progress if the transport fails before both legs finish.
@@ -58,25 +60,40 @@ def _window(ws, pair, previous, now):
     seen = dict.fromkeys(pair.ids, 0)
     opened = now()
     for _ in range(1024):
+        diag["reason"] = "RECEIVE"
         packet = ws.recv()
         if packet == "":
+            diag["reason"] = "SOCKET_CLOSED"
             raise ConnectionResetError()
+        diag["frames"] = diag.get("frames", 0) + 1
+        if type(packet) is bytes:
+            diag["bytes"] = len(packet)
+            if len(packet) >= 3:
+                diag.update(code=packet[0], declared=int.from_bytes(packet[1:3], "little"))
+        diag["reason"] = "SESSION_CLOCK"
         received = now()
+        diag["reason"] = "WINDOW_TIMEOUT"
         check(received - opened <= timedelta(seconds=15))
+        diag["reason"] = "PAIR_GAP"
         check(received - min(t.traded for t in latest.values()) <= timedelta(seconds=5))
+        diag["reason"] = "PACKET"
         tick = feed.full(packet, pair, received)
         if tick is None:
             continue
         old = latest[tick.token]
-        check(tick.traded >= old.traded and tick.volume >= old.volume)
+        diag["reason"] = "TIME_REGRESSION"
+        check(tick.traded >= old.traded)
+        diag["reason"] = "VOLUME_REGRESSION"
+        check(tick.volume >= old.volume)
         if tick.traded > old.traded and tick.volume > old.volume:
             seen[tick.token] += 1
+        diag["updates"] = list(seen.values())
         latest[tick.token] = tick
         a, b = latest.values()
         if (min(seen.values()) >= 2 and abs(a.traded-b.traded) <= timedelta(seconds=2)
                 and received-min(a.traded, b.traded) <= timedelta(seconds=5)):
             return latest, min(seen.values())
-    raise feed.MarketDataDenied("Incomplete update window")
+    raise feed.StreamDenied("INCOMPLETE_WINDOW")
 
 
 def _session(client, token, references, clock, pause, result):
@@ -109,6 +126,7 @@ def _session(client, token, references, clock, pause, result):
         snapshots = []
         retries = 0
         while len(windows) < 2:
+            result.pop("stream", None)
             result["stage"] = symbol + "_REST"
             result["attempt"] = len(windows) + retries + 1
             result["reason"] = "SESSION_WINDOW"
@@ -131,18 +149,23 @@ def _session(client, token, references, clock, pause, result):
             del result["reason"], result["attempt"]
             previous = baseline
             result["stage"] = symbol + ("_RECONNECT" if windows else "_STREAM")
+            diag = result["stream"] = dict(attempt=len(windows)+retries+1, reason="SESSION_CLOCK", frames=0)
             now()
+            diag["reason"] = "CONNECT"
             try:
                 ws = feed._socket(client, token)
                 try:
-                    previous, count = _window(ws, pair, baseline, now)
+                    previous, count = _window(ws, pair, baseline, now, diag)
+                    diag["reason"] = "CLOSE"
                 finally:
                     ws.close()
-            except (ConnectionError, TimeoutError):
+            except (ConnectionError, TimeoutError) as exc:
+                diag["reason"] += "_TIMEOUT" if isinstance(exc, TimeoutError) else "_INTERRUPTED"
                 check(retries == 0)
                 retries += 1
                 pause(2)
                 continue
+            del result["stream"]
             snapshots.append(dict(previous))
             windows.append(count)
             if len(windows) == 1:
@@ -166,6 +189,15 @@ def observe(client, token, references, *, authorized=False, clock=lambda: dateti
         result["stage"] = "INPUT"
         try:
             _session(client, token, references, clock, pause, result)
+        except feed.StreamDenied as exc:
+            label = exc.args[0] if exc.args else None
+            if "stream" in result and type(label) is str and (label in {
+                "NON_BINARY", "SHORT_HEADER", "DISCONNECT", "LENGTH_MISMATCH", "SEGMENT",
+                "CONTRACT", "UNEXPECTED_PACKET", "TRADE_DATE", "FUTURE_TRADE", "STALE_TRADE",
+                "INSUFFICIENT_SIZE", "CROSSED_BOOK", "PRICE_OR_SESSION", "INCOMPLETE_WINDOW",
+                "HANDSHAKE",
+            } or re.fullmatch(r"DISCONNECT_80[5-9]|HANDSHAKE_[1-5][0-9]{2}", label)):
+                result["stream"]["reason"] = label
         except feed.QuoteDenied as exc:
             if result["stage"].endswith("_REST"):
                 result["reason"] = exc.public_label()
@@ -206,6 +238,8 @@ def main():
               row["diagnostic"]["gross_paise"])
         print(row["symbol"], row["expiry"], row["strike"], row["as_of"],
               "CE/PE updates", row["updates"], "retries", row["retries"], "RECONNECT PASS")
+    if "stream" in report:
+        print("STREAM CHECK", json.dumps(report["stream"], separators=(",", ":")))
     if "reason" in report:
         print("REST CHECK", report["attempt"], report["reason"])
     print("TITAN FEED", report["status"], report["stage"], "| 0 orders | disconnected")
