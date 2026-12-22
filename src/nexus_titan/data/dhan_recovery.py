@@ -36,16 +36,34 @@ def nearest(raw, day, symbol, spot):
     return feed.resolve(raw, day, symbol, expiry, strike)
 
 
+def spread_diagnostic(pair, first, second):
+    """Compare visible asks and later bids. No fills, position or fee assumptions."""
+    check(set(first) == set(second) == set(pair.ids))
+    cost = proceeds = 0
+    for key in pair.ids:
+        a, b = first[key], second[key]
+        check(a.token == b.token == key and a.traded < b.traded and a.volume < b.volume)
+        check(min(a.sell_qty, b.buy_qty) >= pair.lot)
+        cost += a.ask * pair.lot
+        proceeds += b.bid * pair.lot
+    return dict(ask_paise=cost, bid_paise=proceeds, gross_paise=proceeds-cost,
+                lot_per_leg=pair.lot, fees_included=False)
+
+
 def _window(ws, pair, previous, now):
     ws.send(json.dumps(dict(RequestCode=21, InstrumentCount=2, InstrumentList=[
         dict(ExchangeSegment="NSE_FNO", SecurityId=str(i)) for i in pair.ids])))
-    latest = dict(previous)
+    # Retain partial progress if the transport fails before both legs finish.
+    latest = previous
     seen = dict.fromkeys(pair.ids, 0)
+    opened = now()
     for _ in range(1024):
         packet = ws.recv()
         if packet == "":
             raise ConnectionResetError()
         received = now()
+        check(received - opened <= timedelta(seconds=15))
+        check(received - min(t.traded for t in latest.values()) <= timedelta(seconds=5))
         tick = feed.full(packet, pair, received)
         if tick is None:
             continue
@@ -88,6 +106,7 @@ def _session(client, token, references, clock, pause, result):
         pair = nearest(raw, start.date(), symbol, spot)
         previous = None
         windows = []
+        snapshots = []
         retries = 0
         while len(windows) < 2:
             result["stage"] = symbol + "_REST"
@@ -98,6 +117,7 @@ def _session(client, token, references, clock, pause, result):
             if previous:
                 for k, tick in baseline.items():
                     check(tick.traded >= previous[k].traded and tick.volume >= previous[k].volume)
+            previous = baseline
             result["stage"] = symbol + ("_RECONNECT" if windows else "_STREAM")
             now()
             try:
@@ -111,12 +131,14 @@ def _session(client, token, references, clock, pause, result):
                 retries += 1
                 pause(2)
                 continue
+            snapshots.append(dict(previous))
             windows.append(count)
             if len(windows) == 1:
                 pause(2)
         stamp = now()
         result["pairs"].append(dict(symbol=symbol, expiry=pair.expiry.isoformat(),
                                     strike=str(pair.strike), as_of=stamp.isoformat(),
+                                    diagnostic=spread_diagnostic(pair, *snapshots),
                                     updates=windows, retries=retries, reconnect_verified=True))
         if len(result["pairs"]) < len(references):
             pause(2)
@@ -162,6 +184,8 @@ def main():
         print("CANCELLED")
         return 2
     for row in report["pairs"]:
+        print(row["symbol"], "one lot per leg, hypothetical gross paise before fees",
+              row["diagnostic"]["gross_paise"])
         print(row["symbol"], row["expiry"], row["strike"], row["as_of"],
               "CE/PE updates", row["updates"], "retries", row["retries"], "RECONNECT PASS")
     print("TITAN FEED", report["status"], report["stage"], "| 0 orders | disconnected")

@@ -168,3 +168,56 @@ class Observation(TestCase):
     def test_redacted(self):
         self.windows[0] = [ValueError("private.fixture")]
         self.assertEqual(self.observe()["pairs"], [])
+
+    def test_partial_stream_cannot_rewind_after_timeout(self):
+        self.windows.insert(0, [packet(101, 1), TimeoutError()])
+        self.responses.insert(0, rest(0))
+        self.stamps = [2, 2, 6]
+        self.assertEqual(self.observe()["stage"], "NIFTY_REST")
+        self.assertEqual(len(self.sockets), 1)
+
+    def test_partial_reconnect_cannot_rewind_volume(self):
+        self.windows.insert(1, [packet(102, 5), ConnectionResetError()])
+        self.responses.append(rest(5))
+        self.responses[-1]["data"]["NSE_FNO"]["102"]["volume"] = 104
+        self.stamps = [2, 6, 6]
+        self.assertEqual(self.observe()["stage"], "NIFTY_REST")
+        self.assertEqual(len(self.sockets), 2)
+
+    def test_partial_retry_requires_two_new_updates(self):
+        self.windows = [[packet(101, 1), TimeoutError()], frames(2), frames(6)]
+        self.responses = [rest(0), rest(2), rest(6)]
+        self.stamps = [2, 4, 8]
+        row = self.observe()["pairs"][0]
+        self.assertEqual(row["updates"], [2, 2])
+        self.assertEqual(row["retries"], 1)
+
+    def test_spread_cost(self):
+        self.stamps = [2, 6]
+        row = self.observe()["pairs"][0]
+        self.assertEqual(row["diagnostic"], dict(ask_paise=200100, bid_paise=199900,
+                         gross_paise=-200, lot_per_leg=10, fees_included=False))
+
+    def test_reprice_uses_exit_bid(self):
+        self.stamps = [2, 6]
+        self.windows[1][-1] = packet(102, 6, price=101)
+        self.assertEqual(self.observe()["pairs"][0]["diagnostic"]["gross_paise"], 800)
+
+    def test_stale_gap_before_fresh_pair(self):
+        pair = r.nearest(MASTER, START.date(), "NIFTY", 24000)
+        baseline = r.feed.rest(rest(0), pair, at(0))
+        ws = Mock()
+        ws.recv.side_effect = frames(4)
+        with self.assertRaises(ValueError):
+            r._window(ws, pair, baseline, iter([at(0), at(6), at(6), at(6), at(6)]).__next__)
+        self.assertEqual(ws.recv.call_count, 1)
+
+    def test_failure_second_index_blocks_overall(self):
+        self.ref["BANKNIFTY"] = 63000
+        self.responses.append(rest(8, 200))
+        self.stamps = [2, 6, 10]
+        self.windows.append([packet(101, 9)])
+        report = self.observe()
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["stage"], "BANKNIFTY_STREAM")
+        self.assertEqual(len(report["pairs"]), 1)
