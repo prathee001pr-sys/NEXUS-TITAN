@@ -36,6 +36,14 @@ def delay_fields(info):
     return {"delay": info}
 
 
+def gap_fields(report):
+    if "gap" not in report:
+        return {}
+    label = report["gap"]
+    check(label in {cause+"_"+leg for cause in ("AGE", "PACKET", "UPDATES", "SKEW") for leg in m.book.LEGS})
+    return {"gap": label}
+
+
 class Journal:
     def __init__(self, directory):
         self.root = directory
@@ -67,6 +75,7 @@ class Journal:
         self.sim.pause()
         row = self.sim.summary("PAUSED_"+report["stage"])
         row.update(delay_fields(report.get("delay")))
+        row.update(gap_fields(report))
         self.write("PAUSE", row)
 
     def finish(self, report):
@@ -74,6 +83,7 @@ class Journal:
         row = self.sim.summary("UNRESOLVED" if self.sim.position else report["status"])
         row.update(stage=report["stage"], retries=report["retries"], reason=report.get("reason"))
         row.update(delay_fields(report.get("delay")))
+        row.update(gap_fields(report))
         self.write("END", row)
         self.db.close()
 
@@ -116,6 +126,8 @@ def read(directory, audit=False):
                     check(r["action"] in ("HALTED", "BLOCKED", "STOPPED", "UNRESOLVED"))
                     check((r["action"] == "UNRESOLVED") == bool(units))
                 expected = sim.summary(r["action"])
+                if kind in ("PAUSE", "END"):
+                    expected.update(gap_fields(r))
                 if ended or r["action"] == "PAUSED_REST_WAIT":
                     expected.update(delay_fields(r.get("delay")))
                 if ended:
@@ -181,6 +193,8 @@ def status(root, audit=False):
     if running and age is not None and not 0 <= age <= 5:
         label = "STALE | CHECK FEED"
     print("REPLAY AUDIT PASS" if audit else label, r["action"], r.get("stage",""),r.get("reason") or "")
+    if "gap" in r:
+        print("Stream gap", gap_fields(r)["gap"])
     if "delay" in r:
         d = delay_fields(r["delay"])["delay"]
         print("REST", d["reason"], d["leg"], d["ms"], "ms | attempt", d["attempt"], "of 6")
@@ -191,6 +205,16 @@ def status(root, audit=False):
     print("INR cash", f"{r['cash']/100:.2f}", "net", "unknown" if r["net"] is None else f"{r['net']/100:.2f}",
           "fees", f"{r['fees']/100:.2f}", "| 0 broker orders")
     print("Next bid higher / signals", {k:(v["higher"], v["calls"]) for k,v in r["scores"].items()})
+
+
+def check_retry(previous, last):
+    check(last["action"] == "BLOCKED" and not (previous/"STOP").exists())
+    if last["samples"]:
+        check(last["stage"] == "STALE_GAP" and last == read(previous, True))
+        check(last["closed"] == 0 and not last["position"] and not last["pending"] and not last["halted"])
+        check(last["cash"] == last["equity"] == m.INITIAL and last["fees"] == 0)
+    else:
+        check(last["cash"] == m.INITIAL and last["fees"] == last["closed"] == 0)
 
 
 def launch(root):
@@ -207,9 +231,9 @@ def launch(root):
             last = read(previous)
             check("stage" in last and not last["position"] and not last["halted"])
             if previous == directory:
-                check(last["action"] == "BLOCKED" and not last["samples"] and not (previous/"STOP").exists())
-                print("Retry after failed startup without any samples.")
-            if last["samples"]:
+                check_retry(previous, last)
+                print("Retry after blocked session without fills. Previous journal will be archived.")
+            elif last["samples"]:
                 read(previous, True)
         retry = directory.exists()
         if retry:
