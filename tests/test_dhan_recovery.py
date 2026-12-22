@@ -364,3 +364,55 @@ class Observation(TestCase):
         out = self.observe()
         self.assertEqual(out["status"], "OBSERVED")
         self.assertNotIn("stream", out)
+
+    def test_oi_interleaved_on_both_connections_and_indices(self):
+        from struct import pack
+        self.stamps = [2, 6, 10, 14]
+        self.ref["BANKNIFTY"] = 63000
+        self.responses += [rest(8, 200), rest(12, 200)]
+        self.windows += [frames(8, 200), frames(12, 200)]
+        for index, window in enumerate(self.windows):
+            base = 100 if index < 2 else 200
+            window.insert(1, pack("<BHBII", 5, 12, 2, base+1, 9600))
+            window.insert(3, pack("<BHBII", 5, 12, 2, base+2, 0))
+        report = self.observe()
+        self.assertEqual(report["status"], "OBSERVED")
+        self.assertEqual([p["updates"] for p in report["pairs"]], [[2, 2], [2, 2]])
+
+    def test_oi_never_substitutes_for_missing_leg(self):
+        from struct import pack
+        self.windows[0] = [packet(101, 1), pack("<BHBII", 5, 12, 2, 102, 15),
+                           packet(101, 2), pack("<BHBII", 5, 12, 2, 102, 30)] + [
+                           pack("<BHBII", 5, 12, 2, 102, 50)] * 1020
+        out = self.observe()
+        self.assertEqual(out["status"], "BLOCKED")
+        self.assertEqual(out["stream"]["reason"], "INCOMPLETE_WINDOW")
+        self.assertEqual(out["stream"]["updates"], [2, 0])
+
+    def test_oi_header_validation(self):
+        from struct import pack
+        for raw, reason in [
+            (pack("<BHBII", 5, 12, 1, 101, 2), "SEGMENT"),
+            (pack("<BHBII", 5, 12, 2, 999, 2), "CONTRACT"),
+            (pack("<BHBII", 5, 16, 2, 101, 2), "LENGTH_MISMATCH"),
+            (pack("<BHBII", 5, 11, 2, 101, 2)[:-1], "UNEXPECTED_PACKET"),
+            (pack("<BHBII", 7, 12, 2, 101, 2), "UNEXPECTED_PACKET"),
+        ]:
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.windows[0] = [raw]
+                out = self.observe()
+                self.assertEqual(out["status"], "BLOCKED")
+                self.assertEqual(out["stream"]["reason"], reason)
+
+    def test_oi_cannot_reset_pair_gap(self):
+        from struct import pack
+        pair = r.nearest(MASTER, START.date(), "NIFTY", 24000)
+        baseline = r.feed.rest(rest(0), pair, at(0))
+        ws = Mock()
+        ws.recv.return_value = pack("<BHBII", 5, 12, 2, 101, 123)
+        diag = {}
+        with self.assertRaises(ValueError):
+            r._window(ws, pair, baseline, iter([at(0), at(4), at(6)]).__next__, diag)
+        self.assertEqual(diag["reason"], "PAIR_GAP")
+        self.assertEqual(baseline, r.feed.rest(rest(0), pair, at(0)))
