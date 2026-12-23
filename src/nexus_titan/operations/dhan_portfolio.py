@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from zlib import crc32
 
 from nexus_titan.operations import dhan_strategy as s
+from nexus_titan.operations import dhan_exit_lab as lab
 from nexus_titan.operations.dhan_study import context
 from nexus_titan.data.dhan_readonly import check
 
@@ -22,7 +23,14 @@ RULES = {
 
 class Account:
     def __init__(self, name):
-        self.filter, self.limit, self.adaptive, self.extra = RULES[name]
+        self.name = name
+        self.paths = []
+        if name in lab.EXPERIMENTS:
+            self.filter = "combined" if name=="selective" else None
+            self.limit, self.adaptive = 8, False
+            self.extra = 5 if name=="protect_stress" else 0
+        else:
+            self.filter, self.limit, self.adaptive, self.extra = RULES[name]
         self.cash = self.peak = self.equity = s.INITIAL
         self.fees = self.dd = self.rejected = self.missing = 0
         self.pending = self.position = self.cooldown = None
@@ -39,7 +47,7 @@ class Account:
         self.dd = max(self.dd, self.peak-equity)
 
     def step(self, now, snap, votes, history, index):
-        if self.halted or self.invalid:
+        if self.halted or self.invalid or self.name=="flat":
             return
         rows = snap["rows"]
         if self.position:
@@ -50,9 +58,17 @@ class Account:
                 return
             fee = s.book.fee("SELL", sell, n)
             self.mark(self.cash+n*sell-fee)
+            net = self.equity-before
+            self.path.observe(net,rows[leg]["bid"])
             self.halted = s.book.loss_stop(self.equity, s.INITIAL, s.LOSS_LIMIT)
             if (self.halted or self.gap or now.time() >= s.EXIT_AT or
-                    index-opened >= self.limit or self.decay):
+                    index-opened >= self.limit or self.decay or self.path.trigger):
+                reason = ("LOSS" if self.halted else "GAP" if self.gap else
+                          "CUTOFF" if now.time()>=s.EXIT_AT else self.path.trigger or
+                          ("DECAY" if self.decay else "CAP"))
+                self.paths.append(dict(entry=opened,exit=index,leg=leg,net=net,
+                                       mfe=self.path.best,mae=self.path.worst,reason=reason,
+                                       score=self.path.score,band=self.path.band))
                 self.cash = self.equity
                 self.fees += fee
                 self.trades.append((opened,index,leg,self.cash-before))
@@ -60,6 +76,8 @@ class Account:
                 self.gap = self.decay = False
                 self.cooldown = now+timedelta(seconds=60)
             else:
+                # A decision at this observation is executable only on a later quote.
+                self.path.trigger = self.path.signal(self.name,net)
                 self.decay = self.adaptive and not votes.get(leg,{}).get("candidate",False)
             return
         if (now.time() >= s.ENTRY_END or len(self.trades) >= s.MAX_TRADES or
@@ -98,6 +116,7 @@ class Account:
             if not flag or info["change_paise"][0] < self.cash-equity:
                 self.rejected += 1
                 return
+        self.path = lab.Path(history,now,dict(leg=leg,units=n,price=buy,fee=fee),q,equity-self.cash)
         self.position = (leg,n,index,self.cash)
         self.cash -= debit
         self.fees += fee
@@ -117,7 +136,7 @@ class Account:
 
 class Replay:
     def __init__(self):
-        self.accounts = {name:Account(name) for name in RULES}
+        self.accounts = {name:Account(name) for name in (*RULES,*lab.EXPERIMENTS)}
         self.index = 0
         self.history = deque(maxlen=8192)
 
@@ -141,7 +160,7 @@ class Replay:
         self.history.append((now,snap))
 
     def finish(self, final, drawdown):
-        rows = {name:a.result() for name,a in self.accounts.items()}
+        rows = lab.classify(self.accounts)
         ref = rows["reference"]
         check(ref["valid"] and ref["net"]==final["net"] and ref["drawdown"]==drawdown)
         return rows
@@ -160,19 +179,23 @@ def receipt(row):
 
 def summary(days):
     """Compare on common eligible dates only. Daily budgets reset independently."""
-    shared = [r for r in days if all(v["valid"] for v in r["portfolios"].values())]
+    shared = [r for r in days if all(r["portfolios"][k]["valid"] for k in RULES)]
     totals = {}
     for name in RULES:
         rows = [r["portfolios"][name] for r in shared]
         totals[name] = dict(net=sum(t["net"] for t in rows), trades=sum(t["closed"] for t in rows),
                             days_with_trades=sum(bool(t["closed"]) for t in rows))
-    return dict(common=len(shared),excluded=len(days)-len(shared),totals=totals,promotion=False)
+    risk = [r for r in days if all(r["portfolios"][k]["valid"] for k in lab.REPORT)]
+    risk_totals = {k:dict(net=sum(r["portfolios"][k]["net"] for r in risk),
+                          trades=sum(r["portfolios"][k]["closed"] for r in risk)) for k in lab.REPORT}
+    return dict(risk_days=len(risk),risk_totals=risk_totals,common=len(shared),excluded=len(days)-len(shared),totals=totals,promotion=False)
 
 
 def display(latest,history):
     print("TITAN 283 | independent daily accounts | research only")
     print("Reference matched every quote | INR after simulated costs")
-    for name,r in latest["portfolios"].items():
+    for name in RULES:
+        r = latest["portfolios"][name]
         if not r["valid"]:
             print(name,"UNRESOLVED | excluded")
             continue
@@ -186,3 +209,4 @@ def display(latest,history):
             print(name,r["trades"],"trades",r["days_with_trades"],"active days",f"net={r['net']/100:.2f}")
     print("No strategy promotion | copy only T283 for Android")
     print(receipt(latest))
+    lab.display(latest,history)
