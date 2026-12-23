@@ -26,6 +26,7 @@ def evaluate(directory):
     legs = {key: {name: counter() for name in roles} for key in book.LEGS}
     last = None
     details = dict(quote=0, risk=0, reconnect=0, gaps={})
+    faults = {}
     pauses = vetoes = wins = drawdown = 0
     peak = INITIAL
     with closing(sqlite3.connect((directory/"events.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
@@ -39,6 +40,12 @@ def evaluate(directory):
             if kind == "PAUSE" and "gap" in r and r["action"] != "PAUSED_RECONNECT":
                 key = r["gap"]
                 details["gaps"][key] = details["gaps"].get(key, 0) + 1
+                if "delta" in r:
+                    d = r["delta"]
+                    bucket = faults.setdefault(d["source"]+"_"+key, dict(events=0, min_seconds=0, min_volume=0))
+                    bucket["events"] += 1
+                    for axis in ("seconds", "volume"):
+                        bucket["min_"+axis] = min(bucket["min_"+axis], d[axis])
             vetoes += r["action"] in ("VETO_RISK", "VETO_QUOTE")
             wins += (r["fill"] or {}).get("pnl", 0) > 0
             if r["equity"] is not None:
@@ -66,7 +73,7 @@ def evaluate(directory):
     complete = final["action"] == "STOPPED" and final["stage"] == "SESSION_END"
     return dict(as_of=final["as_of"], action=final["action"], samples=final["samples"],
                 closed=final["closed"], net=final["net"], fees=final["fees"], wins=wins,
-                details=details, pauses=pauses, vetoes=vetoes, drawdown=drawdown, scores=scores, legs=legs,
+                faults=faults, details=details, pauses=pauses, vetoes=vetoes, drawdown=drawdown, scores=scores, legs=legs,
                 eligible=complete and scores["baseline"]["calls"] > 0,
                 promotion=False, simulation_only=True, broker_orders=0)
 
@@ -112,6 +119,8 @@ def main():
     print(latest["as_of"], latest["action"], "samples", latest["samples"],
           "closed", latest["closed"], "net INR", f"{latest['net']/100:.2f}")
     print("Vetoes and pause events", watch.encode(latest["details"]))
+    print("Regressions by source and leg", watch.encode(latest["faults"]) if latest["faults"] else "no delta records")
+    print("Next bid by leg", watch.encode(latest["legs"]))
     print("EVOLVE research | session-end journals with labels only | next bid higher, not returns")
     print(watch.encode(history))
     print("Android Review | copy only the T277 line")

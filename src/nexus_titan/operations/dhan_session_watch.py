@@ -38,10 +38,21 @@ def delay_fields(info):
 
 def gap_fields(report):
     if "gap" not in report:
+        check("delta" not in report)
         return {}
     label = report["gap"]
     check(label in {cause+"_"+leg for cause in ("AGE", "PACKET", "UPDATES", "SKEW", "TIME", "VOLUME", "BOTH") for leg in m.book.LEGS})
-    return {"gap": label}
+    if "delta" not in report:
+        return {"gap": label}
+    d = report["delta"]
+    check(type(d) is dict and set(d) == {"seconds", "volume", "source"})
+    stage = report.get("action", "PAUSED_"+report.get("stage", ""))
+    check((stage, d["source"]) in (("PAUSED_REGRESSION","WS"), ("PAUSED_REST_WAIT","REST")))
+    t, v = d["seconds"], d["volume"]
+    check(type(t) is int and abs(t) < 86400 and type(v) is int and abs(v) < 2**32)
+    check(t < 0 or v < 0)
+    check(label.split("_")[0] == ("BOTH" if t < 0 and v < 0 else "TIME" if t < 0 else "VOLUME"))
+    return {"gap": label, "delta": d}
 
 
 class Journal:
