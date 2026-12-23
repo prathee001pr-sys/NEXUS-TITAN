@@ -79,9 +79,46 @@ class GapTests(TestCase):
 
     def test_reconnect_on_third(self):
         with self.assertRaises(TimeoutError):
-            self.capture([packet(202,2)]+[packet(202,1)]*3)
+            self.capture([packet(202,i) for i in (3,2,1,0)])
         self.assertEqual(self.report["gap"],"BOTH_BANKNIFTY_PE")
-        self.assertEqual(self.latest[202].traded,at(2))
+        self.assertEqual(self.latest[202].traded,at(3))
+
+    def test_repeated_fault_requires_two_new_confirmations(self):
+        bad = packet(202,0)
+        snap = self.capture(stream(0)[:4]+[bad]*10+stream(1)[:4]+[packet(202,1)]*5+stream(2))
+        self.assertEqual(snap["received"],at(4).isoformat())
+        self.assertEqual(len(self.events),2)
+
+    def test_same_fault_resets_other_legs(self):
+        bad = packet(202,0)
+        snap = self.capture(stream(0)[:4]+[bad]*4+stream(1)[:3]+[bad]+stream(2))
+        self.assertEqual(snap["received"],at(4).isoformat())
+        self.assertEqual(len(self.events),1)
+        self.assertEqual(self.events[0]["delta"],dict(source="WS",seconds=-1,volume=-1))
+
+    def test_rest_atomic_retry(self):
+        from unittest.mock import patch
+        pairs = list(dict.fromkeys(self.mapping.values()))
+        raw = baseline(1)
+        raw["data"]["NSE_FNO"]["102"]["volume"] = 99
+        with patch.object(m.feed,"_read",side_effect=[raw,baseline(2)]):
+            got=m.baseline("123","fixture",pairs,self.latest,lambda:at(2),lambda n:None,
+                           self.events.append,{},retry=True)
+        self.assertEqual(self.events[0]["gap"],"VOLUME_NIFTY_PE")
+        self.assertEqual(self.events[0]["delta"],dict(source="REST",seconds=1,volume=-1))
+        self.assertTrue(all(t.volume==102 for t in got.values()))
+        self.assertTrue(all(t.volume==100 for t in self.latest.values()))
+
+    def test_rest_exhaustion(self):
+        from unittest.mock import patch
+        pairs = list(dict.fromkeys(self.mapping.values()))
+        raw = baseline(1)
+        raw["data"]["NSE_FNO"]["102"]["volume"] = 99
+        with patch.object(m.feed,"_read",return_value=raw) as read, self.assertRaises(ValueError):
+            m.baseline("123","fixture",pairs,self.latest,lambda:at(2),lambda n:None,
+                       self.events.append,self.report,retry=True)
+        self.assertEqual(read.call_count,6)
+        self.assertEqual(self.report["stage"],"REGRESSION")
 
     def test_duplicate_does_not_advance(self):
         snap=self.capture(stream(0)[:4]*3+stream(1))
@@ -134,6 +171,18 @@ class RetryTests(TestCase):
         self.assertEqual(row["scores"]["depth"]["calls"],0)
         self.assertEqual(row["cash"],w.m.INITIAL)
 
+    def test_delta_replay(self):
+        self.j.observe(sample(1))
+        self.j.publish(dict(stage="REST_WAIT",gap="VOLUME_NIFTY_PE",
+                            delta=dict(source="REST",seconds=1,volume=-9)))
+        self.j.finish(dict(status="BLOCKED",stage="REGRESSION",retries=2))
+        self.assertEqual(w.read(self.root, True)["samples"],1)
+
+    def test_bad_delta(self):
+        for value in (True,0,1,-2**32):
+            self.assertRaises(ValueError,w.gap_fields,dict(stage="REGRESSION",gap="VOLUME_NIFTY_CE",
+                              delta=dict(source="WS",seconds=0,volume=value)))
+
     def test_owner_case(self):
         row = self.end()
         w.check_retry(self.root,row)
@@ -173,7 +222,7 @@ class Reconnect(TestCase):
         profile = dict(dhanClientId="123",tokenValidity="22/12/2026 09:00",
                        dataPlan="Active",dataValidity="2027-01-01")
         a,b = Mock(),Mock()
-        a.recv.side_effect = [packet(202,2)]+[packet(202,1)]*3
+        a.recv.side_effect = [packet(202,i) for i in (3,2,1,0)]
         b.recv.side_effect = stream(4)+[KeyboardInterrupt()]
         with TemporaryDirectory() as directory, patch.object(m.feed,"_read",side_effect=[
                 profile,MASTER,baseline(0),profile,baseline(4)]) as read, patch.object(

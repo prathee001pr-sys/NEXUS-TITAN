@@ -76,7 +76,9 @@ class Recovery(TestCase):
 
     def test_no_rewind(self):
         self.latest = self.wait([baseline(6)])
-        self.assertRaises(ValueError,self.wait,[baseline(0),baseline(5)])
+        result = self.wait([baseline(0),baseline(5),baseline(10)])
+        self.assertTrue(all(item.traded==at(10) for item in result.values()))
+        self.assertEqual(self.events[-1]["gap"],"BOTH_NIFTY_CE")
         self.assertTrue(all(item.traded==at(6) for item in self.latest.values()))
 
     def test_end_to_end(self):

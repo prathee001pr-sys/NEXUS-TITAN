@@ -31,11 +31,20 @@ def save(path, report):
         Path(temp).unlink(missing_ok=True)
 
 
+def regression(old, tick, name, source):
+    seconds = (tick.traded-old.traded)//timedelta(seconds=1)
+    volume = tick.volume-old.volume
+    if seconds >= 0 and volume >= 0:
+        return None
+    cause = "BOTH" if seconds < 0 and volume < 0 else "TIME" if seconds < 0 else "VOLUME"
+    return dict(gap=cause+"_"+name, delta=dict(source=source, seconds=seconds, volume=volume))
+
+
 def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
     seen = dict.fromkeys(mapping, 0)
     opened = now()
     recovering = False
-    regressions = 0
+    regressions = set()
     names = {k: pair.symbol+("_CE" if pair.ids[0] == k else "_PE") for k, pair in mapping.items()}
 
     def gap(key, cause):
@@ -86,19 +95,20 @@ def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
             continue
         old = latest[key]
         report["stage"] = "REGRESSION"
-        older = tick.traded < old.traded
-        lower = tick.volume < old.volume
-        if older or lower:
+        fault = regression(old, tick, names[key], "WS")
+        if fault:
             check(on_gap is not None)
-            # Keep the last accepted watermark. Invalidate all four confirmations.
-            regressions += 1
+            # Even repeated bad packets invalidate all confirmations. Count only
+            # distinct offending pairs against the same accepted watermark.
             seen.update(dict.fromkeys(mapping, 0))
             recovering = True
-            why = "BOTH" if older and lower else "TIME" if older else "VOLUME"
-            report["gap"] = why+"_"+names[key]
-            on_gap(dict(report, status="PAUSED"))
-            if regressions >= 3:
-                raise TimeoutError()
+            report["gap"] = fault["gap"]
+            identity = (key, old.traded, old.volume, tick.traded, tick.volume)
+            if identity not in regressions:
+                regressions.add(identity)
+                on_gap(dict(report, status="PAUSED", **fault))
+                if len(regressions) >= 3:
+                    raise TimeoutError()
             continue
         if tick.traded == old.traded and tick.volume == old.volume:
             continue
@@ -160,14 +170,27 @@ def baseline(client, token, pairs, latest, now, pause, publish, out, *, retry):
                 now()
             continue
         candidate = {}
+        fault = None
         for pair in pairs:
             subset = {str(k): rows[str(k)] for k in pair.ids}
             base = feed.rest(dict(status="success", data={"NSE_FNO": subset}), pair, stamp)
             for key, tick in base.items():
                 if key in latest:
-                    check(tick.traded >= latest[key].traded and tick.volume >= latest[key].volume)
+                    name = pair.symbol + ("_CE" if key == pair.ids[0] else "_PE")
+                    fault = fault or regression(latest[key], tick, name, "REST")
                 candidate[key] = tick
         book.validate(book.capture(pairs, candidate, stamp))
+        if fault:
+            if not retry:
+                raise ValueError()
+            publish(dict(out, stage="REST_WAIT", status="PAUSED", **fault))
+            if attempt == 6:
+                out.update(stage="REGRESSION", gap=fault["gap"])
+                raise ValueError()
+            for _ in range(2):
+                pause(1)
+                now()
+            continue
         out.pop("delay", None)
         return candidate
 
@@ -298,7 +321,8 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
             except (ConnectionError, TimeoutError):
                 check(out["retries"] < 2)
                 out["retries"] += 1
-                publish(dict(out, status="PAUSED"))
+                if out["stage"] != "REGRESSION":
+                    publish(dict(out, status="PAUSED"))
             out["stage"] = "RECONNECT"
             publish(dict(out, status="PAUSED"))
             pause(2)
