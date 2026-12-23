@@ -65,7 +65,36 @@ class GapTests(TestCase):
         self.assertRaises(ValueError,self.capture,[packet(999,7)])
 
     def test_regression(self):
-        self.assertRaises(ValueError,self.capture,[packet(101,7),packet(101,6)])
+        with self.assertRaises(TimeoutError):
+            self.capture([packet(101,7),packet(101,6),TimeoutError()])
+        self.assertEqual(self.latest[101].traded,at(7))
+        self.assertEqual(self.events[-1]["gap"],"BOTH_NIFTY_CE")
+
+    def test_recover_each_leg(self):
+        for key in self.mapping:
+            self.setUp()
+            result=self.capture(stream(0)[:4]+[packet(key,0)]+stream(1))
+            self.assertEqual(result["received"],at(3).isoformat())
+            self.assertEqual(self.events[0]["stage"],"REGRESSION")
+
+    def test_reconnect_on_third(self):
+        with self.assertRaises(TimeoutError):
+            self.capture([packet(202,2)]+[packet(202,1)]*3)
+        self.assertEqual(self.report["gap"],"BOTH_BANKNIFTY_PE")
+        self.assertEqual(self.latest[202].traded,at(2))
+
+    def test_duplicate_does_not_advance(self):
+        snap=self.capture(stream(0)[:4]*3+stream(1))
+        self.assertEqual(snap["received"],at(2).isoformat())
+        self.assertEqual(self.ws.recv.call_count,16)
+
+    def test_watermark_axes(self):
+        for volume,second,label in [(100,2,"VOLUME"),(102,0,"TIME")]:
+            self.setUp()
+            raw=bytearray(packet(202,second))
+            raw[22:26]=volume.to_bytes(4,"little")
+            self.capture([packet(202,1),bytes(raw)]+stream(2),start=2)
+            self.assertEqual(self.events[-1]["gap"],label+"_BANKNIFTY_PE")
 
     def test_only_known_gap_labels(self):
         self.assertRaises(ValueError,w.gap_fields,dict(gap="private.fixture"))
@@ -84,6 +113,26 @@ class RetryTests(TestCase):
         self.j.publish(dict(stage="STALE_GAP",gap="AGE_BANKNIFTY_PE"))
         self.j.finish(dict(status="BLOCKED",stage="STALE_GAP",retries=2))
         return w.read(self.root)
+
+    def test_legacy_regression(self):
+        from nexus_titan.operations import dhan_pulse
+        for i in range(1,70):
+            self.j.observe(sample(i,rising=()))
+        self.j.finish(dict(status="BLOCKED",stage="REGRESSION",retries=1,gap="AGE_BANKNIFTY_PE"))
+        row=w.read(self.root,True)
+        w.check_retry(self.root,row)
+        x=dhan_pulse.project(row,False,False,at(140))
+        self.assertEqual((x["cause"],x["gap"]),("REGRESSION","AGE_BANKNIFTY_PE"))
+
+    def test_regression_pause_replay(self):
+        for i in range(1,4):
+            self.j.observe(sample(i))
+        self.j.publish(dict(stage="REGRESSION",gap="TIME_NIFTY_PE"))
+        self.j.observe(sample(4))
+        self.j.finish(dict(status="BLOCKED",stage="REGRESSION",retries=2))
+        row=w.read(self.root,True)
+        self.assertEqual(row["scores"]["depth"]["calls"],0)
+        self.assertEqual(row["cash"],w.m.INITIAL)
 
     def test_owner_case(self):
         row = self.end()
@@ -116,3 +165,23 @@ class RetryTests(TestCase):
         self.assertFalse(self.j.sim.position)
         self.j.finish(dict(status="HALTED",stage="EMERGENCY",retries=0))
         self.assertEqual(w.read(self.root,True)["closed"],0)
+
+
+class Reconnect(TestCase):
+    def test_repeated_regression_reauthenticates(self):
+        from unittest.mock import patch
+        profile = dict(dhanClientId="123",tokenValidity="22/12/2026 09:00",
+                       dataPlan="Active",dataValidity="2027-01-01")
+        a,b = Mock(),Mock()
+        a.recv.side_effect = [packet(202,2)]+[packet(202,1)]*3
+        b.recv.side_effect = stream(4)+[KeyboardInterrupt()]
+        with TemporaryDirectory() as directory, patch.object(m.feed,"_read",side_effect=[
+                profile,MASTER,baseline(0),profile,baseline(4)]) as read, patch.object(
+                m.feed,"_socket",side_effect=[a,b]):
+            w.worker(Path(directory),"123","fixture",dict(NIFTY=24000,BANKNIFTY=63000),
+                     clock=lambda:at(4+(b.recv.call_count+3)//4), pause=lambda n:None)
+            r=w.read(Path(directory),True)
+            self.assertEqual((r["samples"],r["retries"],r["broker_orders_transmitted"]),(2,1,0))
+            self.assertEqual([c.args[0] for c in read.call_args_list],["profile","master","quote","profile","quote"])
+            a.close.assert_called_once()
+            b.close.assert_called_once()

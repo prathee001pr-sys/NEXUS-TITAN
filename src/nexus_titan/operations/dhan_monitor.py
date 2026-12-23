@@ -35,6 +35,7 @@ def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
     seen = dict.fromkeys(mapping, 0)
     opened = now()
     recovering = False
+    regressions = 0
     names = {k: pair.symbol+("_CE" if pair.ids[0] == k else "_PE") for k, pair in mapping.items()}
 
     def gap(key, cause):
@@ -85,7 +86,23 @@ def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
             continue
         old = latest[key]
         report["stage"] = "REGRESSION"
-        check(tick.traded >= old.traded and tick.volume >= old.volume)
+        older = tick.traded < old.traded
+        lower = tick.volume < old.volume
+        if older or lower:
+            check(on_gap is not None)
+            # Keep the last accepted watermark. Invalidate all four confirmations.
+            regressions += 1
+            seen.update(dict.fromkeys(mapping, 0))
+            recovering = True
+            why = "BOTH" if older and lower else "TIME" if older else "VOLUME"
+            report["gap"] = why+"_"+names[key]
+            on_gap(dict(report, status="PAUSED"))
+            if regressions >= 3:
+                raise TimeoutError()
+            continue
+        if tick.traded == old.traded and tick.volume == old.volume:
+            continue
+        report["stage"] = "VALIDATION"
         if tick.traded > old.traded and tick.volume > old.volume:
             seen[key] += 1
         latest[key] = tick
