@@ -40,7 +40,7 @@ def gap_fields(report):
     if "gap" not in report:
         return {}
     label = report["gap"]
-    check(label in {cause+"_"+leg for cause in ("AGE", "PACKET", "UPDATES", "SKEW") for leg in m.book.LEGS})
+    check(label in {cause+"_"+leg for cause in ("AGE", "PACKET", "UPDATES", "SKEW", "TIME", "VOLUME", "BOTH") for leg in m.book.LEGS})
     return {"gap": label}
 
 
@@ -119,7 +119,7 @@ def read(directory, audit=False):
                     check(r["action"] == "STARTING")
                 elif kind == "PAUSE":
                     check(r["action"] in {"PAUSED_"+stage for stage in (
-                        "RECONNECT", "RECEIVE", "STALE_GAP", "CONNECT", "SUBSCRIBE", "FRAME", "REST_WAIT")})
+                        "REGRESSION", "RECONNECT", "RECEIVE", "STALE_GAP", "CONNECT", "SUBSCRIBE", "FRAME", "REST_WAIT")})
                 else:
                     check(kind == "END")
                     ended = True
@@ -210,7 +210,7 @@ def status(root, audit=False):
 def check_retry(previous, last):
     check(last["action"] == "BLOCKED" and not (previous/"STOP").exists())
     if last["samples"]:
-        check(last["stage"] == "STALE_GAP" and last == read(previous, True))
+        check(last["stage"] in ("STALE_GAP", "REGRESSION") and last == read(previous, True))
         check(last["closed"] == 0 and not last["position"] and not last["pending"] and not last["halted"])
         check(last["cash"] == last["equity"] == m.INITIAL and last["fees"] == 0)
     else:

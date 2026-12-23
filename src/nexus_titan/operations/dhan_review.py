@@ -25,6 +25,7 @@ def evaluate(directory):
     roles = ("baseline", *ROLES, "candidate")
     legs = {key: {name: counter() for name in roles} for key in book.LEGS}
     last = None
+    details = dict(quote=0, risk=0, reconnect=0, gaps={})
     pauses = vetoes = wins = drawdown = 0
     peak = INITIAL
     with closing(sqlite3.connect((directory/"events.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
@@ -32,6 +33,12 @@ def evaluate(directory):
             r = json.loads(saved)
             snap = json.loads(raw)
             pauses += kind == "PAUSE"
+            details["quote"] += r["action"] == "VETO_QUOTE"
+            details["risk"] += r["action"] == "VETO_RISK"
+            details["reconnect"] += r["action"] == "PAUSED_RECONNECT"
+            if kind == "PAUSE" and "gap" in r and r["action"] != "PAUSED_RECONNECT":
+                key = r["gap"]
+                details["gaps"][key] = details["gaps"].get(key, 0) + 1
             vetoes += r["action"] in ("VETO_RISK", "VETO_QUOTE")
             wins += (r["fill"] or {}).get("pnl", 0) > 0
             if r["equity"] is not None:
@@ -59,7 +66,7 @@ def evaluate(directory):
     complete = final["action"] == "STOPPED" and final["stage"] == "SESSION_END"
     return dict(as_of=final["as_of"], action=final["action"], samples=final["samples"],
                 closed=final["closed"], net=final["net"], fees=final["fees"], wins=wins,
-                pauses=pauses, vetoes=vetoes, drawdown=drawdown, scores=scores, legs=legs,
+                details=details, pauses=pauses, vetoes=vetoes, drawdown=drawdown, scores=scores, legs=legs,
                 eligible=complete and scores["baseline"]["calls"] > 0,
                 promotion=False, simulation_only=True, broker_orders=0)
 
@@ -104,6 +111,7 @@ def main():
     print("Paper only | replay passed | flat | 0 broker orders | no promotion")
     print(latest["as_of"], latest["action"], "samples", latest["samples"],
           "closed", latest["closed"], "net INR", f"{latest['net']/100:.2f}")
+    print("Vetoes and pause events", watch.encode(latest["details"]))
     print("EVOLVE research | session-end journals with labels only | next bid higher, not returns")
     print(watch.encode(history))
     print("Android Review | copy only the T277 line")

@@ -7,7 +7,8 @@ from nexus_titan.operations import dhan_session_watch as w
 from nexus_titan.data.dhan_readonly import check
 
 ENDS = {"BLOCKED", "HALTED", "STOPPED", "UNRESOLVED"}
-CAUSES = {"STALE_GAP", "PROFILE", "REAUTH", "COVERAGE_SHORT", "SESSION_EXPIRED",
+CAUSES = {"REGRESSION", "VALIDATION", "STRATEGY", "CONTRACTS", "CLOSE", "STARTUP",
+          "STALE_GAP", "PROFILE", "REAUTH", "COVERAGE_SHORT", "SESSION_EXPIRED",
           "LOSS_LIMIT", "EMERGENCY", "MANUAL", "SESSION_END", "CLOCK_INVALID",
           "REST", "RECEIVE", "CONNECT", "RECONNECT", "SUBSCRIBE", "FRAME", "REST_WAIT"}
 ACTIONS = {"WAIT", "CANDIDATE", "ENTRY", "MARK", "EXIT", "GAP_EXIT", "ENTRY_LOCKED",
@@ -64,7 +65,8 @@ def project(r, running, stop, now):
         s = r["scores"][key]
         check(count(s["higher"]) <= count(s["calls"]) <= 4*max(0, n-3))
         scores.extend([s["higher"], s["calls"]])
-    return dict(v=278, at=int(now.timestamp()*1000), sample=int(stamp.timestamp()*1000) if stamp else None,
+    detail = w.gap_fields(r).get("gap", "")
+    return dict(gap=detail, v=278, at=int(now.timestamp()*1000), sample=int(stamp.timestamp()*1000) if stamp else None,
                 state=state, cause=cause if cause in CAUSES else "", samples=n,
                 closed=count(r["closed"]), cash=cash, net=net, fees=count(r["fees"]),
                 leg=leg, units=units, pending=pending, scores=scores, orders=0, paper=True)
