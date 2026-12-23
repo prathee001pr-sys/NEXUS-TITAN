@@ -80,3 +80,55 @@ class OfflineReview(TestCase):
         db.close()
         with self.assertRaises(ValueError):
             review.review(self.root)
+
+class TradeAudit(TestCase):
+    def run_day(self, gap=False, veto=False, loss=False):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)/sample(1)["received"][:10]
+            root.mkdir()
+            j = review.watch.Journal(root)
+            try:
+                for i in range(1,9):
+                    if gap and i == 5:
+                        j.publish(dict(stage="RECONNECT"))
+                    j.observe(sample(i, rising=() if veto and i>=4 else ("NIFTY_CE",),
+                                     base=9800 if loss and i>=5 else 10000))
+                j.finish(dict(status="STOPPED",stage="SESSION_END",retries=0))
+                return review.evaluate(root)
+            finally:
+                j.db.close()
+
+    def test_roundtrip(self):
+        r = self.run_day()
+        a = r["attribution"]
+        t = a["trades"][0]
+        self.assertEqual((t["movement"], t["spread"], t["slip"], t["gross"]),(1200,100,100,1000))
+        self.assertEqual(t["net"],r["net"])
+        self.assertEqual(t["reason"],"HOLD_LIMIT")
+        self.assertEqual(a["erased_by_fees"],1)
+        self.assertEqual(a["intervals"],7)
+        self.assertEqual(a["longest_ms"],2000)
+
+    def test_gap(self):
+        self.assertEqual(self.run_day(gap=True)["attribution"]["trades"][0]["reason"],"GAP_EXIT")
+
+    def test_veto(self):
+        a = self.run_day(veto=True)["attribution"]
+        self.assertEqual(a["vetoes"],{"NIFTY_CE BID_DOWN+SIGNAL_LOST":1})
+        self.assertEqual(a["trades"],[])
+
+    def test_negative_before_fees(self):
+        a = self.run_day(loss=True)["attribution"]
+        self.assertLess(a["totals"]["gross"],0)
+        self.assertEqual(a["erased_by_fees"],0)
+
+    def test_mobile(self):
+        r = self.run_day()
+        line = review.mobile(review.receipt(r),r["attribution"])
+        self.assertTrue(line.startswith("T281~T277."))
+        self.assertNotIn("NIFTY",line)
+        self.assertEqual(len(line.split("~")),4)
+
+    def test_mismatch(self):
+        with self.assertRaises(ValueError):
+            review.Attribution().finish(dict(closed=0,fees=1,net=0),0)
