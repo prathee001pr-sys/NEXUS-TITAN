@@ -126,3 +126,36 @@ class IntelligenceTests(TestCase):
             response=conn.return_value.getresponse.return_value
             response.status=200;response.read.return_value=b'{"data":1,"data":2}'
             with self.assertRaises(Exception):a._post("chain","123","token",{})
+
+    def test_index_without_volume(self):
+        start=(NOW-timedelta(days=7)).replace(hour=0)
+        for volume in (None,[]):
+            p=sample(start)
+            p["volume"]=volume
+            out=a.candles(p,start,NOW,interval=1)
+            self.assertEqual(out["volume_status"],"NOT_PROVIDED")
+    def test_chart_gap(self):
+        start=(NOW-timedelta(days=7)).replace(hour=0)
+        p=sample(start);p["timestamp"][1]+=60
+        self.assertEqual(a.candles(p,start,NOW,interval=1)["interior_missing"],1)
+    def test_chart_diagnostics(self):
+        start=(NOW-timedelta(days=7)).replace(hour=0)
+        p=sample(start);p["timestamp"][0]=0;p["private"]="token"
+        with self.assertRaisesRegex(a.Denied,"CHART_TIMESTAMP") as caught:
+            a.checked(p,"intraday",lambda:a.candles(p,start,NOW,interval=1))
+        self.assertEqual(caught.exception.shape["timestamp"],2)
+        self.assertNotIn("token",str(caught.exception.shape))
+    def test_http_error_sanitized(self):
+        with patch.object(a,"HTTPSConnection") as conn:
+            response=conn.return_value.getresponse.return_value
+            response.status=400
+            response.read.return_value=b'{"errorCode":"DH-905","errorMessage":"secret"}'
+            with self.assertRaisesRegex(a.Denied,"HTTP_400") as caught:
+                a._post("rolling","123","token",{})
+            self.assertEqual(caught.exception.code,"DH-905")
+            self.assertNotIn("secret",str(caught.exception))
+    def test_chain_diagnostics(self):
+        p=chain();p["data"]["oc"]["24000.000000"]["pe"]=None
+        with self.assertRaisesRegex(a.Denied,"CHAIN_LEG") as caught:
+            a.checked(p,"chain",lambda:a.chain_summary(p,CSV,"NIFTY",EXPIRY,NOW))
+        self.assertEqual(caught.exception.shape,{"strikes":1,"paired_objects":0})
