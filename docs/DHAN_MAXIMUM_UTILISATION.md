@@ -36,3 +36,31 @@ does not imply that a subscription lacks a feature.
 Readiness register remains 8/12 verified (66.67%). Stage 285 offline tests are
 not an operational readiness check. Do not count blocked or partial sessions
 as complete sessions.
+
+## Stage 285 owner evidence (23 December 2026, after hours)
+
+VPS: 308/308 tests passed, 10 data requests, zero broker orders, simulator unchanged.
+Three capability checks passed schema: both index expiry lists and BANKNIFTY
+option chain. BANKNIFTY reported 440 strikes, 225 pairs with non-crossed positive
+quotes, ATM 63000, lot 30, PCR 0.8440; receipt around 21:47 IST. Snapshot
+freshness is unverified. NIFTY chain and both intraday responses remained
+SCHEMA_OR_TRANSPORT; all four expired rolling requests returned HTTP 400.
+Neither response incompatibility nor HTTP 400 proves lack of entitlement.
+
+## Stage 286
+
+Use numeric interval as sent by the official Dhan Python SDK:
+https://github.com/dhan-oss/DhanHQ-py/blob/main/src/dhanhq/_historical_data.py.
+Retain rolling near-month expiry code 1. This is a targeted compatibility
+experiment, not a verified repair. Report bounded internal schema stage labels,
+known response array lengths and DH-numeric error codes without raw error text.
+Index OHLC may be valid without volume; missing is not zero, and supplied
+index volume is not assumed to represent executable trade volume.
+
+The owner-invoked survey now saves schema-validated index OHLC arrays under a
+private owner-only history286 directory with SHA-256 filenames, no credentials,
+no raw errors, and no replacement of existing files. Archive coverage reports
+interior missing minutes and counts of 375-bar days, not proof of every exchange
+session. Raw rolling-option arrays are not archived yet; no model training or
+strategy changes until actual data and instrument semantics are verified.
+Existing sim280 process and journals remain untouched. No new readiness check.
