@@ -94,3 +94,24 @@ string securityId (SDK describes this argument as string) without changing
 the expiry code or data requirements. No claim that this resolves DH-905.
 No raw provider error text or credential exposure. Data remains local.
 VPS #288 verification pending; no strategy change or readiness increase.
+
+## Stage 289 history expansion (24 December 2026)
+
+Owner #288 output confirms schema validation and private archival of 1,875
+one-minute rows per index, 3,750 total, from 17 to 23 December, five observed
+375-minute days each and zero interior gaps. Archive filenames and SHA-256
+were displayed. Volume semantics remain unverified. BANKNIFTY chain and
+both expiry lists also passed; NIFTY chain failed LEG_ID and four expired
+rolling requests returned HTTP 400 DH-905, not resolved. Snapshot still has
+unverified freshness. No live orders.
+
+Add independent owner-only archive audit: verify file permissions, content
+hash, exact archive metadata, timestamp/OHLC schema, and overlapping rows.
+Deduplicate matching observations for reporting; detect conflicting rows and
+refuse promotion. No historical value overwritten or invented. Collect only
+84 completed calendar days (three bounded 28-day windows for both indices,
+six read requests), after successful audit and explicit HISTORY confirmation.
+Rate/auth stop; private content-addressed records. No raw error or credentials
+output. Coverage reports observed full 375-minute days, not exchange-calendar
+completeness, not strategy or paper session verification. No increase to fixed
+readiness checks. No repeated rolling request until input issue is clarified.
