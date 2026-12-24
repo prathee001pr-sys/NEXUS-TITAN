@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from test_dhan_intelligence import NOW,sample
 from nexus_titan.data.dhan_history_archive import archive_index
+from nexus_titan.data.dhan_intelligence import Denied
 
 class ArchiveTests(TestCase):
     def test_archive(self):
@@ -40,5 +41,10 @@ class ArchiveTests(TestCase):
     def test_permission(self):
         start=(NOW-timedelta(days=7)).replace(hour=0)
         with TemporaryDirectory() as d:
-            root=Path(d)/"history";root.mkdir(mode=0o755)
-            with self.assertRaises(Exception):archive_index(root,"NIFTY",sample(start),start,NOW)
+            root=Path(d)/"history";root.mkdir(mode=0o700)
+            # mkdir applies the process umask; force the intentionally unsafe fixture.
+            root.chmod(0o755)
+            self.assertEqual(root.stat().st_mode & 0o777,0o755)
+            with self.assertRaisesRegex(Denied,"ARCHIVE_FAILED"):
+                archive_index(root,"NIFTY",sample(start),start,NOW)
+            self.assertEqual(list(root.iterdir()),[])
