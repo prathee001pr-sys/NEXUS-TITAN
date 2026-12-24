@@ -7,7 +7,7 @@ from pathlib import Path
 import secrets
 import stat
 
-from nexus_titan.data.dhan_intelligence import candles, chart_data, OHLC, INDEX, Denied
+from nexus_titan.data.dhan_intelligence import candles, chart_data, OHLC, INDEX, Denied, epoch_seconds
 
 
 def archive_index(root, symbol, payload, start, end):
@@ -25,6 +25,7 @@ def archive_index(root, symbol, payload, start, end):
     record=dict(version=1,provider="DHAN",symbol=symbol,security_id=INDEX[symbol],
                 segment="IDX_I",requested_start=start.isoformat(),requested_end=end.isoformat(),
                 summary=summary, arrays={k:data[k] for k in fields}, research_only=True)
+    record["arrays"]["timestamp"]=[epoch_seconds(v) for v in data["timestamp"]]
     raw=json.dumps(record,sort_keys=True,separators=(",",":"),default=encode,allow_nan=False).encode()
     digest=sha256(raw).hexdigest()
     root=Path(root)

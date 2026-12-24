@@ -141,7 +141,7 @@ class IntelligenceTests(TestCase):
     def test_chart_diagnostics(self):
         start=(NOW-timedelta(days=7)).replace(hour=0)
         p=sample(start);p["timestamp"][0]=0;p["private"]="token"
-        with self.assertRaisesRegex(a.Denied,"CHART_TIMESTAMP") as caught:
+        with self.assertRaisesRegex(a.Denied,"TIMESTAMP_RANGE") as caught:
             a.checked(p,"intraday",lambda:a.candles(p,start,NOW,interval=1))
         self.assertEqual(caught.exception.shape["timestamp"],2)
         self.assertNotIn("token",str(caught.exception.shape))
@@ -159,3 +159,47 @@ class IntelligenceTests(TestCase):
         with self.assertRaisesRegex(a.Denied,"CHAIN_LEG") as caught:
             a.checked(p,"chain",lambda:a.chain_summary(p,CSV,"NIFTY",EXPIRY,NOW))
         self.assertEqual(caught.exception.shape,{"strikes":1,"paired_objects":0})
+
+    def test_exact_decimal_epoch(self):
+        from decimal import Decimal
+        start=(NOW-timedelta(days=7)).replace(hour=0)
+        p=sample(start)
+        expected=a.candles(p,start,NOW,interval=1)
+        p["timestamp"]=[Decimal(str(x)+".0") for x in p["timestamp"]]
+        self.assertEqual(a.candles(p,start,NOW,interval=1),expected)
+        self.assertEqual(a.shape(p,"intraday","ce")["timestamp_kinds"],{"INTEGRAL_DECIMAL":2})
+    def test_reject_bad_epoch_forms(self):
+        from decimal import Decimal
+        for value,label in ((Decimal("1760000000.1"),"TIMESTAMP_FRACTIONAL"),
+                            (1760000000000,"TIMESTAMP_RANGE"),
+                            ("1760000000","TIMESTAMP_TYPE"),(True,"TIMESTAMP_TYPE"),
+                            (Decimal("NaN"),"TIMESTAMP_RANGE")):
+            with self.subTest(value=value),self.assertRaisesRegex(a.Denied,label):
+                a.epoch_seconds(value)
+    def test_off_minute_not_rounded(self):
+        start=(NOW-timedelta(days=7)).replace(hour=0)
+        p=sample(start);p["timestamp"][0]+=1
+        with self.assertRaisesRegex(a.Denied,"TIMESTAMP_ALIGNMENT"):
+            a.candles(p,start,NOW,interval=1)
+    def test_leg_exact_decimal_count(self):
+        from decimal import Decimal
+        p=chain()
+        row=p["data"]["oc"]["24000.000000"]["ce"]
+        row["oi"]=Decimal("200.0")
+        self.assertEqual(a.chain_summary(p,CSV,"NIFTY",EXPIRY,NOW)["pcr"],"1.5000")
+        row["oi"]=Decimal("200.5")
+        with self.assertRaisesRegex(a.Denied,"LEG_OI"):
+            a.chain_summary(p,CSV,"NIFTY",EXPIRY,NOW)
+    def test_leg_specific_greek(self):
+        p=chain();p["data"]["oc"]["24000.000000"]["ce"]["greeks"]["gamma"]=-1
+        with self.assertRaisesRegex(a.Denied,"LEG_GAMMA"):
+            a.chain_summary(p,CSV,"NIFTY",EXPIRY,NOW)
+    def test_dh905_hint_is_fixed_field_name(self):
+        with patch.object(a,"HTTPSConnection") as conn:
+            response=conn.return_value.getresponse.return_value
+            response.status=400
+            response.read.return_value=b'{"errorCode":"DH-905","errorMessage":"securityId invalid. private token, unknownField"}'
+            with self.assertRaisesRegex(a.Denied,"HTTP_400") as caught:
+                a._post("rolling","123","token",{})
+            self.assertEqual(caught.exception.hints,["securityId"])
+            self.assertNotIn("private",str(caught.exception))

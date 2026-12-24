@@ -48,3 +48,15 @@ class ArchiveTests(TestCase):
             with self.assertRaisesRegex(Denied,"ARCHIVE_FAILED"):
                 archive_index(root,"NIFTY",sample(start),start,NOW)
             self.assertEqual(list(root.iterdir()),[])
+
+    def test_epoch_decimal_canonical_archive(self):
+        from decimal import Decimal
+        start=(NOW-timedelta(days=7)).replace(hour=0)
+        data=sample(start)
+        with TemporaryDirectory() as d:
+            root=Path(d)/"history"
+            first=archive_index(root,"NIFTY",data,start,NOW)
+            data["timestamp"]=[Decimal(str(v)+".0") for v in data["timestamp"]]
+            second=archive_index(root,"NIFTY",data,start,NOW)
+            self.assertEqual(first,second)
+            self.assertTrue(all(type(v) is int for v in json.loads((root/first["archive_file"]).read_bytes())["arrays"]["timestamp"]))

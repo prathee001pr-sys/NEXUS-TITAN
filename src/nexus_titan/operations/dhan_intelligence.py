@@ -25,10 +25,10 @@ def main():
         result = survey(client,token,authorized=True,archive=partial(archive_index,Path.home()/"titan-research"/"history286"))
         for key,value in sorted(result["results"].items()):
             print(key, json.dumps(value,sort_keys=True,allow_nan=False))
-        print("TITAN 286 | capability survey | no promotion | 0 broker orders")
+        print("TITAN 288 | capability survey | no promotion | 0 broker orders")
         return 0 if all(v["status"]=="PASS_SCHEMA" for v in result["results"].values()) else 2
     except (Exception,KeyboardInterrupt):
-        print("TITAN 286 | survey blocked | no broker orders")
+        print("TITAN 288 | survey blocked | no broker orders")
         return 1
 
 
