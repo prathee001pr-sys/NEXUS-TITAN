@@ -64,3 +64,13 @@ interior missing minutes and counts of 375-bar days, not proof of every exchange
 session. Raw rolling-option arrays are not archived yet; no model training or
 strategy changes until actual data and instrument semantics are verified.
 Existing sim280 process and journals remain untouched. No new readiness check.
+
+## Stage 287 setup hotfix (24 December 2026)
+
+Owner setup #286 stopped during test_permission (316/317 tests passed).
+The production archive correctly enforces 0700. The test fixture used mkdir
+0755, which becomes 0700 under the setup's umask 077. The fixture now explicitly
+chmods its temporary directory to 0755, asserts the actual mode, demands the
+specific archive rejection, and checks that no files were created. Production
+permissions and archive logic are unchanged. Run targeted regression under both
+022 and 077 before delivery. No change to readiness or account API evidence.
