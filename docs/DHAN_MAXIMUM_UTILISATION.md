@@ -74,3 +74,23 @@ chmods its temporary directory to 0755, asserts the actual mode, demands the
 specific archive rejection, and checks that no files were created. Production
 permissions and archive logic are unchanged. Run targeted regression under both
 022 and 077 before delivery. No change to readiness or account API evidence.
+
+## Stage 288 follow-up (24 December 2026)
+
+Owner #287 completed VPS installation with 317/317 tests, zero broker orders.
+Both expiry lists and BANKNIFTY option-chain snapshots passed schema again.
+Each index intraday response contained 1,875 timestamp, OHLC and volume
+elements, but timestamp validation blocked archival. NIFTY returned 315
+paired strike objects, yet at least one option leg failed strict validation.
+Four rolling responses remained HTTP 400 DH-905. None of those seven checks
+is promoted on response shape alone.
+
+Exact integral JSON Decimal epochs/counts are now accepted without rounding,
+and archived timestamps are canonical integer seconds. Non-integral, string,
+millisecond, duplicate, out-of-window and off-minute epochs remain rejected.
+Report timestamp type counts, specific failing leg field, and only fixed
+request-field names mentioned in provider error messages. For rolling, test
+string securityId (SDK describes this argument as string) without changing
+the expiry code or data requirements. No claim that this resolves DH-905.
+No raw provider error text or credential exposure. Data remains local.
+VPS #288 verification pending; no strategy change or readiness increase.

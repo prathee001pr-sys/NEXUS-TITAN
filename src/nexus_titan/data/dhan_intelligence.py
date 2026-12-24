@@ -30,7 +30,11 @@ LABELS = frozenset(("SCHEMA", "CHAIN_STATUS", "CHAIN_DATA", "CHAIN_SPOT",
                     "CHART_WINDOW", "CHART_ORDER", "CHART_PRICE",
                     "CHART_VOLUME", "CHART_ROLLING", "HTTP_ERROR",
                     "RESPONSE_SIZE", "RESPONSE_JSON", "AUTH_WINDOW",
-                    "ARCHIVE_FAILED"))
+                    "ARCHIVE_FAILED", "TIMESTAMP_TYPE", "TIMESTAMP_RANGE",
+                    "TIMESTAMP_FRACTIONAL", "TIMESTAMP_ALIGNMENT", "LEG_ID",
+                    "LEG_BID", "LEG_ASK", "LEG_LAST", "LEG_OI", "LEG_VOLUME",
+                    "LEG_IV", "LEG_GREEKS", "LEG_DELTA", "LEG_GAMMA",
+                    "LEG_THETA", "LEG_VEGA", "LEG_PREVIOUS_OI"))
 
 
 def reason(exc):
@@ -63,8 +67,22 @@ def number(value, low=0, high=10**12):
 
 
 def integer(value, low=0, high=10**15):
-    require(type(value) is int and low <= value <= high)
-    return value
+    # JSON decimals such as 1875.0 are exact counts, never round or truncate.
+    require(type(value) in (int,D))
+    if type(value) is D:
+        require(value.is_finite() and low <= value <= high and value == value.to_integral_value())
+    require(low <= value <= high)
+    return int(value)
+
+
+def epoch_seconds(value):
+    require(type(value) in (int,D), "TIMESTAMP_TYPE")
+    if type(value) is D:
+        require(value.is_finite(), "TIMESTAMP_RANGE")
+    require(1 <= value <= 4102444800, "TIMESTAMP_RANGE")
+    if type(value) is D:
+        require(value == value.to_integral_value(), "TIMESTAMP_FRACTIONAL")
+    return int(value)
 
 
 def expiry_list(payload, day):
@@ -80,19 +98,26 @@ def expiry_list(payload, day):
 
 
 def leg(row):
-    ident = integer(row["security_id"], 1, 2**32-1)
-    bid, ask = (number(row[k]) for k in ("top_bid_price", "top_ask_price"))
-    # Illiquid strikes may legitimately have empty or crossed quotes.
+    require(type(row) is dict, "CHAIN_LEG")
+    def field(label,key,parser):
+        return guarded(label,lambda:parser(row[key]))
+    ident = field("LEG_ID","security_id",lambda v:integer(v,1,2**32-1))
+    bid = field("LEG_BID","top_bid_price",number)
+    ask = field("LEG_ASK","top_ask_price",number)
     liquid = 0 < bid < ask
-    greeks = row["greeks"]
-    return dict(id=ident, last=number(row["last_price"]), oi=integer(row["oi"]),
-                volume=integer(row["volume"]), iv=number(row["implied_volatility"]),
+    greeks = row.get("greeks")
+    require(type(greeks) is dict,"LEG_GREEKS")
+    def greek(label,key,lo,hi=10**12):
+        return guarded(label,lambda:number(greeks[key],lo,hi))
+    return dict(id=ident, last=field("LEG_LAST","last_price",number),
+                oi=field("LEG_OI","oi",integer),volume=field("LEG_VOLUME","volume",integer),
+                iv=field("LEG_IV","implied_volatility",number),
                 bid=bid, ask=ask, liquid=liquid,
-                delta=number(greeks["delta"], -1, 1),
-                gamma=number(greeks["gamma"], 0),
-                theta=number(greeks["theta"], -10**12),
-                vega=number(greeks["vega"], 0),
-                previous_oi=integer(row["previous_oi"]) if "previous_oi" in row else None)
+                delta=greek("LEG_DELTA","delta",-1,1),
+                gamma=greek("LEG_GAMMA","gamma",0),
+                theta=greek("LEG_THETA","theta",-10**12),
+                vega=greek("LEG_VEGA","vega",0),
+                previous_oi=field("LEG_PREVIOUS_OI","previous_oi",integer) if "previous_oi" in row else None)
 
 
 def chain_summary(payload, master, symbol, expiry, received):
@@ -107,7 +132,8 @@ def chain_summary(payload, master, symbol, expiry, received):
         require(type(key) is str and re.fullmatch(r"\d{1,7}(?:\.\d{1,8})?", key), "CHAIN_STRIKE")
         strike = D(key)
         require(0 < strike <= 10**6 and strike not in rows, "CHAIN_STRIKE")
-        ce, pe = guarded("CHAIN_LEG", lambda: (leg(value["ce"]), leg(value["pe"])))
+        require(type(value) is dict and "ce" in value and "pe" in value,"CHAIN_LEG")
+        ce, pe = leg(value["ce"]), leg(value["pe"])
         require(ce["id"] != pe["id"] and not ids.intersection((ce["id"], pe["id"])), "CHAIN_DUPLICATE_ID")
         ids.update((ce["id"], pe["id"]))
         rows[strike] = (ce, pe)
@@ -158,10 +184,10 @@ def candles(payload, start, end, *, interval, rolling=False, side="ce"):
     last_strike = None
     gaps = 0
     for i in range(n):
-        stamp = guarded("CHART_TIMESTAMP", lambda: integer(payload["timestamp"][i], 1, 4102444800))
+        stamp = epoch_seconds(payload["timestamp"][i])
         dt = datetime.fromtimestamp(stamp, IST)
         require(start <= dt < end and time(9,15) <= dt.time() < time(15,30), "CHART_WINDOW")
-        require(dt.second == 0 and dt.microsecond == 0 and (dt.hour*60+dt.minute-555)%interval == 0, "CHART_TIMESTAMP")
+        require(dt.second == 0 and dt.microsecond == 0 and (dt.hour*60+dt.minute-555)%interval == 0, "TIMESTAMP_ALIGNMENT")
         require(previous is None or stamp > previous, "CHART_ORDER")
         if previous is not None and datetime.fromtimestamp(previous,IST).date() == dt.date():
             gaps += max(0,(stamp-previous)//(60*interval)-1)
@@ -180,7 +206,7 @@ def candles(payload, start, end, *, interval, rolling=False, side="ce"):
             last_strike = strike
     return dict(rows=n, days=len(days), interval=interval, volume_status=volume_status, interior_missing=gaps,
                 full_375_minute_days=sum(v==375 for v in per_day.values()) if interval==1 else None,
-                first=datetime.fromtimestamp(payload["timestamp"][0],IST).isoformat(),
+                first=datetime.fromtimestamp(epoch_seconds(payload["timestamp"][0]),IST).isoformat(),
                 last=datetime.fromtimestamp(previous,IST).isoformat(),
                 rolling_strike_changes=strike_changes if rolling else None,
                 use="RESEARCH_ONLY_ROLLING_NOT_FIXED_CONTRACT" if rolling else "HISTORICAL_ONLY")
@@ -202,8 +228,20 @@ def shape(payload, route, side):
         payload=data.get(side) if isinstance(data,dict) else None
     if not isinstance(payload,dict):
         return {"object":False}
-    return {k:len(payload[k]) if isinstance(payload.get(k),list) else
+    result={k:len(payload[k]) if isinstance(payload.get(k),list) else
             "ABSENT_OR_NOT_ARRAY" for k in ROLLING+("timestamp",)}
+    stamps=payload.get("timestamp")
+    if type(stamps) is list and len(stamps)<=12000:
+        counts={}
+        for value in stamps:
+            try:
+                v=epoch_seconds(value)
+                label=("INTEGRAL_DECIMAL" if type(value) is D else "INTEGER") if v%60==0 else "OFF_MINUTE"
+            except Denied as exc:
+                label=reason(exc)
+            counts[label]=counts.get(label,0)+1
+        result["timestamp_kinds"]=counts
+    return result
 
 
 def checked(payload, route, fn, side="ce"):
@@ -228,14 +266,24 @@ def _post(route, client, token, body):
         r = conn.getresponse()
         if r.status != 200:
             code = None
+            hints = []
             try:
                 error=json.loads(r.read(16385), object_pairs_hook=_pairs)
                 candidate=error.get("errorCode")
                 if isinstance(candidate,str) and re.fullmatch(r"DH-[0-9]{3}",candidate):
                     code=candidate
+                # Report only names from a finite field allowlist, never provider text.
+                msg=error.get("errorMessage")
+                if isinstance(msg,str) and len(msg)<=4096:
+                    fields=("securityId","exchangeSegment","instrument","expiryFlag","expiryCode",
+                            "strike","drvOptionType","requiredData","fromDate","toDate","interval")
+                    hints=[f for f in fields if re.search(r"(?<![A-Za-z0-9_])"+f+r"(?![A-Za-z0-9_])",msg,re.I)]
             except Exception:
                 pass
-            raise Denied("HTTP_"+str(r.status) if type(r.status) is int and 100 <= r.status <= 599 else "HTTP_ERROR",code)
+            exc=Denied("HTTP_"+str(r.status) if type(r.status) is int and 100 <= r.status <= 599 else "HTTP_ERROR",code)
+            if hints:
+                exc.hints=hints
+            raise exc
         raw = r.read(8_000_001)
         require(0 < len(raw) <= 8_000_000, "RESPONSE_SIZE")
         return guarded("RESPONSE_JSON",lambda: json.loads(raw, object_pairs_hook=_pairs, parse_float=D))
@@ -286,6 +334,8 @@ def survey(client, token, *, authorized=False, clock=lambda:datetime.now(IST), p
             entry = {"status":"UNVERIFIED", "reason":reason(exc)}
             if isinstance(exc,Denied) and isinstance(exc.code,str) and re.fullmatch(r"DH-[0-9]{3}",exc.code):
                 entry["provider_code"]=exc.code
+            if isinstance(exc,Denied) and hasattr(exc,"hints"):
+                entry["field_hints"]=exc.hints
             if isinstance(exc,Denied) and hasattr(exc,"shape"):
                 entry["shape"]=exc.shape
             output["results"][label] = entry
@@ -318,7 +368,7 @@ def survey(client, token, *, authorized=False, clock=lambda:datetime.now(IST), p
         oldstart = start-timedelta(days=35)
         oldend = end-timedelta(days=35)
         for option, side in (("CALL","ce"),("PUT","pe")):
-            body = dict(exchangeSegment="NSE_FNO",instrument="OPTIDX",securityId=ident,
+            body = dict(exchangeSegment="NSE_FNO",instrument="OPTIDX",securityId=str(ident),
                         interval=1,expiryFlag="MONTH",expiryCode=1,strike="ATM",
                         drvOptionType=option,requiredData=list(ROLLING),
                         fromDate=oldstart.date().isoformat(),toDate=oldend.date().isoformat())
