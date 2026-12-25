@@ -11,10 +11,15 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+parquet = ["pyarrow>=15"]
+recovery = ["cryptography>=44"]
+dev = ["pytest>=8.0", "cryptography>=44"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"nexus_titan.dashboard" = ["static/*.html", "static/*.css", "static/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -42,3 +42,14 @@ def test_non_positive_virtual_capital_is_rejected():
 def test_invalid_capital_string_is_rejected():
     with pytest.raises(ValueError):
         load_settings({"TITAN_VIRTUAL_CAPITAL_INR": "fifty-thousand"})
+
+
+@pytest.mark.parametrize('value,blocked', [(None,False), ('development',False), (' TEST ',False),
+    ('production',True), ('PRODUCTION',True), ('',True), ('staging',True)])
+def test_deployment_paper_entry_guard_is_fail_closed(monkeypatch,value,blocked):
+    from nexus_titan.core.config import deployment_paper_entries_blocked
+    if value is None:
+        monkeypatch.delenv('TITAN_ENVIRONMENT',raising=False)
+    else:
+        monkeypatch.setenv('TITAN_ENVIRONMENT',value)
+    assert deployment_paper_entries_blocked() is blocked

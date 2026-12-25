@@ -1,0 +1,32 @@
+{
+  "contract": {
+    "symbol": "NIFTYFUT",
+    "underlying": "NIFTY",
+    "exchange": "NSE",
+    "segment": "FUTURES",
+    "lot_size": 25,
+    "tick_size": 0.05,
+    "freeze_quantity": 1000,
+    "effective_from": "2026-11-01",
+    "effective_to": "2026-11-05",
+    "expiry_date": "2026-11-05",
+    "strike_step": 50.0,
+    "max_lots_per_trade": 10,
+    "source_reference": "synthetic-example/contract",
+    "source_verified": true
+  },
+  "declared_holidays": [],
+  "declaration": {
+    "dataset_id": "demo-futures",
+    "filename": "future.csv",
+    "expected_sha256": "0a6680334b2a56637f28ac28bfade8d8523b11f39034f2df2d85b887dd8f000f",
+    "provider_reference": "synthetic-example",
+    "licence_reference": "synthetic-example",
+    "calendar_reference": "synthetic-example/calendar",
+    "contract_reference": "synthetic-example/contract",
+    "expected_first": "2026-11-02T03:45:00+00:00",
+    "expected_last": "2026-11-02T03:48:00+00:00",
+    "interval_minutes": 1,
+    "dataset_class_claim": "SYNTHETIC_SMOKE_FIXTURE"
+  }
+}

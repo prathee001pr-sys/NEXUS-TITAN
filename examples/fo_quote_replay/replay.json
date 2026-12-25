@@ -1,0 +1,25 @@
+{
+  "schema": "titan.fo.quote-replay.v1",
+  "dataset_id": "demo-options",
+  "strike": 100,
+  "option_type": "CE",
+  "lots": 2,
+  "starting_cash_paise": 1000000,
+  "entry_at": "2026-11-02T09:16:00+05:30",
+  "exit_at": "2026-11-02T09:17:00+05:30",
+  "depth_file": "depth.json",
+  "depth_sha256": "dbc9a08966151ce041d4516b1c612a0eb5a5c5d85e491ef9f4dddf4d24bb6db6",
+  "cost_schedule": {
+    "version": "SYNTHETIC-EXAMPLE",
+    "effective_from": "2026-11-01",
+    "effective_to": "2026-11-05",
+    "source_reference": "fabricated-example/rates",
+    "brokerage_pct": 0.5,
+    "brokerage_flat_cap": 2.0,
+    "gst_pct": 10.0,
+    "sebi_per_crore": 0.0,
+    "stt_options_sell_pct": 1.0,
+    "exchange_turnover_options_pct": 0.0,
+    "stamp_duty_options_pct": 0.0
+  }
+}

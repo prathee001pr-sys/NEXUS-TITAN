@@ -1,0 +1,29 @@
+{
+  "schema": "titan.fo.displayed-depth.v1",
+  "dataset_id": "demo-options",
+  "underlying": "NIFTY",
+  "symbol": "NIFTYOPT",
+  "expiry_date": "2026-11-05",
+  "strike": 100,
+  "option_type": "CE",
+  "source_reference": "fabricated-example/top-of-book",
+  "source_declared_verified": true,
+  "observations": [
+    {
+      "snapshot_sha256": "739a9dc13fd5fb4bb9f582fa1bad688211f1adc4bc5d722a8020ef0c49e9d8d0",
+      "as_of": "2026-11-02T09:16:00+05:30",
+      "bid_price": 5.0,
+      "ask_price": 5.5,
+      "bid_quantity": 500,
+      "ask_quantity": 500
+    },
+    {
+      "snapshot_sha256": "bd6c6e0aa53f0f15ed0f73710b8d43a806bcfe0c165de4086fe64b9a7f441e93",
+      "as_of": "2026-11-02T09:17:00+05:30",
+      "bid_price": 5.0,
+      "ask_price": 5.5,
+      "bid_quantity": 500,
+      "ask_quantity": 500
+    }
+  ]
+}
