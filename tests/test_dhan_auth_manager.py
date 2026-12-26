@@ -128,3 +128,100 @@ class AuthManager(TestCase):
             failure.assert_called_once_with(monday)
             fork.assert_not_called()
             self.assertFalse((sessions/"latest").exists())
+
+    def test_alternate_renewal_envelope(self):
+        self.imported()
+        response=dict(token="new.fixture",expiryTime="2026-12-27T06:00:00",createTime="ignored")
+        with patch.object(a,"call",return_value=response),patch.object(a.feed,"_read",side_effect=[self.old,self.new,a.feed.ProfileDenied(401)]):
+            out=a.renew(self.store,clock=self.clock,authorized=True)
+        self.assertTrue(out["renewal_verified"])
+        self.assertEqual(self.store.read()["token"],"new.fixture")
+    def test_alternate_never_skips_profile_owner(self):
+        self.imported()
+        with patch.object(a,"call",return_value={"token":"new.fixture"}),patch.object(a.feed,"_read",side_effect=[self.old,dict(self.new,dhanClientId="999")]):
+            with self.assertRaises(a.Diagnostic) as e:a.renew(self.store,clock=self.clock,authorized=True)
+        self.assertEqual(e.exception.public()["stage"],"PROFILE_AFTER")
+        self.assertEqual(self.store.read(),{"state":"REAUTH_REQUIRED"})
+    def test_conflicting_aliases(self):
+        with self.assertRaises(a.Diagnostic) as e:a.response_token("123",{"token":"first","accessToken":"second"},self.clock,renewal=True)
+        self.assertEqual(e.exception.public()["reason"],"CONFLICTING_TOKEN_FIELDS")
+        self.assertNotIn("first",str(e.exception.public()))
+    def test_missing_token_fields_redacted(self):
+        with self.assertRaises(a.Diagnostic) as e:a.response_token("123",{"secret-provider-value":"private.token"},self.clock,renewal=True)
+        self.assertEqual(e.exception.public()["reason"],"MISSING_TOKEN")
+        self.assertNotIn("private.token",str(e.exception.public()))
+        self.assertNotIn("secret-provider-value",str(e.exception.public()))
+    def test_nonextended_token_kept_but_not_verified(self):
+        self.imported()
+        with patch.object(a,"call",return_value={"token":"new.fixture"}),patch.object(a.feed,"_read",side_effect=[self.old,self.old,a.feed.ProfileDenied(401)]):
+            out=a.renew(self.store,clock=self.clock,authorized=True)
+        self.assertFalse(out["renewal_verified"])
+        self.assertEqual(self.store.read()["token"],"new.fixture")
+    def test_same_token_no_renewal_evidence(self):
+        self.imported()
+        with patch.object(a,"call",return_value={"token":"old.fixture"}),patch.object(a.feed,"_read",side_effect=[self.old,self.new]) as read:
+            out=a.renew(self.store,clock=self.clock,authorized=True)
+        self.assertFalse(out["renewal_verified"])
+        self.assertEqual(read.call_count,2)
+    def test_http_diagnostic(self):
+        with patch.object(a,"HTTPSConnection") as conn:
+            response=conn.return_value.getresponse.return_value
+            response.status=405
+            with self.assertRaises(a.Diagnostic) as e:a.call("renew",headers={"access-token":"private.fixture"})
+            self.assertEqual(e.exception.public(),{"stage":"RENEW_HTTP","reason":"HTTP_STATUS","http":405})
+            response.read.assert_not_called()
+    def test_response_json_diagnostic(self):
+        with patch.object(a,"HTTPSConnection") as conn:
+            response=conn.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b"private.fixture"
+            with self.assertRaises(a.Diagnostic) as e:a.call("renew",headers={})
+            self.assertEqual(e.exception.public(),{"stage":"RENEW_HTTP","reason":"JSON_SCHEMA","http":200})
+    def test_timeout_diagnostic_and_no_retry(self):
+        self.imported()
+        with patch.object(a,"call",side_effect=TimeoutError("private.fixture")) as req,patch.object(a.feed,"_read",return_value=self.old):
+            with self.assertRaises(a.Diagnostic) as e:a.renew(self.store,clock=self.clock,authorized=True)
+        self.assertEqual(e.exception.public(),{"stage":"RENEW_HTTP","reason":"TIMEOUT"})
+        self.assertEqual(req.call_count,1)
+        self.assertEqual(self.store.read(),{"state":"REAUTH_REQUIRED"})
+    def test_plan_due_but_no_auto(self):
+        self.imported()
+        with patch.object(a.feed,"_read",return_value=self.old),patch.object(a,"call") as req:
+            out=a.plan(self.store,self.clock)
+            self.assertEqual(out["plan"],"OWNER_RENEWAL_ELIGIBLE")
+            self.assertFalse(out["schedule_enabled"])
+            req.assert_not_called()
+    def test_plan_fresh_not_due(self):
+        self.imported()
+        with patch.object(a.feed,"_read",return_value=self.new):
+            self.assertEqual(a.plan(self.store,self.clock)["plan"],"NOT_DUE")
+    def test_plan_blocked(self):
+        self.store.block()
+        with patch.object(a.feed,"_read") as req:
+            self.assertEqual(a.plan(self.store,self.clock)["plan"],"REAUTH_REQUIRED")
+            req.assert_not_called()
+    def test_probe_not_saved(self):
+        self.store.block()
+        with patch.object(a.feed,"_read",return_value=self.old):
+            out=a.probe_web("123","fixture",self.clock)
+        self.assertFalse(out["stored"])
+        self.assertEqual(self.store.read(),{"state":"REAUTH_REQUIRED"})
+    def test_probe_denied_status(self):
+        with patch.object(a.feed,"_read",side_effect=a.feed.ProfileDenied(401)):
+            with self.assertRaises(a.Diagnostic) as e:a.probe_web("123","fixture",self.clock)
+        self.assertEqual(e.exception.public(),{"stage":"PROFILE_HEALTH","reason":"HTTP_STATUS","http":401})
+
+    def test_plan_not_inside_market_window(self):
+        self.imported()
+        self.t=datetime(2026,12,28,12,0,tzinfo=a.feed.IST)
+        p=dict(self.old,tokenValidity="28/12/2026 13:00",dataValidity="2027-01-01")
+        with patch.object(a.feed,"_read",return_value=p),patch.object(a,"call") as req:
+            self.assertEqual(a.plan(self.store,self.clock)["plan"],"WAIT_OUTSIDE_MARKET_WINDOW")
+            req.assert_not_called()
+    def test_duplicate_json_keys_rejected(self):
+        with patch.object(a,"HTTPSConnection") as conn:
+            response=conn.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"token":"first","token":"second"}'
+            with self.assertRaises(a.Diagnostic) as e:a.call("renew",headers={})
+            self.assertEqual(e.exception.public()["reason"],"JSON_SCHEMA")
