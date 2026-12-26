@@ -51,8 +51,8 @@ def decode_record(raw, name):
     return symbol,normalized
 
 
-def audit(root):
-    """Re-read/hash/schema-check files; compare overlapping rows without picking winners."""
+def load_archive(root):
+    """Read one verified archive snapshot and return aggregate audit and rows."""
     fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:
         st=os.fstat(fd)
@@ -91,10 +91,16 @@ def audit(root):
                                 conflicts=conflicts[symbol],
                                 first=datetime.fromtimestamp(min(rows),IST).isoformat() if rows else None,
                                 last=datetime.fromtimestamp(max(rows),IST).isoformat() if rows else None)
-        return dict(status="PASS" if not sum(conflicts.values()) else "CONFLICT",files=len(names),rows=total,
+        result=dict(status="PASS" if not sum(conflicts.values()) else "CONFLICT",files=len(names),rows=total,
                     symbols=report,broker_orders=0,research_only=True)
+        return result,books,sha256("\n".join(names).encode()).hexdigest()
     finally:
         os.close(fd)
+
+
+def audit(root):
+    """Return aggregate audit only; existing CLI contract unchanged."""
+    return load_archive(root)[0]
 
 
 def expand(root,client,token,*,authorized=False,clock=lambda:datetime.now(IST),pause=sleep):

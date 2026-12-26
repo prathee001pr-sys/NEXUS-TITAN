@@ -115,3 +115,25 @@ Rate/auth stop; private content-addressed records. No raw error or credentials
 output. Coverage reports observed full 375-minute days, not exchange-calendar
 completeness, not strategy or paper session verification. No increase to fixed
 readiness checks. No repeated rolling request until input issue is clarified.
+
+## Stage 291: causal index regime research (26 December 2026)
+
+Owner screenshot #289: eight archive files, 45,890 rows, 42,140 unique
+observations, 3,750 matching duplicates, zero conflicts. Each index has
+21,070 unique rows, 57 observed days, 56 full 375-minute days and one 70-row
+day. Range 1 October to 23 December 2026. These are owner-reported archive
+counts, not independently executed on this development machine. The saved
+#290 standalone SMA prototype has synthetic tests only; no actual archive
+evaluation is evidenced.
+
+Stage 291 loads the verified private archive with the existing integrity
+checks; exact 09:15–15:29 IST minute grids only, common dates, no volume
+features, no cross-session target, and at least 15 complete paired days.
+Freeze rules before seeing outcomes: SMA20, 5/15/30 minute momentum,
+agreement, cross-index agreement, and fixed always-up/down controls.
+At minute i, features end at i-1; target is open i to horizon-end close.
+Report 5/15/30-minute directional classification with opportunity counts,
+including abstention; chronological 60/20/20 split by entire days, no
+fitting. Overlapping horizons are not independent trades. No options P&L,
+profit claims, raw data export, strategy changes, promotion, or broker
+orders. Actual private VPS results pending. Keep readiness at 8/12.
