@@ -99,7 +99,8 @@ class Journal:
         self.db.close()
 
 
-def read(directory, audit=False):
+def read(directory, audit=False, *, interrupted=False):
+    check(not interrupted or audit)
     path = directory/"events.sqlite"
     conn = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)
     try:
@@ -150,7 +151,10 @@ def read(directory, audit=False):
                     check((r["stage"] == "LOSS_LIMIT") == sim.halted)
                     expected.update(stage=r["stage"], retries=r["retries"], reason=r["reason"])
             check(encode(expected) == saved and cash == sim.cash and units == (sim.position or {}).get("units", 0))
-        check(ended and sim.count > 0 and not units)
+        if interrupted:
+            check(not ended and index >= 1)
+        else:
+            check(ended and sim.count > 0 and not units)
         return r
     finally:
         conn.close()
