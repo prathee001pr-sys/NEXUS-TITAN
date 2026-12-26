@@ -134,6 +134,10 @@ def full(packet, pair, received):
         raise StreamDenied("PRICE_OR_SESSION") from None
 
 
+class ProfileDenied(MarketDataDenied):
+    """Fixed HTTP status only; never includes credentials or response body."""
+
+
 class QuoteDenied(MarketDataDenied):
     """Only fixed internal labels may reach the terminal."""
     def public_label(self):
@@ -224,6 +228,9 @@ def _read(route, client=None, token=None, ids=()):
             code = response.status
             label = "HTTP_" + str(code) if type(code) is int and 100 <= code <= 599 else "HTTP_ERROR"
             raise QuoteDenied(label)
+        if route == "profile" and response.status != 200:
+            code = response.status
+            raise ProfileDenied(code if type(code) is int and 100 <= code <= 599 else 0)
         check(response.status == 200)
         raw = response.read(limit+1)
         check(0 < len(raw) <= limit)
