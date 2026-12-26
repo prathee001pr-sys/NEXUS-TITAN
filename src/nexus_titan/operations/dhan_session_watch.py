@@ -232,7 +232,7 @@ def check_retry(previous, last):
         check(last["cash"] == m.INITIAL and last["fees"] == last["closed"] == 0)
 
 
-def launch(root):
+def launch(root, *, credential_loader=None):
     check(sys.stdin.isatty() and sys.stdout.isatty())
     lock = (root/"owner.lock").open("a")
     try:
@@ -257,10 +257,13 @@ def launch(root):
         check(input("Type SIM > ") == "SIM")
         refs = {s: int(input(s+" whole index > ")) for s in m.SYMBOLS}
         check(all(1000 <= v <= 999999 for v in refs.values()))
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            client = getpass.getpass("Dhan client ID (hidden) > ")
-            token = getpass.getpass("Dhan token (hidden) > ")
+        if credential_loader is None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                client = getpass.getpass("Dhan client ID (hidden) > ")
+                token = getpass.getpass("Dhan token (hidden) > ")
+        else:
+            client, token = credential_loader(start)
         check(re.fullmatch("[0-9]{1,24}", client) and re.fullmatch("[A-Za-z0-9._~-]{1,4096}", token))
         check(now().date() == start.date())
         if retry:
