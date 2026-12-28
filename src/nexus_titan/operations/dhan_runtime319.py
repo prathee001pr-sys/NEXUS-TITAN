@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import stat
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from nexus_titan.data import dhan_readonly as feed
 from nexus_titan.data.dhan_readonly import check
 from nexus_titan.operations import dhan_acceptance as a, dhan_partial as p
@@ -73,16 +73,34 @@ def window(mode,t):
     return a.full_day_window(t) if mode=='full' else p.partial_window(t)
 
 
-def credentials(root,store,start,mode,clock=w.now):
+def credentials(root,store,start,mode,clock=w.now,pause=sleep):
     current=auth.feed._aware(clock())
     check(window(mode,start) and window(mode,current) and start<=current and start.date()==current.date())
     prior(root,start.date(),mode=='retry')
     data=store.read()
     check(data['state']=='ACTIVE')
+    last=current
+    def verify():
+        nonlocal last
+        # Classify raw exceptions before auth.stage converts them to public diagnostics.
+        for attempt in range(2):
+            before=auth.feed._aware(clock())
+            check(last<=before and before.date()==start.date() and window(mode,before))
+            last=before
+            try:
+                return auth.profile(data['client'],data['token'],clock)
+            except Exception as error:
+                _,transient=w.m.profile_failure(error)
+                if attempt or not transient:
+                    raise
+                pause(2)
+                stamp=auth.feed._aware(clock())
+                check(last<=stamp and stamp.date()==start.date() and window(mode,stamp))
+                last=stamp
     with auth.stage('PROFILE_HEALTH'):
-        checked,_,usable=auth.profile(data['client'],data['token'],clock)
+        checked,_,usable=verify()
     final=auth.feed._aware(clock())
-    check(current<=checked<=final and final.date()==start.date() and window(mode,final)
+    check(last<=checked<=final and final.date()==start.date() and window(mode,final)
           and usable>datetime.combine(start.date(),time(15,30),auth.feed.IST))
     return data['client'],data['token']
 
