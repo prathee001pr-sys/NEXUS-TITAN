@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -105,12 +106,20 @@ def quality(folder):
         by_leg[leg]=dict(closed=len(trades),wins=sum(t['net']>0 for t in trades),
                          net_paise=sum(t['net'] for t in trades),
                          break_even_movement_paise=sum(t['spread']+t['slip']+t['fees'] for t in trades))
-    economics=dict(**totals,closed=tail['closed'],wins=sum(t['net']>0 for t in costs['trades']),
+    positive=sum(max(t['net'],0) for t in costs['trades'])
+    negative=sum(max(-t['net'],0) for t in costs['trades'])
+    check(positive-negative==totals['net'])
+    economics=dict(positive_net_paise=positive,negative_net_paise=negative,
+                   breakeven_trades=sum(t['net']==0 for t in costs['trades']),**totals,closed=tail['closed'],wins=sum(t['net']>0 for t in costs['trades']),
                    losses=sum(t['net']<0 for t in costs['trades']),
                    break_even_movement_paise=totals['spread']+totals['slip']+totals['fees'],
                    gross_positive_net_nonpositive=costs['erased_by_fees'],by_leg=by_leg,
                    next_bid_counts=tail['scores'],predictive_edge_proven=False)
-    return dict(result,eligible_full_session=record['eligible_full_session'],
+    reason=tail.get('reason')
+    safe_reason=(reason if isinstance(reason,str) and
+                 re.fullmatch(r'PROFILE_(?:HTTP_[1-5][0-9]{2}|HTTP_ERROR|TLS|TIMEOUT|DNS|TRANSPORT|VALIDATION)',reason)
+                 and tail.get('stage') in ('PROFILE','REAUTH') else None)
+    return dict(result,profile_failure=safe_reason,eligible_full_session=record['eligible_full_session'],
                 normal_end=record['normal_end'],missing_minutes=record['missing_minutes'],
                 event_sha256=record['event_sha256'],net_paise=record['net_paise'],economics=economics)
 

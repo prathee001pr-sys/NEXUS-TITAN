@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 import re
 import sys
+from http.client import RemoteDisconnected
+import socket
+import ssl
 import tempfile
 from time import sleep
 import warnings
@@ -67,6 +70,7 @@ def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
     check_age(opened)
     for _ in range(8192):
         report["stage"] = "RECEIVE"
+        now()
         packet = ws.recv()
         if packet == "":
             raise ConnectionResetError()
@@ -131,6 +135,51 @@ def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
 
 class EmergencyStop(Exception):
     """A latched simulation halt. No retry."""
+
+
+def profile_failure(error):
+    """Fixed labels only; never expose a URL, token, or upstream payload."""
+    if isinstance(error, feed.ProfileDenied):
+        code = error.args[0] if len(error.args) == 1 else None
+        if type(code) is int and 100 <= code <= 599:
+            return "PROFILE_HTTP_"+str(code), code in (502, 503, 504)
+        return "PROFILE_HTTP_ERROR", False
+    if isinstance(error, ssl.SSLError):
+        return "PROFILE_TLS", False
+    if isinstance(error, TimeoutError):
+        return "PROFILE_TIMEOUT", True
+    if isinstance(error, socket.gaierror):
+        return "PROFILE_DNS", error.errno == socket.EAI_AGAIN
+    if isinstance(error, (ConnectionError, RemoteDisconnected)):
+        return "PROFILE_TRANSPORT", True
+    if isinstance(error, OSError):
+        return "PROFILE_TRANSPORT", False
+    return "PROFILE_VALIDATION", False
+
+
+def recheck_profile(client, token, now, pause, out, *, retry):
+    """One bounded retry of read-only profile transport failures, never renew."""
+    for attempt in range(2 if retry else 1):
+        now()  # Guard, expiry, clock and session cutoff have priority.
+        try:
+            raw = feed._read("profile", client, token)
+        except Exception as error:
+            label, transient = profile_failure(error)
+            if not retry or attempt or not transient:
+                out["reason"] = label
+                raise ValueError() from None
+            for _ in range(2):
+                pause(1)
+                now()
+            continue
+        stamp = now()
+        try:
+            expiry = feed._expiry(raw, client, stamp)
+        except Exception as error:
+            out["reason"] = profile_failure(error)[0]
+            raise ValueError() from None
+        out.pop("reason", None)
+        return expiry
 
 
 def baseline(client, token, pairs, latest, now, pause, publish, out, *, retry):
@@ -217,7 +266,11 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
         if guard is not None:
             guard.poll()
         out["stage"] = "PROFILE"
-        expiry = feed._expiry(feed._read("profile", client, token), client, start)
+        try:
+            expiry = feed._expiry(feed._read("profile", client, token), client, start)
+        except Exception as error:
+            out["reason"] = profile_failure(error)[0]
+            raise ValueError() from None
         deadline = start+timedelta(seconds=1800 if watch else 150)
         if observer is not None:
             deadline = start.replace(hour=15, minute=30, second=0, microsecond=0)
@@ -253,7 +306,8 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
             now()
             if observer is not None and out["retries"]:
                 out["stage"] = "REAUTH"
-                expiry = feed._expiry(feed._read("profile", client, token), client, now())
+                out.pop("reason", None)
+                expiry = recheck_profile(client, token, now, pause, out, retry=True)
                 now()
                 if expiry <= deadline:
                     out["stage"] = "COVERAGE_SHORT"
@@ -269,6 +323,7 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                 try:
                     out["connections"] += 1
                     out["stage"] = "SUBSCRIBE"
+                    now()
                     ws.send(json.dumps(dict(RequestCode=21, InstrumentCount=4, InstrumentList=[
                         dict(ExchangeSegment="NSE_FNO", SecurityId=str(k)) for k in mapping])))
                     first = None
