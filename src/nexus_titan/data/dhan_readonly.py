@@ -239,6 +239,11 @@ def _read(route, client=None, token=None, ids=()):
         conn.close()
 
 
+CONNECT_TIMEOUT = 15
+RECEIVE_TIMEOUT = 5
+CLOSE_TIMEOUT = 2
+
+
 def _socket(client, token):
     import websocket
     trace = getattr(websocket, "isEnabledForTrace", None)
@@ -247,7 +252,7 @@ def _socket(client, token):
     check(trace() is False)
     query = urlencode(dict(version=2, token=token, clientId=client, authType=2))
     try:
-        ws = websocket.create_connection("wss://api-feed.dhan.co/?"+query, timeout=5,
+        ws = websocket.create_connection("wss://api-feed.dhan.co/?"+query, timeout=CONNECT_TIMEOUT,
                                          redirect_limit=0, suppress_origin=True)
     except websocket.WebSocketBadStatusException as exc:
         code = exc.status_code
@@ -256,9 +261,13 @@ def _socket(client, token):
         raise StreamDenied("HANDSHAKE") from None
     except websocket.WebSocketTimeoutException:
         raise TimeoutError() from None
-    if ws.getstatus() != 101:
-        ws.close()
-        raise MarketDataDenied("Dhan upgrade failed")
+    try:
+        check(ws.getstatus() == 101)
+        # Upgrade allowance must not extend market-data receive freshness.
+        ws.settimeout(RECEIVE_TIMEOUT)
+    except Exception:
+        ws.shutdown()
+        raise MarketDataDenied("Dhan upgrade or receive timeout setup failed") from None
     return _BoundedReader(ws, websocket)
 
 
@@ -277,7 +286,10 @@ class _BoundedReader:
         self.ws.send(message)
 
     def close(self):
-        self.ws.close()
+        try:
+            self.ws.close(timeout=CLOSE_TIMEOUT)
+        finally:
+            self.ws.shutdown()
 
 
 def _expiry(profile, client, now):
