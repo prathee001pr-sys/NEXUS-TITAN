@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from time import monotonic
 from nexus_titan.data import dhan_readonly as feed
 from nexus_titan.data.dhan_readonly import check
 from nexus_titan.operations import dhan_acceptance as a, dhan_partial as p
@@ -92,9 +93,14 @@ def probe(root,store):
         version=dependency()
         data=store.read()
         check(data['state']=='ACTIVE')
+        start=monotonic()
         ws=feed._socket(data['client'],data['token'])
+        upgraded=monotonic()
         ws.close()
+        closed=monotonic()
         return dict(websocket_version=version,handshake='PASS',subscriptions=0,broker_orders=0,
+                    upgrade_ms=round((upgraded-start)*1000),close_ms=round((closed-upgraded)*1000),
+                    connect_timeout_s=feed.CONNECT_TIMEOUT,receive_timeout_s=feed.RECEIVE_TIMEOUT,
                     paper_only=True,starts_worker=False)
 
 
