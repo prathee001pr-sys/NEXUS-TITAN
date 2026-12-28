@@ -99,8 +99,9 @@ class Journal:
         self.db.close()
 
 
-def read(directory, audit=False, *, interrupted=False):
+def read(directory, audit=False, *, interrupted=False, empty_connect=False):
     check(not interrupted or audit)
+    check(not empty_connect or (audit and not interrupted))
     path = directory/"events.sqlite"
     conn = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)
     try:
@@ -154,7 +155,12 @@ def read(directory, audit=False, *, interrupted=False):
         if interrupted:
             check(not ended and index >= 1)
         else:
-            check(ended and sim.count > 0 and not units)
+            check(ended and not units)
+            if empty_connect:
+                check(sim.count == 0 and r["action"] == "BLOCKED" and r["stage"] == "CONNECT"
+                      and not os.path.lexists(directory/"STOP"))
+            else:
+                check(sim.count > 0)
         return r
     finally:
         conn.close()
