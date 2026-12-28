@@ -1,0 +1,3 @@
+# Stage 318 partial-session candidate
+
+Owner-only partial paper start, weekdays 09:16–14:59:59 IST. Start no earlier than 09:16 so the first minute is necessarily missing from the existing 375-minute acceptance gate. No changes to paper306, shared journals, risk settings, PWA or authentication vault. Strict prior-state and provider profile coverage to 15:30; no same-day rearm or renewal. Actual exchange trading calendar remains owner-verified. Two explicit prompts PARTIAL and SIM. Preflight is not a permit; launch repeats checks under owner lock. Candidate requires local regression, pinned VPS installation and actual owner verification before use. No real trading.
