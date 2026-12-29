@@ -271,19 +271,40 @@ def _socket(client, token):
     return _BoundedReader(ws, websocket)
 
 
+class StreamTransport(ConnectionResetError):
+    """Fixed, credential-free classification of a websocket operation failure."""
+    LABELS = frozenset(("SOCKET_TIMEOUT", "SOCKET_CLOSED", "SOCKET_RESET"))
+
+    def __init__(self, label):
+        check(label in self.LABELS)
+        self.label = label
+        super().__init__(label)
+
+
 class _BoundedReader:
     def __init__(self, ws, module):
         self.ws = ws
-        self.errors = (module.WebSocketTimeoutException, module.WebSocketConnectionClosedException)
+        self.timeout_error = module.WebSocketTimeoutException
+        self.closed_error = module.WebSocketConnectionClosedException
+
+    def _call(self, operation, *args):
+        try:
+            return operation(*args)
+        except (self.timeout_error, TimeoutError):
+            raise StreamTransport("SOCKET_TIMEOUT") from None
+        except self.closed_error:
+            raise StreamTransport("SOCKET_CLOSED") from None
+        except ConnectionError:
+            raise StreamTransport("SOCKET_RESET") from None
 
     def recv(self):
-        try:
-            return self.ws.recv()
-        except self.errors:
-            raise ConnectionResetError("Stream interrupted") from None
+        value = self._call(self.ws.recv)
+        if value == "":
+            raise StreamTransport("SOCKET_CLOSED")
+        return value
 
     def send(self, message):
-        self.ws.send(message)
+        return self._call(self.ws.send, message)
 
     def close(self):
         try:

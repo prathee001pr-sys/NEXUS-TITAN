@@ -73,7 +73,7 @@ def fresh(ws, mapping, latest, now, report, after=None, on_gap=None):
         now()
         packet = ws.recv()
         if packet == "":
-            raise ConnectionResetError()
+            raise feed.StreamTransport("SOCKET_CLOSED")
         stamp = now()
         check_age(stamp)
         if stamp-opened > timedelta(seconds=30 if on_gap else 15):
@@ -244,6 +244,35 @@ def baseline(client, token, pairs, latest, now, pause, publish, out, *, retry):
         return candidate
 
 
+RETRY_STAGES = frozenset(("CONNECT", "SUBSCRIBE", "RECEIVE", "STALE_GAP", "REGRESSION"))
+MAX_RECONNECTS = 2
+
+
+def transport_reason(stage, error):
+    """Only retry transport-stage errors; never retry strategy/journal/validation errors."""
+    if stage not in RETRY_STAGES:
+        return None
+    if stage == "STALE_GAP":
+        return "FRESHNESS_WINDOW"
+    if stage == "REGRESSION":
+        return "REGRESSION_LIMIT"
+    if isinstance(error, feed.StreamTransport):
+        return error.label
+    if isinstance(error, TimeoutError):
+        return "SOCKET_TIMEOUT"
+    if isinstance(error, ConnectionError):
+        return "SOCKET_RESET"
+    return None
+
+
+def reconnect_wait(now, pause):
+    """Check stop, clock and credentials before and through a bounded pause."""
+    now()
+    for _ in range(2):
+        pause(1)
+        now()
+
+
 def run(client, token, refs, *, consent=False, watch=False, clock=lambda: datetime.now(feed.IST),
         pause=sleep, publish=lambda report: None, guard=None, observer=None):
     out = dict(schema="dhan-shadow.v1", status="BLOCKED", stage="CONSENT", cycles=[],
@@ -296,6 +325,15 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
             last = t
             return t
 
+        def publish_checked(event):
+            # A journal/report sink error is not a connection failure, even if
+            # it happens while publishing a stale-gap or regression pause.
+            try:
+                publish(event)
+            except (ConnectionError, TimeoutError):
+                out.update(stage="STRATEGY", reason="JOURNAL_WRITE")
+                raise ValueError() from None
+
         out["stage"] = "CONTRACTS"
         master = feed._read("master")
         pairs = [nearest(master, start.date(), name, refs[name]) for name in SYMBOLS]
@@ -314,7 +352,7 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                     return out
             out["stage"] = "REST"
             out.pop("gap", None)
-            latest = baseline(client, token, pairs, latest, now, pause, publish, out,
+            latest = baseline(client, token, pairs, latest, now, pause, publish_checked, out,
                               retry=observer is not None)
             out["stage"] = "CONNECT"
             now()
@@ -330,7 +368,7 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                     while True:
                         after = datetime.fromisoformat(first["received"]) if first else None
                         try:
-                            snap = fresh(ws, mapping, latest, now, out, after, publish if observer is not None else None)
+                            snap = fresh(ws, mapping, latest, now, out, after, publish_checked if observer is not None else None)
                         except feed.StreamDenied as error:
                             if observer is None or error.args != ("STALE_TRADE",):
                                 raise
@@ -366,21 +404,30 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
                                 if not watch:
                                     out.update(status="RECONCILED", stage="DONE")
                                     return out
-                        publish(dict(out, status="OBSERVING"))
+                        publish_checked(dict(out, status="OBSERVING"))
                 finally:
                     try:
                         ws.close()
                     except Exception:
                         out.update(status="BLOCKED", stage="CLOSE")
                         raise ValueError() from None
-            except (ConnectionError, TimeoutError):
-                check(out["retries"] < 2)
+            except (ConnectionError, TimeoutError) as error:
+                reason = transport_reason(out["stage"], error)
+                if reason is None:
+                    raise
+                out["reason"] = reason
+                # Preserve terminal reason when budget is exhausted; never reset the
+                # two-reconnect lifetime budget after a successful quote.
+                if out["retries"] >= MAX_RECONNECTS:
+                    return out
+                now()
                 out["retries"] += 1
                 if out["stage"] != "REGRESSION":
-                    publish(dict(out, status="PAUSED"))
+                    publish_checked(dict(out, status="PAUSED"))
+                out.pop("reason", None)
             out["stage"] = "RECONNECT"
-            publish(dict(out, status="PAUSED"))
-            pause(2)
+            publish_checked(dict(out, status="PAUSED"))
+            reconnect_wait(now, pause)
     except EmergencyStop:
         out.update(status="HALTED", stage="EMERGENCY")
     except KeyboardInterrupt:
@@ -388,9 +435,12 @@ def run(client, token, refs, *, consent=False, watch=False, clock=lambda: dateti
     except feed.QuoteDenied as error:
         out["reason"] = error.public_label()
     except feed.StreamDenied as error:
-        if error.args and error.args[0] in ("STALE_TRADE", "FUTURE_TRADE", "INSUFFICIENT_SIZE",
-                                            "LENGTH_MISMATCH", "UNEXPECTED_PACKET", "CROSSED_BOOK"):
-            out["reason"] = error.args[0]
+        label = error.args[0] if len(error.args) == 1 else None
+        if type(label) is str and (label in ("STALE_TRADE", "FUTURE_TRADE", "INSUFFICIENT_SIZE",
+                                            "LENGTH_MISMATCH", "UNEXPECTED_PACKET", "CROSSED_BOOK",
+                                            "DISCONNECT", "HANDSHAKE") or
+                                    re.fullmatch(r"DISCONNECT_80[5-9]|HANDSHAKE_[1-5][0-9]{2}", label)):
+            out["reason"] = label
     except Exception:
         if watch and out["stage"] == "SESSION_END" and (observer is not None or len(out["cycles"]) == 2):
             out["status"] = "STOPPED"
